@@ -2,7 +2,7 @@
 use crate::events::{GroupEventHeader, LendingPoolBankAccrueInterestEvent};
 use crate::{
     check,
-    constants::MIN_EMISSIONS_SHARE_SUPPLY,
+    constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY},
     debug,
     errors::MarginfiError,
     math_error,
@@ -37,7 +37,7 @@ use marginfi_type_crate::{
     },
     types::{
         u32_to_centi, Bank, BankConfig, BankConfigOpt, BankOperationalState, MarginfiGroup,
-        OraclePriceWithConfidence, RateReading,
+        OraclePriceWithConfidence, OracleSetup, RateReading,
     },
 };
 
@@ -66,6 +66,17 @@ pub const CB_MAX_EMA_SHIFT_BPS_PER_PULSE: u64 = 500;
 pub const CB_WINDOW_SECONDS: i64 = 4 * 60 * 60;
 pub const CB_WINDOW_MAX_UP_BPS: u64 = 2_000;
 pub const CB_WINDOW_MAX_DOWN_BPS: u64 = 4_000;
+
+/// Confidence the breaker may discount from a move. A static band (`has_static_confidence`) is a
+/// pricing haircut set by the admin, not feed uncertainty, so it must not widen the breaker's
+/// tolerance; negative confidence is clamped to zero.
+fn cb_confidence(setup: OracleSetup, oracle: &OraclePriceWithConfidence) -> I80F48 {
+    if setup.has_static_confidence() {
+        I80F48::ZERO
+    } else {
+        oracle.confidence.max(I80F48::ZERO)
+    }
+}
 
 fn cb_confidence_adjusted_deviation_bps(
     current: I80F48,
@@ -145,7 +156,7 @@ fn invoke_client_token_transfer<'info>(
     };
     account_infos.extend_from_slice(remaining_accounts);
 
-    solana_program::program::invoke_signed(&ix, &account_infos, signer_seeds)?;
+    anchor_lang::solana_program::program::invoke_signed(&ix, &account_infos, signer_seeds)?;
 
     Ok(())
 }
@@ -194,6 +205,9 @@ pub trait BankImpl {
     fn get_asset_amount(&self, shares: I80F48) -> MarginfiResult<I80F48>;
     fn get_liability_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
     fn get_asset_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
+    /// Conservative deposit allowance in whole bank-accounting units (Drift uses scaled balances).
+    /// Reserves one accounting unit of headroom, then rounds down. Returns 0 near or above the
+    /// ceiling and `u64::MAX` when unlimited. Accrue interest first to account for pending yield.
     fn get_remaining_deposit_capacity(&self) -> MarginfiResult<u64>;
     fn get_remaining_borrow_capacity(&self) -> MarginfiResult<u64>;
     fn get_available_liquidity(&self) -> MarginfiResult<I80F48>;
@@ -367,13 +381,14 @@ impl BankImpl for Bank {
             I80F48::from_num(self.config.deposit_limit)
         };
 
-        if current_assets >= limit {
+        let headroom = limit
+            .checked_sub(current_assets)
+            .ok_or_else(math_error!())?;
+        if headroom <= I80F48::ONE {
             return Ok(0);
         }
 
-        let remaining = limit
-            .checked_sub(current_assets)
-            .ok_or_else(math_error!())?
+        let remaining = headroom
             .checked_sub(I80F48::ONE) // Subtract 1 to ensure we stay under limit
             .ok_or_else(math_error!())?
             .checked_floor()
@@ -875,6 +890,11 @@ impl BankImpl for Bank {
     fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult {
         let share_value_before = I80F48::from(self.asset_share_value);
         self.pay_depositors(I80F48::from_num(amount))?;
+        check!(
+            I80F48::from(self.asset_share_value) < MAX_EMISSIONS_ASSET_SHARE_VALUE,
+            MarginfiError::EmissionsUpdateError,
+            "Emissions would raise asset share value to or above the limit"
+        );
         if share_value_before == I80F48::ZERO {
             return Ok(());
         }
@@ -1024,7 +1044,7 @@ impl BankImpl for Bank {
         if !self.get_flag(CIRCUIT_BREAKER_ENABLED) {
             return Ok(());
         }
-        let confidence = oracle.confidence.max(I80F48::ZERO);
+        let confidence = cb_confidence(self.config.oracle_setup, &oracle);
 
         // Without a usable reference there is nothing to compare against. The breaker seeds
         // references at enable-time (warm-cache gate) or on the first observation, so this only
@@ -1173,7 +1193,7 @@ impl BankImpl for Bank {
             return Ok(());
         }
 
-        let confidence = oracle.confidence.max(I80F48::ZERO);
+        let confidence = cb_confidence(self.config.oracle_setup, &oracle);
         let deviation_bps = cb_confidence_adjusted_deviation_bps(current, ref_price, confidence);
         let tiers = &self.config.cb_deviation_bps_tiers;
 
@@ -1578,6 +1598,42 @@ impl BankImpl for Bank {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    fn bank(limit: u64, assets: f64) -> Bank {
+        let mut b = Bank::zeroed();
+        b.config.deposit_limit = limit;
+        b.asset_share_value = I80F48::ONE.into();
+        b.total_asset_shares = I80F48::from_num(assets).into();
+        b
+    }
+
+    #[test]
+    fn capacity_is_the_headroom_less_one_unit() {
+        assert_eq!(
+            bank(1_000, 998.0).get_remaining_deposit_capacity().unwrap(),
+            1
+        );
+        assert_eq!(
+            bank(1_000, 999.0).get_remaining_deposit_capacity().unwrap(),
+            0
+        );
+        assert_eq!(
+            bank(1_000, 999.5).get_remaining_deposit_capacity().unwrap(),
+            0
+        );
+        assert_eq!(
+            bank(1_000, 1_000.0)
+                .get_remaining_deposit_capacity()
+                .unwrap(),
+            0
+        );
     }
 }
 
@@ -2456,6 +2512,41 @@ mod cb_tests {
     }
 
     #[test]
+    fn static_confidence_band_does_not_widen_breaker() {
+        // Raw delta 6% with a 2% band: a Pyth bank discounts it to 4% (no breach), but a Scope or
+        // Switchboard band is an admin-set haircut, so the full 6% counts on both CB paths.
+        let banded = |p: u32| OraclePriceWithConfidence {
+            price: price(p),
+            confidence: I80F48::from_num(2),
+            source_time: 0,
+        };
+        for (setup, trips) in [
+            (OracleSetup::PythPushOracle, false),
+            (OracleSetup::Scope, true),
+            (OracleSetup::ScopeKamino, true),
+            (OracleSetup::ScopeJuplend, true),
+            (OracleSetup::SwitchboardPull, true),
+            (OracleSetup::KaminoSwitchboardPull, true),
+        ] {
+            let mut b = make_cb_bank();
+            b.config.oracle_setup = setup;
+            b.cb_reference_price = price(100).into();
+            assert_eq!(
+                b.cb_price_gate(banded(106)).is_err(),
+                trips,
+                "{setup:?} gate"
+            );
+
+            let mut b = make_cb_bank();
+            b.config.oracle_setup = setup;
+            b.update_circuit_breaker(1_000, 1_000, obs(price(100)))
+                .unwrap();
+            b.update_circuit_breaker(1_001, 1_002, banded(106)).unwrap();
+            assert_eq!(b.cb_tier != 0, trips, "{setup:?} pulse");
+        }
+    }
+
+    #[test]
     fn price_gate_trips_on_long_window_deviation() {
         // A slow-walked price keeps the EMA reference close to spot (per-pulse deviation is
         // small) while drifting far from the long-window anchor — the gate must still trip.
@@ -2685,6 +2776,13 @@ mod cb_tests {
     }
 }
 
+/// Emissions that lift `MIN_EMISSIONS_SHARE_SUPPLY` shares from a share value of 1 to exactly
+/// `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
+#[cfg(test)]
+pub(crate) fn emissions_up_to_share_value_limit() -> u64 {
+    ((MAX_EMISSIONS_ASSET_SHARE_VALUE - I80F48::ONE) * MIN_EMISSIONS_SHARE_SUPPLY).to_num()
+}
+
 /// `stream_emissions` adds deposits to a native bank's emissions stream and
 /// `pay_streamed_emissions` pays it into `asset_share_value`. Every figure is exact in I80F48.
 #[cfg(test)]
@@ -2884,6 +2982,7 @@ mod emissions_at_once {
     use bytemuck::Zeroable;
 
     const MIN: I80F48 = MIN_EMISSIONS_SHARE_SUPPLY;
+    const LIMIT: I80F48 = MAX_EMISSIONS_ASSET_SHARE_VALUE;
 
     /// A bank of `shares` at a share value of 1 that was never paid at once.
     fn bank_of(shares: I80F48) -> Bank {
@@ -2921,6 +3020,29 @@ mod emissions_at_once {
         bank.pay_emissions_at_once((MIN * 3).to_num()).unwrap();
         assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(6));
         assert_eq!(growth(&bank), I80F48::from_num(3));
+    }
+
+    /// A deposit that takes the share value to `LIMIT` is refused. One unit under lands, and
+    /// after it one more unit is refused.
+    #[test]
+    fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let mut bank = bank_of(MIN);
+        assert_eq!(
+            bank.pay_emissions_at_once(on_limit).unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        let mut bank = bank_of(MIN);
+        bank.pay_emissions_at_once(on_limit - 1).unwrap();
+        assert_eq!(
+            I80F48::from(bank.asset_share_value),
+            LIMIT - I80F48::ONE / MIN
+        );
+        assert_eq!(
+            bank.pay_emissions_at_once(1).unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
     }
 
     #[test]

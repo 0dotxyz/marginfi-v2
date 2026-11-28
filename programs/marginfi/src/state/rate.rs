@@ -1002,6 +1002,7 @@ mod realized_rates {
 #[cfg(test)]
 mod emissions_at_once {
     use super::*;
+    use crate::state::bank::emissions_up_to_share_value_limit;
     use bytemuck::Zeroable;
     use marginfi_type_crate::constants::{
         INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
@@ -1057,13 +1058,15 @@ mod emissions_at_once {
         );
     }
 
-    /// The largest deposit inside the shortest or longest rate window realizes no supply rate.
+    /// The largest deposit the share value limit lets in, inside the shortest or longest rate
+    /// window, realizes no supply rate.
     #[test]
     fn a_deposit_paid_at_once_realizes_no_supply_rate() {
         for window in [INTEREST_MIN_WINDOW_SECONDS, INTEREST_MAX_WINDOW_SECONDS] {
             let mut bank = bank_of(MIN);
             bank.take_rate_reading(I80F48::ONE, T0).unwrap();
-            bank.pay_emissions_at_once(u64::MAX).unwrap();
+            bank.pay_emissions_at_once(emissions_up_to_share_value_limit() - 1)
+                .unwrap();
 
             let now = T0 + i64::from(window);
             let index_now = yield_index_of(&bank, I80F48::ONE).unwrap();

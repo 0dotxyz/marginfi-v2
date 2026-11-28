@@ -55,7 +55,7 @@ pub const ORDER_ACTIVE_TAGS: usize = 2;
 /// Compile-time guard to ensure ORDER_ACTIVE_TAGS stays 2 as assumed
 /// in several places in the code for simplicity.
 /// It can be removed when orders are extended to allow more balances.
-pub const _: () = assert!(ORDER_ACTIVE_TAGS == 2);
+const _: () = assert!(ORDER_ACTIVE_TAGS == 2);
 /// Padding length (in bytes) to preserve `Order` layout when more balances are added.
 pub const ORDER_TAG_PADDING: usize = 32;
 
@@ -126,7 +126,7 @@ pub const BANK_RATE_READING_SPACING_SECONDS: i64 = 10_800; // 3 hours
 /// Rate readings a bank keeps: the spacings in `INTEREST_MAX_WINDOW_SECONDS` plus one, the count at
 /// which a bank priced every spacing still holds a reading a full max window old.
 pub const BANK_RATE_READINGS: usize = 17;
-pub const _: () = assert!(
+const _: () = assert!(
     (BANK_RATE_READINGS as i64 - 1) * BANK_RATE_READING_SPACING_SECONDS
         >= INTEREST_MAX_WINDOW_SECONDS as i64
 );
@@ -189,6 +189,10 @@ pub const PREMIUM_ACTIVE: u64 = 1 << 13;
 /// `propagate_kamino_market_emergency`. Worth zero for Initial margin, exactly like a reserve in
 /// emergency mode.
 pub const KAMINO_MARKET_EMERGENCY: u64 = 1 << 14;
+
+/// JupLend's global liquidity, token reserve, or Earn supply position is halted. Refreshed by
+/// `propagate_juplend_emergency`; Initial collateral value is zero until the next refresh clears it.
+pub const JUPLEND_EMERGENCY: u64 = 1 << 15;
 
 pub const GROUP_FLAGS: u64 = PERMISSIONLESS_BAD_DEBT_SETTLEMENT_FLAG
     | FREEZE_SETTINGS
