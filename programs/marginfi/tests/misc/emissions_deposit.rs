@@ -1,7 +1,9 @@
 use fixed::types::I80F48;
 use fixtures::{assert_custom_error, bank::BankFixture, native, prelude::*};
 use marginfi::{
-    assert_eq_with_tolerance, constants::MIN_EMISSIONS_SHARE_SUPPLY, prelude::MarginfiError,
+    assert_eq_with_tolerance,
+    constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY},
+    prelude::MarginfiError,
     state::bank::BankImpl,
 };
 use marginfi_type_crate::constants::{EMISSIONS_STREAM_MAX_SECONDS, EMISSIONS_STREAM_MIN_SECONDS};
@@ -15,6 +17,12 @@ const EMISSIONS_PER_SECOND: u64 = 500;
 const STREAM_SECONDS: u64 = 100_000;
 /// Seconds a visitor holds in the streamed tests, in which the stream pays 12.5 USDC.
 const HOLD_SECONDS: i64 = 25_000;
+
+/// Native emissions that lift `MIN_EMISSIONS_SHARE_SUPPLY` shares from a share value of 1 to
+/// exactly `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
+fn emissions_up_to_share_value_limit() -> u64 {
+    ((MAX_EMISSIONS_ASSET_SHARE_VALUE - I80F48::ONE) * MIN_EMISSIONS_SHARE_SUPPLY).to_num()
+}
 
 /// How a test pays same-bank emissions: at once, or streamed over `STREAM_SECONDS`.
 #[derive(Clone, Copy)]
@@ -518,6 +526,44 @@ async fn emissions_deposit_succeeds_at_minimum_share_supply(payout: Payout) -> a
     Ok(())
 }
 
+/// A deposit that would take the share value to `MAX_EMISSIONS_ASSET_SHARE_VALUE` is refused
+/// and no token moves. One native unit under it lands.
+#[test_case(Payout::AtOnce; "at once")]
+#[test_case(Payout::Streamed; "streamed")]
+#[tokio::test]
+async fn emissions_deposit_fails_at_the_share_value_limit(payout: Payout) -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+
+    let floor = MIN_EMISSIONS_SHARE_SUPPLY.to_num::<u64>();
+    let depositor = test_f.create_marginfi_account().await;
+    let depositor_usdc = test_f.usdc_mint.create_token_account_and_mint_to(10).await;
+    depositor
+        .try_bank_deposit(depositor_usdc.key, usdc_bank, floor as f64 / 1e6, None)
+        .await?;
+
+    let up_to_limit = emissions_up_to_share_value_limit();
+    let funding = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(2_000)
+        .await;
+    let res = try_emissions_deposit(usdc_bank, payout, up_to_limit, funding.key).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::EmissionsUpdateError);
+    let bank = usdc_bank.load().await;
+    assert_eq!(I80F48::from(bank.asset_share_value), I80F48::ONE);
+    assert_eq!(I80F48::from(bank.emissions_stream_pending), I80F48::ZERO);
+    assert_eq!(funding.balance().await, native!(2_000, "USDC"));
+
+    try_emissions_deposit(usdc_bank, payout, up_to_limit - 1, funding.key).await?;
+    wait_for_payout(&test_f, usdc_bank, payout).await?;
+    let bank = usdc_bank.load().await;
+    assert_eq!(
+        I80F48::from(bank.asset_share_value),
+        MAX_EMISSIONS_ASSET_SHARE_VALUE - I80F48::ONE / MIN_EMISSIONS_SHARE_SUPPLY
+    );
+    Ok(())
+}
+
 /// A USDC bank holding a 100 USDC deposit, and the second the deposit was made.
 async fn usdc_bank_with_a_holder() -> anyhow::Result<(TestFixture, i64)> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -829,5 +875,67 @@ async fn the_emissions_stream_waits_while_the_supply_is_under_the_minimum() -> a
         I80F48::from_num(donation - paid)
     );
     assert_eq!(bank.emissions_stream_seconds, seconds - 1_000);
+    Ok(())
+}
+
+/// The stream holds while paying all of it would reach `MAX_EMISSIONS_ASSET_SHARE_VALUE`: streamed
+/// over twice the floor, it pays nothing and spends no seconds once withdrawals leave the floor.
+#[tokio::test]
+async fn the_emissions_stream_waits_while_it_is_over_the_share_value_limit() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    let feeds = [PYTH_USDC_FEED, PYTH_SOL_FEED];
+
+    let floor = MIN_EMISSIONS_SHARE_SUPPLY.to_num::<u64>();
+    let depositor = test_f.create_marginfi_account().await;
+    let depositor_usdc = test_f.usdc_mint.create_token_account_and_mint_to(10).await;
+    depositor
+        .try_bank_deposit(
+            depositor_usdc.key,
+            usdc_bank,
+            2.0 * floor as f64 / 1e6,
+            None,
+        )
+        .await?;
+    let funding = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(2_000)
+        .await;
+    let donation = emissions_up_to_share_value_limit();
+    let seconds = STREAM_SECONDS;
+    usdc_bank
+        .try_emissions_deposit_streamed(donation, seconds, funding.key)
+        .await?;
+    depositor
+        .try_bank_withdraw(depositor_usdc.key, usdc_bank, floor as f64 / 1e6, None)
+        .await?;
+
+    let now = test_f.get_clock().await.unix_timestamp;
+    test_f.pin_clock(now + seconds as i64, &feeds).await;
+    test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
+    let bank = usdc_bank.load().await;
+    assert_eq!(
+        I80F48::from(bank.total_asset_shares),
+        MIN_EMISSIONS_SHARE_SUPPLY
+    );
+    assert_eq!(I80F48::from(bank.asset_share_value), I80F48::ONE);
+    assert_eq!(
+        I80F48::from(bank.emissions_stream_pending),
+        I80F48::from_num(donation)
+    );
+    assert_eq!(bank.emissions_stream_seconds, seconds);
+
+    depositor
+        .try_bank_deposit(depositor_usdc.key, usdc_bank, floor as f64 / 1e6, None)
+        .await?;
+    test_f.pin_clock(now + 2 * seconds as i64, &feeds).await;
+    test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
+    let bank = usdc_bank.load().await;
+    assert_eq!(
+        I80F48::from(bank.asset_share_value),
+        I80F48::from_num(500.5)
+    );
+    assert_eq!(I80F48::from(bank.emissions_stream_pending), I80F48::ZERO);
+    assert_eq!(bank.emissions_stream_seconds, 0);
     Ok(())
 }

@@ -234,6 +234,8 @@ pub trait BankImpl {
     fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult;
     fn stream_emissions(&mut self, amount: u64, seconds: u64) -> MarginfiResult;
     fn pay_streamed_emissions(&mut self, seconds: u64) -> MarginfiResult;
+    fn emissions_under_share_value_limit(&self) -> MarginfiResult<bool>;
+    fn check_emissions_under_share_value_limit(&self) -> MarginfiResult;
     fn update_cache_price(
         &mut self,
         oracle_price: Option<OraclePriceWithMultiplier>,
@@ -890,11 +892,7 @@ impl BankImpl for Bank {
     fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult {
         let share_value_before = I80F48::from(self.asset_share_value);
         self.pay_depositors(I80F48::from_num(amount))?;
-        check!(
-            I80F48::from(self.asset_share_value) < MAX_EMISSIONS_ASSET_SHARE_VALUE,
-            MarginfiError::EmissionsUpdateError,
-            "Emissions would raise asset share value to or above the limit"
-        );
+        self.check_emissions_under_share_value_limit()?;
         if share_value_before == I80F48::ZERO {
             return Ok(());
         }
@@ -923,14 +921,17 @@ impl BankImpl for Bank {
             .and_then(|shift| shift.checked_add(left)?.checked_round()?.checked_to_num())
             .ok_or_else(math_error!())?;
         self.emissions_stream_pending = total.into();
-        Ok(())
+        self.check_emissions_under_share_value_limit()
     }
 
     /// Pays depositors `seconds` of the emissions stream through `asset_share_value`. The stream
-    /// pauses while the share supply is under `MIN_EMISSIONS_SHARE_SUPPLY`.
+    /// pauses under `MIN_EMISSIONS_SHARE_SUPPLY` shares and while it is over the share value limit.
     fn pay_streamed_emissions(&mut self, seconds: u64) -> MarginfiResult {
         let left = self.emissions_stream_seconds;
-        if left == 0 || I80F48::from(self.total_asset_shares) < MIN_EMISSIONS_SHARE_SUPPLY {
+        if left == 0
+            || I80F48::from(self.total_asset_shares) < MIN_EMISSIONS_SHARE_SUPPLY
+            || !self.emissions_under_share_value_limit()?
+        {
             return Ok(());
         }
         let pending = I80F48::from(self.emissions_stream_pending);
@@ -945,6 +946,25 @@ impl BankImpl for Bank {
         self.pay_depositors(paid)?;
         self.emissions_stream_pending = (pending - paid).into();
         self.emissions_stream_seconds = left.saturating_sub(seconds);
+        Ok(())
+    }
+
+    /// True if the share value stays under `MAX_EMISSIONS_ASSET_SHARE_VALUE` with the whole
+    /// emissions stream paid at the current share supply.
+    fn emissions_under_share_value_limit(&self) -> MarginfiResult<bool> {
+        let shares = I80F48::from(self.total_asset_shares);
+        Ok(self
+            .get_asset_amount(shares)?
+            .checked_add(self.emissions_stream_pending.into())
+            .is_some_and(|paid| paid < MAX_EMISSIONS_ASSET_SHARE_VALUE.saturating_mul(shares)))
+    }
+
+    fn check_emissions_under_share_value_limit(&self) -> MarginfiResult {
+        check!(
+            self.emissions_under_share_value_limit()?,
+            MarginfiError::EmissionsUpdateError,
+            "Emissions would raise asset share value to or above the limit"
+        );
         Ok(())
     }
 
@@ -2794,6 +2814,7 @@ mod emissions_stream {
     };
 
     const MIN: I80F48 = MIN_EMISSIONS_SHARE_SUPPLY;
+    const LIMIT: I80F48 = MAX_EMISSIONS_ASSET_SHARE_VALUE;
 
     /// A bank of `shares` at a share value of 1, streaming `pending` over `seconds`.
     fn streaming_bank(shares: I80F48, pending: u64, seconds: u64) -> Bank {
@@ -2878,12 +2899,89 @@ mod emissions_stream {
         assert_eq!(bank.emissions_stream_seconds, 9);
     }
 
-    /// The largest pending over the longest period and the smallest paying supply: all but the
-    /// last second, then a span past the end, pay without overflowing.
+    /// The stream holds while paying all of it would take the share value to `LIMIT`: one unit
+    /// under pays in full, on it and one over nothing is paid and no second is spent.
+    #[test]
+    fn the_stream_pauses_while_paying_it_all_would_reach_the_share_value_limit() {
+        let on_limit = emissions_up_to_share_value_limit();
+        for pending in [on_limit, on_limit + 1] {
+            let mut bank = streaming_bank(MIN, pending, 10);
+            let before = bank;
+            bank.pay_streamed_emissions(1).unwrap();
+            bank.pay_streamed_emissions(10).unwrap();
+            assert_eq!(bank, before);
+        }
+
+        let mut bank = streaming_bank(MIN, on_limit - 1, 10);
+        bank.pay_streamed_emissions(10).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(
+            I80F48::from(bank.asset_share_value),
+            LIMIT - I80F48::ONE / MIN
+        );
+    }
+
+    /// A deposit is refused when the stream it leaves would take the share value to `LIMIT` if
+    /// paid at once: on the limit alone, and one unit added to a stream one unit under it.
+    #[test]
+    fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let mut bank = streaming_bank(MIN, 0, 0);
+        assert_eq!(
+            bank.stream_emissions(on_limit, 100_000).unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        let mut bank = streaming_bank(MIN, 0, 0);
+        bank.stream_emissions(on_limit - 1, 100_000).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(on_limit - 1));
+        assert_eq!(
+            bank.stream_emissions(1, 100_000).unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+    }
+
+    /// Past any token supply the limit check holds the stream, it never fails: 2^70 shares, where
+    /// a thousand times the supply saturates, pay the largest stream, and a total that overflows holds.
+    #[test]
+    fn the_limit_check_saturates_past_any_token_supply() {
+        let shares = I80F48::ONE << 70;
+        let mut bank = streaming_bank(shares, u64::MAX, 1);
+        bank.pay_streamed_emissions(1).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(
+            I80F48::from(bank.asset_share_value),
+            I80F48::ONE + I80F48::from_num(u64::MAX) / shares
+        );
+
+        let mut bank = streaming_bank(shares, 0, 1);
+        bank.emissions_stream_pending = I80F48::MAX.into();
+        let before = bank;
+        bank.pay_streamed_emissions(1).unwrap();
+        assert_eq!(bank, before);
+    }
+
+    /// A bank whose share value a socialized loss took to zero still pays its stream: 512,000 over
+    /// 2^20 shares lifts it to 0.48828125.
+    #[test]
+    fn a_zero_share_value_still_pays_the_stream() {
+        let mut bank = streaming_bank(MIN, 512_000, 10);
+        bank.asset_share_value = I80F48::ZERO.into();
+        bank.pay_streamed_emissions(10).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(
+            I80F48::from(bank.asset_share_value),
+            I80F48::from_num(0.48828125)
+        );
+    }
+
+    /// The largest pending over the longest period, over 2^55 shares (the smallest power of two
+    /// it fits): all but the last second, then a span past the end, pay without overflowing.
     #[test]
     fn the_largest_stream_cannot_overflow() {
         let max = EMISSIONS_STREAM_MAX_SECONDS;
-        let mut bank = streaming_bank(MIN, u64::MAX, max);
+        let shares = I80F48::from_num(1u64 << 55);
+        let mut bank = streaming_bank(shares, u64::MAX, max);
         bank.pay_streamed_emissions(max - 1).unwrap();
         let paid = I80F48::from_num(u64::MAX) / I80F48::from_num(max) * I80F48::from_num(max - 1);
         assert_eq!(pending(&bank), I80F48::from_num(u64::MAX) - paid);
@@ -2892,7 +2990,7 @@ mod emissions_stream {
         assert_eq!(pending(&bank), I80F48::ZERO);
         assert_eq!(
             I80F48::from(bank.asset_share_value),
-            I80F48::ONE + paid / MIN + (I80F48::from_num(u64::MAX) - paid) / MIN
+            I80F48::ONE + paid / shares + (I80F48::from_num(u64::MAX) - paid) / shares
         );
     }
 
@@ -2941,10 +3039,12 @@ mod emissions_stream {
     /// tokens (9 decimals), moves the seconds left by under half a second, so they stay put.
     #[test]
     fn the_smallest_deposit_cannot_speed_up_or_slow_down_a_stream() {
+        let thousand_tokens = 1_000_000_000_000u64;
         for seconds in [EMISSIONS_STREAM_MIN_SECONDS, EMISSIONS_STREAM_MAX_SECONDS] {
-            let mut bank = streaming_bank(MIN, 1_000_000_000_000, 604_800);
+            let mut bank =
+                streaming_bank(I80F48::from_num(thousand_tokens), thousand_tokens, 604_800);
             bank.stream_emissions(1, seconds).unwrap();
-            assert_eq!(pending(&bank), I80F48::from_num(1_000_000_000_001u64));
+            assert_eq!(pending(&bank), I80F48::from_num(thousand_tokens + 1));
             assert_eq!(bank.emissions_stream_seconds, 604_800);
         }
     }
@@ -2960,13 +3060,13 @@ mod emissions_stream {
         assert_eq!(bank.emissions_stream_seconds, 302_400);
     }
 
-    /// The largest deposits over the longest period cannot overflow. Two equal halves average their
-    /// seconds left, and a half second rounds up.
+    /// The largest deposits over the longest period cannot overflow, over the 2^56 shares both
+    /// fit. Two equal halves average their seconds left, and a half second rounds up.
     #[test]
     fn the_largest_deposits_cannot_overflow() {
         let max = EMISSIONS_STREAM_MAX_SECONDS;
         for (left, merged) in [(max, max), (1, max / 2 + 1)] {
-            let mut bank = streaming_bank(MIN, u64::MAX, left);
+            let mut bank = streaming_bank(I80F48::from_num(1u64 << 56), u64::MAX, left);
             bank.stream_emissions(u64::MAX, max).unwrap();
             assert_eq!(pending(&bank), I80F48::from_num(u64::MAX) * 2);
             assert_eq!(bank.emissions_stream_seconds, merged);
@@ -3042,6 +3142,32 @@ mod emissions_at_once {
         assert_eq!(
             bank.pay_emissions_at_once(1).unwrap_err(),
             MarginfiError::EmissionsUpdateError.into()
+        );
+    }
+
+    /// With one unit streaming, a deposit one unit under the limit is refused: the stream would
+    /// then reach it. Two units under lands.
+    #[test]
+    fn a_deposit_is_refused_when_the_stream_would_then_reach_the_limit() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let streaming_one_unit = || {
+            let mut bank = bank_of(MIN);
+            bank.emissions_stream_pending = I80F48::ONE.into();
+            bank.emissions_stream_seconds = 10;
+            bank
+        };
+        assert_eq!(
+            streaming_one_unit()
+                .pay_emissions_at_once(on_limit - 1)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        let mut bank = streaming_one_unit();
+        bank.pay_emissions_at_once(on_limit - 2).unwrap();
+        assert_eq!(
+            I80F48::from(bank.asset_share_value),
+            LIMIT - I80F48::from_num(2) / MIN
         );
     }
 

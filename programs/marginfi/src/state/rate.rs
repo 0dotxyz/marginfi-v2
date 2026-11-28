@@ -29,7 +29,10 @@ use crate::state::price::{
     OraclePriceFeedAdapter,
 };
 use crate::{
-    check, constants::MIN_EMISSIONS_SHARE_SUPPLY, math_error, prelude::*,
+    check,
+    constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY},
+    math_error,
+    prelude::*,
     utils::is_integration_asset_tag,
 };
 use anchor_lang::prelude::*;
@@ -102,10 +105,12 @@ pub struct NativeRateModel {
     curve: LendingCurve,
     assets: I80F48,
     liabilities: I80F48,
-    /// Native units of streamed emissions paid per year, shared by every deposit once the supply
-    /// reaches `stream_min_assets`.
+    share_value: I80F48,
+    /// Native units of streamed emissions paid per year, shared by every deposit at a supply that
+    /// reaches `stream_min_assets` and fits `stream_pending` under the share value limit.
     stream_per_year: I80F48,
     stream_min_assets: I80F48,
+    stream_pending: I80F48,
 }
 
 impl NativeRateModel {
@@ -114,8 +119,10 @@ impl NativeRateModel {
             curve: LendingCurve::new(&bank.config.interest_rate_config)?,
             assets: bank.get_asset_amount(bank.total_asset_shares.into())?,
             liabilities: bank.get_liability_amount(bank.total_liability_shares.into())?,
+            share_value: bank.asset_share_value.into(),
             stream_per_year: emissions_stream_rate(bank)?.saturating_mul(SECONDS_PER_YEAR),
             stream_min_assets: bank.get_asset_amount(MIN_EMISSIONS_SHARE_SUPPLY)?,
+            stream_pending: bank.emissions_stream_pending.into(),
         })
     }
 
@@ -129,12 +136,15 @@ impl NativeRateModel {
         if assets == I80F48::ZERO {
             return Ok(I80F48::ZERO);
         }
-        let emissions = if self.stream_per_year == I80F48::ZERO || assets < self.stream_min_assets {
-            I80F48::ZERO
-        } else {
+        let stream_pays = self.stream_per_year != I80F48::ZERO
+            && assets >= self.stream_min_assets
+            && self.stream_under_share_value_limit(assets);
+        let emissions = if stream_pays {
             self.stream_per_year
                 .checked_div(assets)
                 .ok_or_else(math_error!())?
+        } else {
+            I80F48::ZERO
         };
         if self.liabilities == I80F48::ZERO {
             return Ok(emissions);
@@ -148,6 +158,15 @@ impl NativeRateModel {
             .lending_rate(utilization)?
             .checked_add(emissions)
             .ok_or_else(math_error!())?)
+    }
+
+    /// `emissions_under_share_value_limit` at a supply of `assets` native units: true if the whole
+    /// stream, paid to it, leaves the share value under `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
+    fn stream_under_share_value_limit(&self, assets: I80F48) -> bool {
+        assets
+            .checked_add(self.stream_pending)
+            .and_then(|paid| self.share_value.checked_mul(paid))
+            .is_some_and(|grown| grown < MAX_EMISSIONS_ASSET_SHARE_VALUE.saturating_mul(assets))
     }
 }
 
@@ -742,6 +761,7 @@ mod native_dilution {
 #[cfg(test)]
 mod emissions_stream {
     use super::*;
+    use crate::state::bank::emissions_up_to_share_value_limit;
     use bytemuck::Zeroable;
     use marginfi_type_crate::types::{
         make_points, milli_to_u32, InterestRateConfig, INTEREST_CURVE_SEVEN_POINT,
@@ -819,6 +839,44 @@ mod emissions_stream {
         assert_eq!(rate_at(&bank, 3), SECONDS_PER_YEAR / (min + I80F48::ONE));
     }
 
+    /// The stream counts only at a supply it fits under the share value limit: 999 a share over
+    /// the smallest supply does not, one unit less does, and so does one more unit of supply.
+    #[test]
+    fn the_stream_counts_only_while_it_fits_under_the_share_value_limit() {
+        let min = MIN_EMISSIONS_SHARE_SUPPLY;
+        let up_to_limit = emissions_up_to_share_value_limit();
+        let pace = |pending: u64| I80F48::from_num(pending) / I80F48::from_num(1_000);
+
+        let on_limit = streaming_bank(min, up_to_limit, 1_000);
+        assert_eq!(rate_at(&on_limit, 0), I80F48::ZERO);
+        assert_eq!(
+            rate_at(&on_limit, 1),
+            pace(up_to_limit) * SECONDS_PER_YEAR / (min + I80F48::ONE)
+        );
+
+        let under_limit = streaming_bank(min, up_to_limit - 1, 1_000);
+        assert_eq!(
+            rate_at(&under_limit, 0),
+            pace(up_to_limit - 1) * SECONDS_PER_YEAR / min
+        );
+    }
+
+    /// Past any token supply the limit check counts no stream, it never fails: at a share value
+    /// of 512, 2^69 native units count it and 2^70 overflow the grown total.
+    #[test]
+    fn a_supply_that_overflows_the_limit_check_counts_no_stream() {
+        let rate_over = |shares: I80F48| {
+            let mut bank = streaming_bank(shares, 1_000, 1_000);
+            bank.asset_share_value = I80F48::from_num(512).into();
+            rate_at(&bank, 0)
+        };
+        assert_eq!(
+            rate_over(I80F48::ONE << 60),
+            SECONDS_PER_YEAR / (I80F48::ONE << 69)
+        );
+        assert_eq!(rate_over(I80F48::ONE << 61), I80F48::ZERO);
+    }
+
     /// A year of `pay_streamed_emissions` at one native unit a second grows the share value by the
     /// rate the model counted for it.
     #[test]
@@ -830,22 +888,33 @@ mod emissions_stream {
         assert_eq!(I80F48::from(bank.asset_share_value) - I80F48::ONE, counted);
     }
 
-    /// The largest stream, `u64::MAX` in its last second, saturates its yearly pace. Over the
-    /// smallest paying supply it prices down to a share value of 2^-20 and fails below it.
+    /// The largest stream, `u64::MAX` in its last second, saturates its yearly pace. At a share
+    /// value of 1 it counts from the smallest supply it fits, one past a 999th of it.
     #[test]
-    fn the_largest_stream_over_the_smallest_supply_is_priced_down_to_its_limit() {
+    fn the_largest_stream_counts_from_the_smallest_supply_it_fits() {
+        let fits_from = u64::MAX / 999 + 1;
+        let bank = streaming_bank(I80F48::from_num(fits_from - 1), u64::MAX, 1);
+        assert_eq!(rate_at(&bank, 0), I80F48::ZERO);
+        assert_eq!(rate_at(&bank, 1), I80F48::MAX / I80F48::from_num(fits_from));
+    }
+
+    /// The largest stream that fits the smallest paying supply, in its last second, is priced down
+    /// to a share value of 2^-44. Below it the rate overflows.
+    #[test]
+    fn the_largest_fitting_stream_is_priced_down_to_a_share_value_of_2_pow_minus_44() {
+        let min = MIN_EMISSIONS_SHARE_SUPPLY;
+        let largest = (MAX_EMISSIONS_ASSET_SHARE_VALUE * min).to_num::<u64>() - 1;
         let rate_at_share_value = |share_value: I80F48| {
-            let mut bank = streaming_bank(MIN_EMISSIONS_SHARE_SUPPLY, u64::MAX, 1);
+            let mut bank = streaming_bank(min, largest, 1);
             bank.asset_share_value = share_value.into();
             NativeRateModel::new(&bank).unwrap().rate_at(0)
         };
         assert_eq!(
-            rate_at_share_value(I80F48::ONE).unwrap(),
-            I80F48::MAX / MIN_EMISSIONS_SHARE_SUPPLY
+            rate_at_share_value(I80F48::ONE >> 44).unwrap(),
+            (I80F48::from_num(largest) * SECONDS_PER_YEAR) << 24
         );
-        assert_eq!(rate_at_share_value(I80F48::ONE >> 20).unwrap(), I80F48::MAX);
         assert_eq!(
-            rate_at_share_value(I80F48::ONE >> 21).unwrap_err(),
+            rate_at_share_value(I80F48::ONE >> 45).unwrap_err(),
             MarginfiError::MathError.into()
         );
     }
