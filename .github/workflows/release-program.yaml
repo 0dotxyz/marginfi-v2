@@ -51,14 +51,8 @@ jobs:
         with:
           program_lib_name: ${{ env.PROGRAM_LIB_NAME }}
 
-      - name: Patch IDL and TS files
-        run: |
-          cargo run \
-            --release \
-            --package p0-cli \
-            -- patch-idl target/idl/${{ env.PROGRAM_LIB_NAME }}.json
-          rm target/idl/${{ env.PROGRAM_LIB_NAME }}.json
-          mv target/idl/${{ env.PROGRAM_LIB_NAME }}_patched.json target/idl/${{ env.PROGRAM_LIB_NAME }}.json
+      # build-program.sh prepares the published IDL name. The old p0-cli
+      # patch-idl command no longer exists in the current CLI.
 
       # Display contents of /target/deploy and /target/idl
       - run: ls -l target/deploy

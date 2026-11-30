@@ -1,5 +1,38 @@
 # IDL Distill Scripts Guide
 
+## Project 0 explorer metadata
+
+`./scripts/build-program.sh marginfi mainnet` and
+`./scripts/build-program.sh marginfi staging` set the generated JSON IDL's
+`metadata.name` to `project0` after a successful Anchor build. The release workflow
+uses this helper before uploading the IDL buffer. Rust module/crate names, program
+addresses, account layouts, instruction discriminators, and generated TypeScript
+type names remain unchanged.
+
+When building with Anchor directly, prepare the JSON before publishing it:
+
+```sh
+python3 scripts/prepare_program_idl.py target/idl/marginfi.json
+```
+
+Run the IDL preservation checks with:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_prepare_program_idl.py'
+```
+
+The updated embedded `security_txt!` values take effect only after upgrading the
+program binary. Publish the prepared IDL separately for both mainnet
+(`MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA`) and staging
+(`stag8sTKds2h4KzjUw3zKTsxbqvT4XKHdaR9X9E6Rct`) through the team's normal
+authority/multisig process. An IDL name change does not rename existing SDK exports.
+
+LST token metadata is independent of the lending program and its IDL. After the
+app team publishes the replacement JSON and logo on the Project 0 domain, the
+LST metadata update authority must update the Metaplex metadata URI for mint
+`LSTxxxnJzKDFSLr4dUkPcmCf5VyryEqzPLz5j4bpxFp` to the new JSON URL.
+Merging or deploying this repository does not perform that token metadata update.
+
 ## IDL layout
 
 The repo now keeps two IDL sets:

@@ -1,4 +1,6 @@
 #!/usr/bin/env sh
+set -e
+
 ROOT=$(git rev-parse --show-toplevel)
 cd $ROOT
 
@@ -24,3 +26,7 @@ fi
 cmd="anchor build -p $program_lib_name -- $features"
 echo "Running: $cmd"
 eval "$cmd"
+
+if [ "$program_lib_name" = "marginfi" ]; then
+    python3 scripts/prepare_program_idl.py target/idl/marginfi.json
+fi
