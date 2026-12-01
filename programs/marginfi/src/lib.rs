@@ -1316,10 +1316,10 @@ pub mod marginfi {
 use solana_security_txt::security_txt;
 #[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
-    name: "marginfi v2",
-    project_url: "https://app.marginfi.com/",
-    contacts: "email:security@mrgn.group",
-    policy: "https://github.com/mrgnlabs/marginfi-v2/blob/main/SECURITY.md",
+    name: "Project 0",
+    project_url: "https://app.0.xyz",
+    contacts: "email:hello@0.xyz",
+    policy: "https://github.com/0dotxyz/marginfi-v2/blob/main/SECURITY.md",
     preferred_languages: "en",
-    source_code: "https://github.com/mrgnlabs/marginfi-v2"
+    source_code: "https://github.com/0dotxyz/marginfi-v2"
 }
