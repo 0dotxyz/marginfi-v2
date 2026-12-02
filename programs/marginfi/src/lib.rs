@@ -829,6 +829,52 @@ pub mod marginfi {
         marginfi_account::sync_indexer_flags(ctx)
     }
 
+    /// (admin only) Enable LST unwinds into a SOL bank.
+    pub fn lending_pool_init_bank_unwind(
+        ctx: Context<LendingPoolInitBankUnwind>,
+        fee_multiplier_bps: u32,
+        max_pending_unwind_bps: u32,
+        min_unwind_lamports: u64,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_init_bank_unwind(
+            ctx,
+            fee_multiplier_bps,
+            max_pending_unwind_bps,
+            min_unwind_lamports,
+        )
+    }
+
+    /// (admin only) Update a SOL bank's unwind settings.
+    pub fn lending_pool_configure_bank_unwind(
+        ctx: Context<LendingPoolConfigureBankUnwind>,
+        fee_multiplier_bps: u32,
+        max_pending_unwind_bps: u32,
+        min_unwind_lamports: u64,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_configure_bank_unwind(
+            ctx,
+            fee_multiplier_bps,
+            max_pending_unwind_bps,
+            min_unwind_lamports,
+        )
+    }
+
+    /// (account authority only) Repay all SOL debt with LST collateral redeemed through the
+    /// SPL Stake Pool; the SOL reaches the bank at settlement. The unwind fee goes to the
+    /// protocol. Remaining accounts: the usual banks and oracles for the health check.
+    pub fn lending_account_unwind_lst<'info>(
+        ctx: Context<'info, LendingAccountUnwindLst<'info>>,
+        max_lst_in: u64,
+    ) -> MarginfiResult {
+        marginfi_account::lending_account_unwind_lst(ctx, max_lst_in)
+    }
+
+    /// (permissionless) Move a settled unwind's SOL into the SOL bank's liquidity vault. The stake
+    /// rewards above principal go to SOL depositors.
+    pub fn lending_pool_settle_unwind(ctx: Context<LendingPoolSettleUnwind>) -> MarginfiResult {
+        marginfi_account::lending_pool_settle_unwind(ctx)
+    }
+
     /// (Permissionless) Refresh the cached oracle price for a bank.
     pub fn lending_pool_pulse_bank_price_cache<'info>(
         ctx: Context<'info, LendingPoolPulseBankPriceCache<'info>>,

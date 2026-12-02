@@ -33,7 +33,8 @@ id-crate = { workspace = true }
 marginfi-type-crate = { workspace = true, features = ["anchor"] }
 spl-transfer-hook-interface = { workspace = true }
 spl-token-2022 = { workspace = true }
-solana-stake-interface = { workspace = true, features = ["borsh"] }
+solana-stake-interface = { workspace = true, features = ["borsh", "bincode", "sysvar"] }
+spl-stake-pool = { workspace = true }
 solana-vote-interface = { workspace = true }
 solana-sha256-hasher = { workspace = true }
 solana-borsh = { workspace = true }

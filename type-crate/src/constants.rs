@@ -4,6 +4,8 @@ use fixed_macro::types::I80F48;
 pub const LIQUIDITY_VAULT_AUTHORITY_SEED: &str = "liquidity_vault_auth";
 pub const INSURANCE_VAULT_AUTHORITY_SEED: &str = "insurance_vault_auth";
 pub const FEE_VAULT_AUTHORITY_SEED: &str = "fee_vault_auth";
+pub const UNWIND_CONFIG_SEED: &str = "unwind_config";
+pub const UNWIND_RECORD_SEED: &str = "unwind_record";
 
 pub const LIQUIDITY_VAULT_SEED: &str = "liquidity_vault";
 pub const INSURANCE_VAULT_SEED: &str = "insurance_vault";
@@ -273,6 +275,8 @@ pub mod discriminators {
     pub const REBALANCE_RECORD: [u8; 8] = [190, 69, 228, 114, 34, 217, 70, 102];
     pub const BANK_METADATA: [u8; 8] = [49, 207, 31, 34, 67, 225, 169, 186];
     pub const SAME_ASSET_EMODE_REGISTRY: [u8; 8] = [222, 21, 195, 149, 193, 72, 219, 31];
+    pub const UNWIND_CONFIG: [u8; 8] = [187, 41, 89, 56, 206, 212, 102, 102];
+    pub const UNWIND_RECORD: [u8; 8] = [211, 111, 57, 205, 6, 39, 193, 179];
 }
 
 pub mod ix_discriminators {
