@@ -9,7 +9,7 @@ use crate::{
         liquidation_record::{tag_adjusted_premium, tag_after_liquidation},
         marginfi_account::{
             check_pre_liquidation_condition_and_get_account_health,
-            clear_liquidation_price_cache_locks, get_health_components, stamp_health_cache,
+            clear_liquidation_price_cache_locks, finalize_health_cache, get_health_components,
             MarginfiAccountImpl,
         },
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -189,8 +189,8 @@ pub fn end_receivership<'info>(
     )?;
 
     clear_liquidation_price_cache_locks(marginfi_account, remaining_ais)?;
-    // This snapshot contains maintenance and equity values, but no initial-health pass.
-    stamp_health_cache(&mut post_hc, clock.unix_timestamp);
+    // Maintenance and equity only; the `*_COMPUTED` flags tell readers which values are present.
+    finalize_health_cache(&mut post_hc, clock.unix_timestamp);
     marginfi_account.set_health_cache(post_hc);
 
     // Claim premium at the old rates and refresh every liability's premium rate snapshot with

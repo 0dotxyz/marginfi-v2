@@ -75,7 +75,10 @@ import {
   simpleRefreshObligation,
   simpleRefreshReserve,
 } from "./utils/kamino-utils";
-import { assertBankrunTxFailed } from "./utils/genericTests";
+import {
+  assertBankrunTxFailed,
+  assertHealthCacheComputed,
+} from "./utils/genericTests";
 import {
   bigNumberToWrappedI80F48,
   wrappedI80F48toBigNumber,
@@ -850,6 +853,15 @@ describe("k20: Kamino same-asset emode", () => {
       ),
       [liquidator.wallet]
     );
+
+    // End of a liquidation computes maintenance and equity health, never initial.
+    const liquidated = await bankrunProgram.account.marginfiAccount.fetch(
+      liquidateeAccount
+    );
+    assertHealthCacheComputed(liquidated.healthCache, {
+      maint: true,
+      equity: true,
+    });
   });
 
   it("(admin) same-asset deleverage can improve a tightened Kamino/P0 position", async () => {
@@ -938,6 +950,16 @@ describe("k20: Kamino same-asset emode", () => {
       ),
       [riskAdmin.wallet]
     );
+
+    // The Kamino withdraw inside the deleverage defers its health check, so the cache comes from
+    // the end of the deleverage: maintenance and equity, never initial.
+    const deleveraged = await bankrunProgram.account.marginfiAccount.fetch(
+      deleverageeAccount
+    );
+    assertHealthCacheComputed(deleveraged.healthCache, {
+      maint: true,
+      equity: true,
+    });
   });
 
   it("(admin) Kamino/P0 bad-debt haircut preserves the equity buffer and deleverages", async () => {

@@ -39,16 +39,16 @@ use std::{
     collections::BTreeSet,
 };
 
-/// Stamp a snapshot without asserting that it contains a complete health calculation.
-pub(crate) fn stamp_health_cache(cache: &mut HealthCache, now: i64) {
+/// Call only after every health computation the instruction ran into `cache` has succeeded; this
+/// marks the engine as OK. `pulse_health`, which records engine failures instead of reverting, sets
+/// its flags itself. The `*_COMPUTED` flags, set by `get_health_components`, say which components
+/// the cache holds.
+pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) {
     cache.timestamp = now;
     cache.program_version = PROGRAM_VERSION;
-}
-
-/// Call only after a successful health computation; this marks the engine as OK.
-pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) {
-    stamp_health_cache(cache, now);
     cache.set_engine_ok(true);
+    // A pass that succeeds can still have valued a stale asset oracle at zero; it records why.
+    cache.set_oracle_ok(cache.internal_err == 0);
 }
 
 /// Returns the number of remaining accounts required for a bank (bank account + oracle/venue accounts).
@@ -1364,6 +1364,7 @@ pub fn get_health_components<'info>(
                 cache.liability_value_equity = total_liabilities.into();
             }
         }
+        cache.set_computed(requirement_type);
     }
 
     Ok((total_assets, total_liabilities))
@@ -2925,20 +2926,33 @@ mod test {
     use super::*;
     use bytemuck::Zeroable;
     use fixed_macro::types::I80F48;
-    use marginfi_type_crate::types::{basis_to_u32, ENGINE_OK};
+    use marginfi_type_crate::types::{basis_to_u32, ENGINE_OK, ORACLE_OK};
 
     #[test]
-    fn finalize_health_cache_sets_engine_ok_and_keeps_other_flags() {
+    fn finalize_health_cache_sets_engine_and_oracle_ok_and_keeps_other_flags() {
         let mut cache = HealthCache::zeroed();
-        cache.set_oracle_ok(true);
         cache.set_emode_boosted(true);
+        cache.set_computed(RequirementType::Maintenance);
         let flags_before = cache.flags;
 
         finalize_health_cache(&mut cache, 123);
 
         assert_eq!(cache.timestamp, 123);
         assert_eq!(cache.program_version, PROGRAM_VERSION);
-        assert_eq!(cache.flags, flags_before | ENGINE_OK);
+        assert_eq!(cache.flags, flags_before | ENGINE_OK | ORACLE_OK);
+    }
+
+    #[test]
+    fn finalize_health_cache_clears_oracle_ok_after_an_ignored_oracle_error() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_oracle_ok(true);
+        // Any nonzero code: a stale asset oracle the pass valued at zero.
+        cache.internal_err = 6007;
+
+        finalize_health_cache(&mut cache, 123);
+
+        assert!(cache.is_engine_ok());
+        assert!(!cache.is_oracle_ok());
     }
 
     fn same_asset_eligible_bank(mint: Pubkey, oracle_key: Pubkey, liab_weight: I80F48) -> Bank {

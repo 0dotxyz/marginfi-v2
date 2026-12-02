@@ -254,11 +254,10 @@ pub fn solend_withdraw<'info>(
         // account through a different handle.
         drop(bank);
 
-        let in_receivership = marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP);
-
-        // Note: during liquidation, we skip all health checks until the end of the transaction,
-        // but we still update the price cache.
-        if !in_receivership {
+        // Note: during receivership, order execution, and rebalance, we skip the per-withdraw
+        // health check (and the bank price-cache refresh that rides on it); the wrapping
+        // instruction re-checks account health once at the end of the transaction.
+        if !marginfi_account.defers_health_to_end_instruction() {
             // Check account health, if below threshold fail transaction
             // Assuming `ctx.remaining_accounts` holds only oracle accounts
             let mut premium_scratch = PremiumScratch::default();

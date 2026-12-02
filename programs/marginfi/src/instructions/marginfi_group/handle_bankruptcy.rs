@@ -103,6 +103,8 @@ pub fn lending_pool_handle_bankruptcy<'info>(
     .ok();
     drop(bank);
 
+    // This equity snapshot predates the write-off below, so its liabilities still include the debt
+    // this instruction discharges. Pulse the account for its post-bankruptcy state.
     finalize_health_cache(&mut health_cache, clock.unix_timestamp);
     marginfi_account.set_health_cache(health_cache);
 

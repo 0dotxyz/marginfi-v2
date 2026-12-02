@@ -13,8 +13,9 @@ use marginfi::prelude::MarginfiError;
 use marginfi::state::{bank::BankImpl, marginfi_account::calc_value};
 use marginfi_type_crate::types::{
     centi_to_u32, u32_to_centi, BalanceSide, BankConfig, ExecuteOrderRecord, OrderTrigger,
-    OrderTriggerType, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-    ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+    OrderTriggerType, RequirementType, WrappedI80F48, ACCOUNT_IN_FLASHLOAN,
+    ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+    ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
 };
 use solana_program_test::{tokio, BanksClientError};
 use solana_sdk::{
@@ -1163,6 +1164,11 @@ async fn execute_order_success(
     assert_eq!(mfi_after.health_cache.timestamp, clock.unix_timestamp);
     assert_eq!(mfi_after.health_cache.program_version, PROGRAM_VERSION);
     assert!(mfi_after.health_cache.is_engine_ok());
+    assert!(mfi_after.health_cache.is_oracle_ok());
+    assert!(mfi_after
+        .health_cache
+        .is_computed(RequirementType::Maintenance));
+    assert!(!mfi_after.health_cache.is_computed(RequirementType::Initial));
     let asset_tag = order_before.tags[0];
     let liab_tag = order_before.tags[1];
 

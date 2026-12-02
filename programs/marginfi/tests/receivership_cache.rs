@@ -6,8 +6,11 @@ use marginfi::{
 };
 use marginfi_type_crate::types::{
     HealthCache, LiquidationRecord, MarginfiAccount, MarginfiGroup, ReceivershipCacheOrigin,
+    RequirementType,
 };
-use solana_sdk::program_stubs::{set_syscall_stubs, SyscallStubs};
+// Stub through anchor's own sysvar crate: `Clock::get()` in the program resolves there, and
+// `solana_sdk::program_stubs` is a different solana-sysvar major with its own global stub slot.
+use anchor_lang::compat::solana_sysvar::program_stubs::{set_syscall_stubs, SyscallStubs};
 
 const STUB_UNIX_TIMESTAMP: i64 = 123;
 
@@ -28,7 +31,7 @@ impl SyscallStubs for FixedClockStub {
 
 // Keep this binary to one test: the syscall stub is global, so parallel tests would race.
 #[test]
-fn start_and_end_receivership_stamp_partial_health_cache() -> anyhow::Result<()> {
+fn start_and_end_receivership_finalize_maint_and_equity_health_cache() -> anyhow::Result<()> {
     let mut liquidatee = MarginfiAccount::zeroed();
     let group = MarginfiGroup::default();
     let mut liquidation_record = LiquidationRecord::zeroed();
@@ -62,9 +65,19 @@ fn start_and_end_receivership_stamp_partial_health_cache() -> anyhow::Result<()>
             cache.program_version, PROGRAM_VERSION,
             "{ix}: program_version"
         );
+        assert!(cache.is_engine_ok(), "{ix}: engine_ok");
+        assert!(cache.is_oracle_ok(), "{ix}: oracle_ok");
         assert!(
-            !cache.is_engine_ok(),
-            "{ix}: partial cache must not be engine_ok"
+            cache.is_computed(RequirementType::Maintenance),
+            "{ix}: maintenance computed"
+        );
+        assert!(
+            cache.is_computed(RequirementType::Equity),
+            "{ix}: equity computed"
+        );
+        assert!(
+            !cache.is_computed(RequirementType::Initial),
+            "{ix}: initial not computed"
         );
     }
     Ok(())

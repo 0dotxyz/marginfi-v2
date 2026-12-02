@@ -4,8 +4,9 @@ use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::{assert_custom_error, bank::BankFixture, prelude::*};
 use marginfi::prelude::*;
-use marginfi_type_crate::constants::{
-    INSURANCE_VAULT_AUTHORITY_SEED, INSURANCE_VAULT_SEED, LIQUIDITY_VAULT_SEED,
+use marginfi_type_crate::{
+    constants::{INSURANCE_VAULT_AUTHORITY_SEED, INSURANCE_VAULT_SEED, LIQUIDITY_VAULT_SEED},
+    types::RequirementType,
 };
 use pretty_assertions::assert_eq;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -75,6 +76,8 @@ async fn flashloan_success_1op() -> anyhow::Result<()> {
     assert!(flash_loan_result.is_ok());
     let cache_after = borrower_mfi_account_f.load().await.health_cache;
     assert!(cache_after.is_engine_ok());
+    assert!(cache_after.is_oracle_ok());
+    assert!(cache_after.is_computed(RequirementType::Initial));
     assert!(cache_after.is_healthy());
     assert_eq!(cache_after.timestamp, clock.unix_timestamp + 1);
     assert_eq!(I80F48::from(cache_after.asset_value), I80F48::ZERO);
@@ -106,6 +109,8 @@ async fn flashloan_withdraw_refreshes_health_cache_at_end() -> anyhow::Result<()
 
     let cache_after = user.load().await.health_cache;
     assert!(cache_after.is_engine_ok());
+    assert!(cache_after.is_oracle_ok());
+    assert!(cache_after.is_computed(RequirementType::Initial));
     assert!(cache_after.is_healthy());
     assert_eq!(cache_after.timestamp, clock.unix_timestamp + 1);
     assert!(I80F48::from(cache_after.asset_value) > I80F48::ZERO);
