@@ -224,7 +224,7 @@ pub enum MarginfiError {
     OrderLiabilityNotClosed,
     #[msg("Invalid asset or liabilities count")] // 6110
     InvalidAssetOrLiabilitiesCount,
-    #[msg("Account health can only worsen if account is healthy")] // 6111
+    #[msg("Order execution must leave the account healthy")] // 6111
     WorseHealthPostExecution,
     #[msg("TP must be > 0, SL must be > 0 and TP > SL if both are set")] // 6112
     InvalidOrderTakeProfitOrStopLoss,
@@ -461,9 +461,7 @@ pub enum MarginfiError {
     CircuitBreakerAdminOnly, // 6601
     #[msg("Invalid circuit breaker config")]
     CircuitBreakerInvalidConfig, // 6602
-    #[msg(
-        "Circuit breaker cannot be enabled until the oracle price cache is warm (call pulse first)"
-    )]
+    #[msg("Deprecated: enabling the circuit breaker no longer needs a cached price")]
     CircuitBreakerRequiresWarmCache, // 6603
     #[msg("Oracle price deviates too far from the circuit breaker reference; action rejected")]
     CircuitBreakerPriceJump, // 6604
