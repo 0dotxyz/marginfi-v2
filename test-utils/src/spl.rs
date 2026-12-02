@@ -317,7 +317,7 @@ impl MintFixture {
         .unwrap()
     }
 
-    pub fn make_fund_ixs(&self, dest: &Pubkey, amount: u64) -> Vec<Instruction> {
+    fn make_fund_ixs(&self, dest: &Pubkey, amount: u64) -> Vec<Instruction> {
         if self.key == spl_token::native_mint::ID {
             let payer = self.ctx.borrow().payer.pubkey();
             vec![

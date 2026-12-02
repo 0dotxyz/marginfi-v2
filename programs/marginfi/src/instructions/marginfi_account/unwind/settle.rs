@@ -1,82 +1,101 @@
-use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::invoke_signed;
-use anchor_spl::token::{self, SyncNative};
+use anchor_lang::{prelude::*, AccountsClose};
+use anchor_spl::token::{self, SyncNative, Token, TokenAccount};
 use fixed::types::I80F48;
-use solana_borsh::v1::try_from_slice_unchecked;
 use solana_stake_interface::{
-    instruction as stake_ix, stake_history::StakeHistoryGetEntry, state::StakeStateV2,
-    sysvar::stake_history::StakeHistorySysvar,
+    instruction as stake_ix, program::ID as STAKE_PROGRAM_ID,
+    sysvar::stake_history::ID as STAKE_HISTORY_SYSVAR_ID,
 };
 
-use crate::{state::bank::BankImpl, MarginfiError};
-use marginfi_type_crate::{constants::LIQUIDITY_VAULT_AUTHORITY_SEED, types::Bank};
+use crate::{
+    bank_signer,
+    events::{GroupEventHeader, LendingPoolSettleUnwindEvent},
+    math_error,
+    state::{bank::BankImpl, marginfi_group::MarginfiGroupImpl},
+    MarginfiError, MarginfiResult,
+};
+use marginfi_type_crate::{
+    constants::UNWIND_RECORD_SEED,
+    types::{Bank, BankOperationalState, BankVaultType, MarginfiGroup, UnwindRecord},
+};
 
-use super::SettleUnwindTicket;
+/// (permissionless) Settle an unwind record once its stake has fully deactivated: move the
+/// stake's lamports into the SOL bank's liquidity vault, refund the rent to the record's
+/// `rent_recipient`, and release the record's pending principal. Anything received above the
+/// principal (the stake's last-epoch rewards) goes to SOL depositors through
+/// `asset_share_value`; a shortfall is socialized to them.
+///
+/// If `rent_recipient` can't be credited (it has since become an executable account), the rent
+/// goes to the vault instead, so it can't block the settlement.
+///
+/// Fails inside the Stake program while the stake is still deactivating.
+pub fn lending_pool_settle_unwind(ctx: Context<LendingPoolSettleUnwind>) -> MarginfiResult {
+    let accounts = &ctx.accounts;
+    let record = *accounts.unwind_record.load()?;
+    let sol_bank_key = accounts.sol_bank.key();
+    let signer_seeds: &[&[&[u8]]] = bank_signer!(
+        BankVaultType::Liquidity,
+        sol_bank_key,
+        accounts.sol_bank.load()?.liquidity_vault_authority_bump
+    );
 
-pub(super) fn require_stake_deactivation_elapsed<T: StakeHistoryGetEntry>(
-    stake_state: &StakeStateV2,
-    current_epoch: u64,
-    stake_history: &T,
-) -> Result<()> {
-    match stake_state {
-        StakeStateV2::Stake(_, stake, _) => {
-            let deactivation_epoch = stake.delegation.deactivation_epoch;
-            require!(
-                deactivation_epoch != u64::MAX && current_epoch > deactivation_epoch,
-                MarginfiError::EpochNotOver
-            );
-
-            // Accept either cooldown model; the Stake Program CPI applies the active one.
-            let old_rate_status = stake.delegation.stake_activating_and_deactivating(
-                current_epoch,
-                stake_history,
-                None,
-            );
-            let new_rate_status = stake.delegation.stake_activating_and_deactivating(
-                current_epoch,
-                stake_history,
-                Some(0),
-            );
-            require!(
-                old_rate_status.deactivating == 0 || new_rate_status.deactivating == 0,
-                MarginfiError::EpochNotOver
-            );
-            Ok(())
-        }
-        _ => err!(MarginfiError::StakePoolValidationFailed),
+    let rent_to_vault = accounts.rent_recipient.executable;
+    let vault = accounts.liquidity_vault.to_account_info();
+    let stake_lamports = accounts.stake_account.lamports();
+    let received_lamports = if rent_to_vault {
+        stake_lamports
+    } else {
+        stake_lamports
+            .checked_sub(record.stake_rent_prefund_lamports)
+            .ok_or_else(math_error!())?
+    };
+    // The vault first: a partial withdraw must leave the stake's rent reserve behind, so the
+    // rent refund only works as the final, full withdraw.
+    withdraw_stake(accounts, vault.clone(), received_lamports, signer_seeds)?;
+    if !rent_to_vault {
+        withdraw_stake(
+            accounts,
+            accounts.rent_recipient.to_account_info(),
+            record.stake_rent_prefund_lamports,
+            signer_seeds,
+        )?;
     }
-}
+    token::sync_native(CpiContext::new(
+        accounts.token_program.key(),
+        SyncNative {
+            account: vault.clone(),
+        },
+    ))?;
+    // After the last CPI, which would otherwise see an unbalanced lamport move. Closed into the
+    // vault, the record's rent stays unsynced until the vault's next `sync_native`.
+    accounts.unwind_record.close(if rent_to_vault {
+        vault
+    } else {
+        accounts.rent_recipient.to_account_info()
+    })?;
 
-pub(super) fn load_stake_state(stake_account: &AccountInfo) -> Result<StakeStateV2> {
-    let stake_data = stake_account.try_borrow_data()?;
-    try_from_slice_unchecked::<StakeStateV2>(&stake_data[..])
-        .map_err(|_| error!(MarginfiError::StakePoolValidationFailed))
-}
-
-fn withdraw_lamports_from_stake_account<'info>(
-    accounts: &SettleUnwindTicket<'info>,
-    destination: &AccountInfo<'info>,
-    lamports: u64,
-    signer_seeds: &[&[u8]],
-) -> Result<()> {
-    invoke_signed(
-        &stake_ix::withdraw(
-            &accounts.stake_account.key(),
-            &accounts.sol_liquidity_vault_authority.key(),
-            destination.key,
-            lamports,
-            None,
-        ),
-        &[
-            accounts.stake_account.to_account_info(),
-            destination.clone(),
-            accounts.clock.to_account_info(),
-            accounts.stake_history.to_account_info(),
-            accounts.sol_liquidity_vault_authority.to_account_info(),
-            accounts.stake_program.to_account_info(),
-        ],
-        &[signer_seeds],
+    let group = accounts.group.load()?;
+    let mut bank = accounts.sol_bank.load_mut()?;
+    bank.accrue_interest(
+        Clock::get()?.unix_timestamp,
+        &group,
+        #[cfg(not(feature = "client"))]
+        sol_bank_key,
     )?;
+    book_unwind_settlement(&mut bank, received_lamports, record.principal_lamports)?;
+    bank.complete_tokenless_repayments_if_discharged();
+    bank.update_bank_cache(&group)?;
+
+    emit!(LendingPoolSettleUnwindEvent {
+        header: GroupEventHeader {
+            marginfi_group: accounts.group.key(),
+            signer: None,
+        },
+        sol_bank: sol_bank_key,
+        stake_account: accounts.stake_account.key(),
+        principal_lamports: record.principal_lamports,
+        received_lamports,
+    });
     Ok(())
 }
 
@@ -84,74 +103,110 @@ pub(super) fn book_unwind_settlement(
     bank: &mut Bank,
     received_lamports: u64,
     principal_lamports: u64,
-) -> Result<()> {
-    let settlement_pnl_lamports = I80F48::from_num(received_lamports)
-        .checked_sub(I80F48::from_num(principal_lamports))
-        .ok_or(MarginfiError::MathError)?;
-    bank.apply_pnl_to_asset_share_value(settlement_pnl_lamports)?;
-    bank.release_pending_unwind(principal_lamports)?;
+) -> MarginfiResult {
+    bank.pending_unwind_lamports = bank
+        .pending_unwind_lamports
+        .checked_sub(principal_lamports)
+        .ok_or(MarginfiError::InternalLogicError)?;
+
+    if received_lamports >= principal_lamports {
+        let total_shares: I80F48 = bank.total_asset_shares.into();
+        if total_shares > I80F48::ZERO {
+            let surplus_per_share = I80F48::from_num(received_lamports - principal_lamports)
+                .checked_div(total_shares)
+                .ok_or_else(math_error!())?;
+            bank.asset_share_value = I80F48::from(bank.asset_share_value)
+                .checked_add(surplus_per_share)
+                .ok_or_else(math_error!())?
+                .into();
+        }
+    } else {
+        // Not expected: the redemption delivered at least the principal into the stake account,
+        // and Solana stake isn't slashed. Kept as a safety net.
+        let shortfall = I80F48::from_num(principal_lamports - received_lamports);
+        if bank.socialize_loss(shortfall)? {
+            bank.config.operational_state = BankOperationalState::KilledByBankruptcy;
+        }
+    }
     Ok(())
 }
 
-pub fn settle_unwind_ticket(ctx: Context<SettleUnwindTicket>) -> Result<()> {
-    let clock = Clock::get()?;
-    let accounts = &ctx.accounts;
-    let principal_lamports = accounts.unwind_ticket.principal_lamports;
-    let stake_rent_prefund_lamports = accounts.unwind_ticket.stake_rent_prefund_lamports;
-
-    require!(
-        clock.epoch > accounts.unwind_ticket.created_epoch,
-        MarginfiError::EpochNotOver
-    );
-
-    let stake_state = load_stake_state(&accounts.stake_account.to_account_info())?;
-    let stake_history = StakeHistorySysvar(clock.epoch);
-    require_stake_deactivation_elapsed(&stake_state, clock.epoch, &stake_history)?;
-
-    let sol_bank_key = accounts.sol_bank.key();
-    let sol_vault_authority_bump = {
-        let bank = accounts.sol_bank.load()?;
-        bank.liquidity_vault_authority_bump
-    };
-    let sol_vault_authority_seeds: &[&[u8]] = &[
-        LIQUIDITY_VAULT_AUTHORITY_SEED.as_bytes(),
-        sol_bank_key.as_ref(),
-        &[sol_vault_authority_bump],
-    ];
-
-    let amount_to_vault_lamports = accounts
-        .stake_account
-        .lamports()
-        .checked_sub(stake_rent_prefund_lamports)
-        .ok_or(MarginfiError::MathError)?;
-    withdraw_lamports_from_stake_account(
-        accounts,
-        &accounts.sol_liquidity_vault.to_account_info(),
-        amount_to_vault_lamports,
-        sol_vault_authority_seeds,
+fn withdraw_stake<'info>(
+    accounts: &LendingPoolSettleUnwind<'info>,
+    destination: AccountInfo<'info>,
+    lamports: u64,
+    signer_seeds: &[&[&[u8]]],
+) -> MarginfiResult {
+    invoke_signed(
+        &stake_ix::withdraw(
+            accounts.stake_account.key,
+            accounts.liquidity_vault_authority.key,
+            destination.key,
+            lamports,
+            None,
+        ),
+        &[
+            accounts.stake_account.to_account_info(),
+            destination,
+            accounts.clock.to_account_info(),
+            accounts.stake_history.to_account_info(),
+            accounts.liquidity_vault_authority.to_account_info(),
+            accounts.stake_program.to_account_info(),
+        ],
+        signer_seeds,
     )?;
-    token::sync_native(CpiContext::new(
-        accounts.token_program.key(),
-        SyncNative {
-            account: accounts.sol_liquidity_vault.to_account_info(),
-        },
-    ))?;
-    withdraw_lamports_from_stake_account(
-        accounts,
-        &accounts.rent_recipient.to_account_info(),
-        stake_rent_prefund_lamports,
-        sol_vault_authority_seeds,
-    )?;
-
-    let group = accounts.group.load()?;
-    let mut bank = accounts.sol_bank.load_mut()?;
-    bank.accrue_interest(
-        clock.unix_timestamp,
-        &group,
-        #[cfg(not(feature = "client"))]
-        sol_bank_key,
-    )?;
-    book_unwind_settlement(&mut bank, amount_to_vault_lamports, principal_lamports)?;
-    bank.update_bank_cache(&group)?;
     Ok(())
+}
+
+#[derive(Accounts)]
+pub struct LendingPoolSettleUnwind<'info> {
+    #[account(
+        constraint = (
+            !group.load()?.is_protocol_paused()
+        ) @ MarginfiError::ProtocolPaused
+    )]
+    pub group: AccountLoader<'info, MarginfiGroup>,
+
+    #[account(
+        mut,
+        has_one = group @ MarginfiError::InvalidGroup,
+        has_one = liquidity_vault @ MarginfiError::InvalidLiquidityVault,
+    )]
+    pub sol_bank: AccountLoader<'info, Bank>,
+
+    #[account(
+        mut,
+        seeds = [UNWIND_RECORD_SEED.as_bytes(), stake_account.key().as_ref()],
+        bump = unwind_record.load()?.bump,
+        has_one = sol_bank @ MarginfiError::InvalidBankAccount,
+        has_one = rent_recipient @ MarginfiError::Unauthorized,
+    )]
+    pub unwind_record: AccountLoader<'info, UnwindRecord>,
+
+    /// CHECK: bound to the record by its PDA seeds; the Stake program validates it.
+    #[account(mut)]
+    pub stake_account: UncheckedAccount<'info>,
+
+    /// CHECK: checked against the record; skipped for the vault if executable (see above)
+    #[account(mut)]
+    pub rent_recipient: UncheckedAccount<'info>,
+
+    #[account(mut)]
+    pub liquidity_vault: Account<'info, TokenAccount>,
+
+    /// CHECK: the SOL bank's liquidity vault authority, the stake's withdrawer
+    #[account(
+        seeds = [BankVaultType::Liquidity.get_authority_seed(), sol_bank.key().as_ref()],
+        bump = sol_bank.load()?.liquidity_vault_authority_bump,
+    )]
+    pub liquidity_vault_authority: UncheckedAccount<'info>,
+
+    /// CHECK: address checked
+    #[account(address = STAKE_PROGRAM_ID)]
+    pub stake_program: UncheckedAccount<'info>,
+    pub clock: Sysvar<'info, Clock>,
+    /// CHECK: address checked
+    #[account(address = STAKE_HISTORY_SYSVAR_ID)]
+    pub stake_history: UncheckedAccount<'info>,
+    pub token_program: Program<'info, Token>,
 }

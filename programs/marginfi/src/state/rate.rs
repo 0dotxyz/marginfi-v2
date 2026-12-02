@@ -103,7 +103,7 @@ impl NativeRateModel {
         Ok(Self {
             curve: LendingCurve::new(&bank.config.interest_rate_config)?,
             assets: bank.get_asset_amount(bank.total_asset_shares.into())?,
-            liabilities: bank.get_actual_liability_amount()?,
+            liabilities: bank.get_liability_amount(bank.total_liability_shares.into())?,
             effective_liabilities: bank.get_effective_liability_amount()?,
         })
     }
@@ -115,13 +115,13 @@ impl NativeRateModel {
             .assets
             .checked_add(I80F48::from_num(extra_native))
             .ok_or_else(math_error!())?;
-        if assets == I80F48::ZERO || self.effective_liabilities == I80F48::ZERO {
+        if assets == I80F48::ZERO || self.liabilities == I80F48::ZERO {
             return Ok(I80F48::ZERO);
         }
         let utilization =
             calculate_utilization_split(assets, self.liabilities, self.effective_liabilities)?;
         self.curve
-            .lending_rate_with_pending(utilization.effective, utilization.actual)
+            .lending_rate_split_utilization(utilization.effective, utilization.actual)
     }
 }
 

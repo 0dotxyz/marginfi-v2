@@ -547,14 +547,12 @@ pub enum MarginfiError {
     UseConfigureBankOracleScope, // 6803
     // **************END SCOPE ERRORS
 
-    // ************** BEGIN UNWIND ERRORS (starting at 7000)
-    #[msg("below minimum unwind size")]
-    BelowMinimum = 1000, // 7000
-    #[msg("epoch has not rolled over since the unwind")]
-    EpochNotOver, // 7001
-    #[msg("SOL balance has an unsettled premium receivable")]
-    UnsettledPremium, // 7002
-                      // **************END UNWIND ERRORS
+    // ************** BEGIN UNWIND ERRORS (starting at 6900)
+    #[msg("SOL debt is below the minimum unwind size")]
+    UnwindBelowMinimum = 900, // 6900
+    #[msg("Unwind would exceed the SOL bank's pending unwind cap")]
+    UnwindPendingCapExceeded, // 6901
+                              // ************** END UNWIND ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -846,11 +844,8 @@ impl From<u32> for MarginfiError {
             6801 => MarginfiError::ScopeInvalidEntry,
             6802 => MarginfiError::ScopeStalePrice,
             6803 => MarginfiError::UseConfigureBankOracleScope,
-
-            // Unwind-specific errors (starting at 7000)
-            7000 => MarginfiError::BelowMinimum,
-            7001 => MarginfiError::EpochNotOver,
-            7002 => MarginfiError::UnsettledPremium,
+            6900 => MarginfiError::UnwindBelowMinimum,
+            6901 => MarginfiError::UnwindPendingCapExceeded,
 
             _ => MarginfiError::InternalLogicError,
         }

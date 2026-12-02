@@ -4100,7 +4100,6 @@ dependencies = [
  "solana-sdk 4.0.1",
  "solana-security-txt",
  "solana-sha256-hasher",
- "solana-stake-interface 2.0.2",
  "solana-stake-interface 3.1.0",
  "solana-system-interface 3.2.0",
  "solana-system-transaction",

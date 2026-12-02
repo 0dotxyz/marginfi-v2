@@ -786,10 +786,18 @@ impl TestFixture {
         program.add_program("mocks", mocks::ID, None);
 
         program.prefer_bpf(false);
-        program.add_program(
-            "spl_stake_pool",
+        // Mainnet SPL Stake Pool binary: the crate is built on Solana 3 types, so it can't run as
+        // a native processor under this program-test.
+        let stake_pool_elf = include_bytes!("../../tests/fixtures/spl_stake_pool.so").to_vec();
+        program.add_account(
             spl_stake_pool::id(),
-            processor!(spl_stake_pool::processor::Processor::process),
+            Account {
+                lamports: solana_sdk::rent::Rent::default().minimum_balance(stake_pool_elf.len()),
+                data: stake_pool_elf,
+                owner: solana_sdk::bpf_loader::id(),
+                executable: true,
+                rent_epoch: 0,
+            },
         );
         let requires_real_kamino_program = add_integration_programs;
         let mut original_sbf_out_dir = None;

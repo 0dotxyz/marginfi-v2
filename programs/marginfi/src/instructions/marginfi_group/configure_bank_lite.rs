@@ -2,7 +2,7 @@ use crate::ix_utils;
 use crate::set_if_some;
 use crate::state::bank::BankImpl;
 use crate::state::interest_rate::InterestRateConfigImpl;
-use crate::{MarginfiError, MarginfiResult};
+use crate::{check, MarginfiError, MarginfiResult};
 use anchor_lang::prelude::*;
 use marginfi_type_crate::constants::{TOKENLESS_REPAYMENTS_ALLOWED, TOKENLESS_REPAYMENTS_COMPLETE};
 use marginfi_type_crate::{
@@ -117,6 +117,11 @@ pub fn lending_pool_force_tokenless_repay_complete(
 ) -> MarginfiResult {
     ix_utils::check_no_durable_nonce(&ctx.accounts.instruction_sysvar)?;
     let mut bank = ctx.accounts.bank.load_mut()?;
+    // Unwound debt still owed to the vault isn't discharged yet.
+    check!(
+        bank.pending_unwind_lamports == 0,
+        MarginfiError::IllegalAction
+    );
 
     if bank.get_flag(TOKENLESS_REPAYMENTS_ALLOWED) {
         bank.update_flag(true, TOKENLESS_REPAYMENTS_COMPLETE);

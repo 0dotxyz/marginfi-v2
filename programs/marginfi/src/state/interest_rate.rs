@@ -210,7 +210,8 @@ impl InterestRateCalc {
             _ => panic!("unsupported curve type"),
         };
 
-        // Lenders earn on actual liabilities; pending unwind only affects borrower rates.
+        // The base rate uses effective utilization (incl. pending unwinds); lenders are paid only
+        // on actual liabilities.
         let lending_rate_apr: I80F48 = base_rate_apr
             .checked_mul(actual_utilization)
             .ok_or_else(math_error!())?;
@@ -377,10 +378,10 @@ impl LendingCurve {
     /// The lending rate at `utilization`: the curve's base rate times the utilization. Fees do not
     /// enter it.
     pub fn lending_rate(&self, utilization: I80F48) -> MarginfiResult<I80F48> {
-        self.lending_rate_with_pending(utilization, utilization)
+        self.lending_rate_split_utilization(utilization, utilization)
     }
 
-    pub(crate) fn lending_rate_with_pending(
+    pub(crate) fn lending_rate_split_utilization(
         &self,
         effective_util: I80F48,
         actual_util: I80F48,
@@ -435,18 +436,20 @@ fn calc_accrued_interest_payment_per_period(
     Some(new_value)
 }
 
+/// Calculates the interest payment for a given period `time_delta` in a principal value `value` for interest rate (in APR) `arp`.
+/// Result is the interest payment.
 pub(crate) fn calc_interest_payment_for_period(
     apr: I80F48,
-    period_secs: u64,
-    principal: I80F48,
+    time_delta: u64,
+    value: I80F48,
 ) -> Option<I80F48> {
     if apr.is_zero() {
         return Some(I80F48::ZERO);
     }
 
-    let interest_payment: I80F48 = principal
+    let interest_payment: I80F48 = value
         .checked_mul(apr)?
-        .checked_mul(period_secs.into())?
+        .checked_mul(time_delta.into())?
         .checked_div(SECONDS_PER_YEAR)?;
 
     Some(interest_payment)
@@ -467,9 +470,9 @@ pub(crate) fn calc_interest_payment_for_period(
 /// Lending interest rate:
 /// - `i_l` - lending interest rate
 /// - `i` - base interest rate
-/// - `ur` - utilization rate
+/// - `ur` - utilization rate (actual liabilities / assets)
 ///
-/// `i_l` = `i` * `ur`
+/// `i_l` = `i` * `ur`, where `i` is priced at the effective utilization (pending unwinds included)
 ///
 /// Borrowing interest rate:
 /// - `i_b` - borrowing interest rate
@@ -554,7 +557,6 @@ pub struct InterestRateStateChanges {
     pub protocol_fees_collected: I80F48,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct UtilizationSplit {
     pub(crate) actual: I80F48,
     pub(crate) effective: I80F48,
@@ -1169,9 +1171,6 @@ mod tests {
         let old_total_liability_amount = liab_share_value * total_liability_shares;
         let old_total_asset_amount = asset_share_value * total_asset_shares;
 
-        let total_assets_amount = asset_share_value * total_asset_shares;
-        let total_liabilities_amount = liab_share_value * total_liability_shares;
-
         let InterestRateStateChanges {
             new_asset_share_value,
             new_liability_share_value: new_liab_share_value,
@@ -1180,9 +1179,9 @@ mod tests {
             protocol_fees_collected,
         } = calc_interest_rate_accrual_state_changes(
             3600,
-            total_assets_amount,
-            total_liabilities_amount,
-            total_liabilities_amount,
+            old_total_asset_amount,
+            old_total_liability_amount,
+            old_total_liability_amount,
             &ir_config.create_interest_rate_calculator(&group),
             asset_share_value,
             liab_share_value,
@@ -1671,12 +1670,62 @@ mod tests {
             .calc_interest_rates_split_utilization(effective_utilization, actual_utilization)
             .unwrap();
 
-        assert!(rates.borrowing_rate_apr >= I80F48::ZERO);
-        assert!(rates.lending_rate_apr >= I80F48::ZERO);
-
+        // No fees here, so the borrow rate is the base rate at effective utilization, and lenders
+        // earn that base rate on the actual utilization only.
+        assert_eq!(
+            rates.borrowing_rate_apr,
+            cfg.calc_interest_rate(effective_utilization)
+                .unwrap()
+                .borrowing_rate_apr
+        );
+        assert_eq!(
+            rates.lending_rate_apr,
+            rates.borrowing_rate_apr * actual_utilization
+        );
         let rates_no_pending = cfg.calc_interest_rate(actual_utilization).unwrap();
-
         assert!(rates.borrowing_rate_apr > rates_no_pending.borrowing_rate_apr);
+    }
+
+    /// With pending unwinds, borrower interest still equals lender interest plus fees.
+    #[test]
+    fn accrual_conserves_value_with_pending_unwind() {
+        let ir_config = InterestRateConfig {
+            protocol_fixed_fee_apr: I80F48!(0.01).into(),
+            insurance_ir_fee: I80F48!(0.1).into(),
+            zero_util_rate: apr_to_u32(0.0),
+            hundred_util_rate: apr_to_u32(3.0),
+            points: make_points(&[RatePoint::new(util_to_u32(0.4), apr_to_u32(0.4))]),
+            curve_type: INTEREST_CURVE_SEVEN_POINT,
+            ..Default::default()
+        };
+        let mut group = MarginfiGroup {
+            group_flags: 1,
+            ..Default::default()
+        };
+        group.fee_state_cache.program_fee_fixed = PROTOCOL_FEE_FIXED_DEFAULT.into();
+        group.fee_state_cache.program_fee_rate = PROTOCOL_FEE_RATE_DEFAULT.into();
+
+        let assets = I80F48!(10_000_000_000_000);
+        let liabilities = I80F48!(2_000_000_000_000);
+        let effective = I80F48!(5_000_000_000_000);
+        let changes = calc_interest_rate_accrual_state_changes(
+            86_400,
+            assets,
+            liabilities,
+            effective,
+            &ir_config.create_interest_rate_calculator(&group),
+            I80F48::ONE,
+            I80F48::ONE,
+        )
+        .unwrap();
+
+        let borrower_interest = liabilities * (changes.new_liability_share_value - I80F48::ONE);
+        let lender_interest = assets * (changes.new_asset_share_value - I80F48::ONE);
+        let fees = changes.group_fees_collected
+            + changes.insurance_fees_collected
+            + changes.protocol_fees_collected;
+        assert!(lender_interest > I80F48::ZERO);
+        assert!((borrower_interest - lender_interest - fees).abs() < I80F48::ONE);
     }
 
     #[test]
@@ -1712,7 +1761,7 @@ mod tests {
         let lend_util = I80F48::from_num(500_000) / I80F48::from_num(1_000_000);
         let curve = LendingCurve::new(&bank.config.interest_rate_config).expect("curve");
         let expected = curve
-            .lending_rate_with_pending(borrow_util, lend_util)
+            .lending_rate_split_utilization(borrow_util, lend_util)
             .expect("expected rate");
 
         assert_eq!(rate, expected);

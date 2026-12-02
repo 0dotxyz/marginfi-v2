@@ -69,7 +69,6 @@ solana-account-decoder = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-program-test = { workspace = true }
 solana-sdk = "4.0.1"
-solana-stake-interface-v2 = { package = "solana-stake-interface", version = "2.0.2", features = ["bincode"] }
 solana-compute-budget-interface = { workspace = true }
 solana-system-interface = { workspace = true }
 solana-system-transaction = "4.0.0"
