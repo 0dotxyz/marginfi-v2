@@ -34,13 +34,12 @@ use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
         ix_discriminators, EXECUTE_ORDER_SEED, FEE_STATE_SEED, ORDER_ACTIVE_TAGS, ORDER_SEED,
-        PREMIUM_ACTIVE,
     },
     types::{
-        u32_to_milli, BalanceSide, Bank, ExecuteOrderRecord, FeeState, HealthCache,
-        HealthPriceMode, InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order,
-        OrderTagType, OrderTrigger, OrderTriggerType, RequirementType, ACCOUNT_IN_BORROW_ORDER,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ORDER_BLOCKING_FLAGS,
+        BalanceSide, Bank, ExecuteOrderRecord, FeeState, HealthCache, HealthPriceMode,
+        InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order, OrderTagType, OrderTrigger,
+        OrderTriggerType, RequirementType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_REBALANCE, ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -342,10 +341,9 @@ fn read_order_rates<'info>(
                     debt_index_of(&bank, multiplier)?,
                     clock.unix_timestamp,
                 )?);
-                // Switching a bank's premium off leaves each liability's snapshot as it was.
-                if bank.get_flag(PREMIUM_ACTIVE) {
-                    premium_apr = u32_to_milli(balance.premium_rate_snapshot);
-                }
+                premium_apr = balance
+                    .premium_apr(bank_ai.key, &bank)
+                    .ok_or(MarginfiError::InvalidBankAccount)?;
             }
         }
     }

@@ -1,6 +1,7 @@
-//! Borrow orders: a keeper borrows on the user's behalf while the bank's realized rate sits under
-//! the order's level, and repays from the destination bank once it rises over the close level.
+//! Borrow orders: a keeper borrows for the user while the bank's realized rate plus the account's
+//! premium is under the open level, and repays from the destination bank once over the close level.
 
+use super::check_order_close_state;
 use super::rebalance::{fee_pool_spendable, pay_from_fee_pool};
 use crate::{
     check, check_eq,
@@ -34,10 +35,10 @@ use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
         ASSET_TAG_DEFAULT, ASSET_TAG_SOL, BORROW_ORDER_FILL_DUST_ATOMS, BORROW_ORDER_RECORD_SEED,
-        BORROW_ORDER_SEED, FEE_STATE_SEED, IS_T22, REBALANCE_FEE_POOL_SEED,
+        BORROW_ORDER_SEED, FEE_STATE_SEED, IS_T22, PREMIUM_ACTIVE, REBALANCE_FEE_POOL_SEED,
     },
     types::{
-        Bank, BorrowOrder, BorrowOrderRecord, FeeState, HealthCache, MarginfiAccount,
+        u32_to_milli, Bank, BorrowOrder, BorrowOrderRecord, FeeState, HealthCache, MarginfiAccount,
         MarginfiGroup, OrderTagType, RequirementType, ACCOUNT_IN_BORROW_ORDER,
         ACCOUNT_IN_BORROW_ORDER_INTERNAL, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
         ORDER_BLOCKING_FLAGS,
@@ -77,6 +78,57 @@ fn asset_shares_in(account: &MarginfiAccount, bank: &Pubkey) -> I80F48 {
         .get_balance(bank)
         .map(|b| I80F48::from(b.asset_shares))
         .unwrap_or(I80F48::ZERO)
+}
+
+fn balance_index_in(account: &MarginfiAccount, bank: &Pubkey) -> Option<usize> {
+    let balances = &account.lending_account.balances;
+    balances
+        .iter()
+        .position(|b| b.is_active() && b.bank_pk == *bank)
+}
+
+/// The variable-borrow premium APR the account pays on its debt in `bank`.
+fn premium_apr_in(account: &MarginfiAccount, bank: &AccountLoader<Bank>) -> MarginfiResult<I80F48> {
+    let (key, bank) = (bank.key(), bank.load()?);
+    let Some(balance) = account.lending_account.get_balance(&key) else {
+        return Ok(I80F48::ZERO);
+    };
+    Ok(balance
+        .premium_apr(&key, &bank)
+        .ok_or(MarginfiError::InvalidBankAccount)?)
+}
+
+/// The variable-borrow premium APR the account's debt in `bank` would pay after one more granule,
+/// whose deposit grows `destination`'s share of the collateral mix `premium_scratch` holds.
+fn premium_apr_after_one_more(
+    premium_scratch: &PremiumScratch,
+    group: &MarginfiGroup,
+    account: &MarginfiAccount,
+    bank: &AccountLoader<Bank>,
+    destination: &AccountLoader<Bank>,
+    granule: u64,
+) -> MarginfiResult<I80F48> {
+    let bank = bank.load()?;
+    if !bank.get_flag(PREMIUM_ACTIVE) {
+        return Ok(I80F48::ZERO);
+    }
+    let (destination_key, destination) = (destination.key(), destination.load()?);
+    let balances = &account.lending_account.balances;
+    let index = balance_index_in(account, &destination_key);
+    let held = match index {
+        Some(index) => destination.get_asset_amount(balances[index].asset_shares.into())?,
+        None => I80F48::ZERO,
+    };
+    let growth = if held > I80F48::ZERO {
+        I80F48::from_num(granule)
+            .checked_div(held)
+            .ok_or_else(math_error!())?
+    } else {
+        I80F48::ZERO
+    };
+    let rate =
+        premium_scratch.rate_with_collateral_grown(group, bank.premium_tag, index, growth)?;
+    Ok(u32_to_milli(rate))
 }
 
 pub fn place_borrow_order(
@@ -255,6 +307,7 @@ pub fn update_borrow_order(
 
 pub fn cancel_borrow_order(ctx: Context<CancelBorrowOrder>) -> MarginfiResult {
     let mut account = ctx.accounts.marginfi_account.load_mut()?;
+    check_order_close_state(&account)?;
     account.decrement_active_orders()?;
 
     let order = ctx.accounts.borrow_order.load()?;
@@ -310,6 +363,7 @@ fn start_fill<'info>(
             debt_index_of(&bank, I80F48::ONE)?,
             now,
         )?;
+        let premium_apr = premium_apr_in(&account, &accounts.bank)?;
 
         let (destination_bank, wallet_destination) = match side {
             BorrowOrderSide::Open => {
@@ -317,8 +371,9 @@ fn start_fill<'info>(
                     order.remaining() > 0,
                     MarginfiError::BorrowOrderExceedsRemaining
                 );
+                // The bank's rate alone. `end` adds the premium the finished position pays.
                 check!(
-                    order.opens_at(realized_apr),
+                    order.opens_at(realized_apr, I80F48::ZERO),
                     MarginfiError::BorrowOrderRateNotLowEnough
                 );
                 // Nothing else observes where a borrow's tokens go, so the leg is pinned to the ATA.
@@ -345,10 +400,11 @@ fn start_fill<'info>(
                     order.closable_shares(pre_liability_shares) > I80F48::ZERO,
                     MarginfiError::BorrowOrderNothingToClose
                 );
-                // Both the window's average and the rate right now must sit over the level.
+                // The window's average and the rate right now, each with the premium the debt
+                // pays, must both sit over the level.
                 check!(
-                    order.closes_at(realized_apr)
-                        && order.closes_at(borrow_rate_at(&bank, &group, 0)?),
+                    order.closes_at(realized_apr, premium_apr)
+                        && order.closes_at(borrow_rate_at(&bank, &group, 0)?, premium_apr),
                     MarginfiError::BorrowOrderRateNotHighEnough
                 );
                 (Some(order.destination_bank), None)
@@ -365,6 +421,7 @@ fn start_fill<'info>(
         record.pre_liability_shares = pre_liability_shares.into();
         record.pre_destination_shares = asset_shares_in(&account, &order.destination_bank).into();
         record.realized_apr = realized_apr.into();
+        record.premium_apr = premium_apr.into();
         record.pre_collected_premium = bank.collected_premium_outstanding;
         record.snapshot_others(&account, &order.banks())?;
 
@@ -453,7 +510,10 @@ pub fn end_borrow_order_open<'info>(
     let record = fill_record(&ctx, BorrowOrderRecord::RECORD_OPEN)?;
     let clock = Clock::get()?;
 
-    let (delivered, filled, remaining, spot_apr_after) = {
+    // The health pass reprices the premium the finished position pays, which the level checks read.
+    let premium_scratch = settle_fill_health(&ctx, RequirementType::Initial, clock.unix_timestamp)?;
+
+    let (delivered, filled, remaining, spot_apr_after, premium_apr) = {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
         let mut order = ctx.accounts.borrow_order.load_mut()?;
         let bank = ctx.accounts.bank.load()?;
@@ -483,27 +543,60 @@ pub fn end_borrow_order_open<'info>(
             MarginfiError::BorrowOrderFillBelowGranule
         );
 
+        let realized_apr: I80F48 = record.realized_apr.into();
+        let premium_apr = premium_apr_in(&account, &ctx.accounts.bank)?;
+        check!(
+            order.opens_at(realized_apr, premium_apr),
+            MarginfiError::BorrowOrderRateNotLowEnough
+        );
         // The rate left behind sits under the level, and one more granule would not have fit.
         let spot_apr_after = borrow_rate_at(&bank, &group, 0)?;
         check!(
-            order.opens_at(spot_apr_after),
+            order.opens_at(spot_apr_after, premium_apr),
             MarginfiError::BorrowOrderFillOvershoots
         );
         let one_more = I80F48::from_num(granule);
         let mut maximal = delivered_atoms.saturating_add(granule) >= order.remaining()
             || one_more > bank.get_available_liquidity()?
-            || granule > bank.get_remaining_borrow_capacity()?
-            || !order.opens_at(borrow_rate_at(&bank, &group, granule)?);
+            || granule > bank.get_remaining_borrow_capacity()?;
+        let mut next_premium_apr = premium_apr;
 
         if order.to_bank() {
-            let destination = destination_bank(ctx.accounts, &order)?.load()?;
+            let destination_loader = destination_bank(ctx.accounts, &order)?;
+            let destination = destination_loader.load()?;
+            let pre_destination_shares: I80F48 = record.pre_destination_shares.into();
             let deposited_shares = asset_shares_in(&account, &order.destination_bank)
-                .checked_sub(record.pre_destination_shares.into())
+                .checked_sub(pre_destination_shares)
                 .ok_or_else(math_error!())?;
             check_moved(destination.get_asset_amount(deposited_shares)?, delivered)?;
+            // The deposit may not raise the premium a debt other than the order's own pays.
+            check!(
+                premium_scratch.deposit_cannot_raise_premium(
+                    &group,
+                    balance_index_in(&account, &order.destination_bank),
+                    pre_destination_shares,
+                    balance_index_in(&account, &order.bank),
+                )?,
+                MarginfiError::BorrowOrderRaisesPremium
+            );
             maximal |= granule > destination.get_remaining_deposit_capacity()?;
+            if !maximal {
+                next_premium_apr = premium_apr_after_one_more(
+                    &premium_scratch,
+                    &group,
+                    &account,
+                    &ctx.accounts.bank,
+                    destination_loader,
+                    granule,
+                )?;
+            }
         }
-        check!(maximal, MarginfiError::BorrowOrderFillNotMaximal);
+        check!(
+            maximal
+                || !order.opens_at(realized_apr, next_premium_apr)
+                || !order.opens_at(borrow_rate_at(&bank, &group, granule)?, next_premium_apr),
+            MarginfiError::BorrowOrderFillNotMaximal
+        );
 
         let banks = order.banks();
         record.verify_others_unchanged(&account, &banks)?;
@@ -516,15 +609,11 @@ pub fn end_borrow_order_open<'info>(
             order.filled,
             order.remaining(),
             spot_apr_after,
+            premium_apr,
         )
     };
 
-    end_sandwich(
-        &ctx,
-        RequirementType::Initial,
-        delivered,
-        clock.unix_timestamp,
-    )?;
+    pay_keeper_tip(&ctx, delivered)?;
 
     let account = ctx.accounts.marginfi_account.load()?;
     emit!(BorrowOrderFilledEvent {
@@ -541,6 +630,7 @@ pub fn end_borrow_order_open<'info>(
         remaining,
         realized_apr: record.realized_apr,
         spot_apr_after: spot_apr_after.into(),
+        premium_apr: premium_apr.into(),
     });
     Ok(())
 }
@@ -615,12 +705,8 @@ pub fn end_borrow_order_close<'info>(
         (paid.round().to_num::<u64>(), order.filled)
     };
 
-    end_sandwich(
-        &ctx,
-        RequirementType::Maintenance,
-        paid,
-        clock.unix_timestamp,
-    )?;
+    settle_fill_health(&ctx, RequirementType::Maintenance, clock.unix_timestamp)?;
+    pay_keeper_tip(&ctx, paid)?;
 
     let account = ctx.accounts.marginfi_account.load()?;
     emit!(BorrowOrderClosedEvent {
@@ -635,40 +721,45 @@ pub fn end_borrow_order_close<'info>(
         amount: paid,
         filled,
         realized_apr: record.realized_apr,
+        premium_apr: record.premium_apr,
     });
     Ok(())
 }
 
-/// The passes the legs skipped, once over the post-fill balances, then the keeper's tip scaled by
-/// the share of `amount` `moved`.
-fn end_sandwich<'info>(
+/// The passes the legs skipped, once over the post-fill balances. Returns the collateral mix the
+/// health pass priced.
+fn settle_fill_health<'info>(
     ctx: &Context<'info, EndBorrowOrderFill<'info>>,
     requirement: RequirementType,
-    moved: u64,
     now: i64,
-) -> MarginfiResult {
-    {
-        let mut account = ctx.accounts.marginfi_account.load_mut()?;
-        let group = ctx.accounts.group.load()?;
-        let health_cache = check_fill_health_and_refresh_premium(
-            &mut account,
-            &group,
-            ctx.remaining_accounts,
-            requirement,
-            now,
-        )?;
-        drop(group);
-        if account.lending_account.has_liabilities() {
-            run_cb_price_gate(&account, ctx.remaining_accounts)?;
-        }
-        account.set_health_cache(health_cache);
-        account.unset_flag(
-            ACCOUNT_IN_BORROW_ORDER | ACCOUNT_IN_BORROW_ORDER_INTERNAL,
-            false,
-        );
-        account.last_update = now as u64;
+) -> MarginfiResult<PremiumScratch> {
+    let mut account = ctx.accounts.marginfi_account.load_mut()?;
+    let mut premium_scratch = PremiumScratch::default();
+    let health_cache = check_fill_health_and_refresh_premium(
+        &mut account,
+        &*ctx.accounts.group.load()?,
+        ctx.remaining_accounts,
+        requirement,
+        now,
+        &mut premium_scratch,
+    )?;
+    if account.lending_account.has_liabilities() {
+        run_cb_price_gate(&account, ctx.remaining_accounts)?;
     }
+    account.set_health_cache(health_cache);
+    account.unset_flag(
+        ACCOUNT_IN_BORROW_ORDER | ACCOUNT_IN_BORROW_ORDER_INTERNAL,
+        false,
+    );
+    account.last_update = now as u64;
+    Ok(premium_scratch)
+}
 
+/// The keeper's tip, scaled by the share of the order's `amount` that `moved`.
+fn pay_keeper_tip<'info>(
+    ctx: &Context<'info, EndBorrowOrderFill<'info>>,
+    moved: u64,
+) -> MarginfiResult {
     let spendable = fee_pool_spendable(&ctx.accounts.fee_pool)?;
     let order = ctx.accounts.borrow_order.load()?;
     let earned = u128::from(order.keeper_tip) * u128::from(moved) / u128::from(order.amount);
@@ -695,10 +786,10 @@ fn check_fill_health_and_refresh_premium<'info>(
     health_obs: &'info [AccountInfo<'info>],
     requirement: RequirementType,
     now: i64,
+    premium_scratch: &mut PremiumScratch,
 ) -> MarginfiResult<HealthCache> {
     let mut health_cache = HealthCache::zeroed();
     health_cache.timestamp = now;
-    let mut premium_scratch = PremiumScratch::default();
     match requirement {
         RequirementType::Initial => {
             check_account_init_health_and_clear_tag(
@@ -706,7 +797,7 @@ fn check_fill_health_and_refresh_premium<'info>(
                 group,
                 health_obs,
                 &mut Some(&mut health_cache),
-                &mut Some(&mut premium_scratch),
+                &mut Some(&mut *premium_scratch),
             )?;
             check!(
                 !premium_scratch.refresh_unavailable(),
@@ -719,12 +810,12 @@ fn check_fill_health_and_refresh_premium<'info>(
                 group,
                 health_obs,
                 &mut Some(&mut health_cache),
-                &mut Some(&mut premium_scratch),
+                &mut Some(&mut *premium_scratch),
             )?;
             account.liquidation_tagged_at = 0;
         }
     }
-    account.update_premium_snapshots(group, &premium_scratch, now as u64, false)?;
+    account.update_premium_snapshots(group, premium_scratch, now as u64, false)?;
     health_cache.program_version = PROGRAM_VERSION;
     health_cache.set_engine_ok(true);
     Ok(health_cache)

@@ -341,9 +341,11 @@ pub struct BorrowOrderFilledEvent {
     pub filled: u64,
     /// Still to borrow after this fill. Zero means the order is fully filled.
     pub remaining: u64,
-    /// The realized borrow APR that opened the fill, and the spot rate the fill left behind.
+    /// The realized borrow APR that opened the fill, the spot rate the fill left behind, and the
+    /// variable-borrow premium APR the position pays on top of either.
     pub realized_apr: WrappedI80F48,
     pub spot_apr_after: WrappedI80F48,
+    pub premium_apr: WrappedI80F48,
 }
 
 #[event]
@@ -356,7 +358,10 @@ pub struct BorrowOrderClosedEvent {
     /// still holds after it.
     pub amount: u64,
     pub filled: u64,
+    /// The realized borrow APR that closed the position, and the variable-borrow premium APR the
+    /// debt paid on top of it.
     pub realized_apr: WrappedI80F48,
+    pub premium_apr: WrappedI80F48,
 }
 
 #[event]

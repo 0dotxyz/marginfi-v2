@@ -512,8 +512,9 @@ pub mod marginfi {
     /// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
     /// `(src_index, dst_index, amount)` over the banks passed in remaining_accounts; validates
     /// same-mint, allowed venues, and every move's dst APR > src + min_improvement, both now and
-    /// as realized over the order's cooldown. Opens the start/end sandwich; `end_rebalance` must be
-    /// the last ix; CPI forbidden.
+    /// as realized over the order's cooldown. Every bank the account owes that is not referenced
+    /// follows the referenced banks, and is read when those carry different premium tags. Opens
+    /// the start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden.
     pub fn marginfi_account_start_rebalance<'info>(
         ctx: Context<'info, StartRebalance<'info>>,
         moves: Vec<RebalanceMove>,
@@ -699,10 +700,11 @@ pub mod marginfi {
     }
 
     /// (user) Place a persistent order to borrow `amount` from a bank while the rate it has
-    /// realized over `window_seconds` sits under `open_below_apr`. Fills what fits under the level
-    /// and stays open for the rest. Charges the flat order-init fee.
-    /// * close_above_apr - repay from the destination bank once the realized rate rises over this;
-    ///   omit or pass zero to open only.
+    /// realized over `window_seconds`, plus the account's variable-borrow premium, sits under
+    /// `open_below_apr`. Fills what fits under the level and stays open for the rest. Charges the
+    /// flat order-init fee.
+    /// * close_above_apr - repay from the destination bank once the realized rate plus the premium
+    ///   rises over this; omit or pass zero to open only.
     /// * keeper_tip - lamports paid to the keeper from the account's fee pool per open and close.
     /// * `destination_bank` account - a same-mint native bank the funds are deposited into; omit to
     ///   send them to the authority's wallet.
@@ -755,8 +757,8 @@ pub mod marginfi {
 
     /// (permissionless keeper) Begin a borrow-order open. Gates on the bank's realized rate, then
     /// grants the keeper borrow authority for the rest of the transaction. The borrow leg takes
-    /// what fits under the level to within a granule. `end_borrow_order_open` must be last; CPI is
-    /// forbidden.
+    /// what fits under the level to within a granule. `end_borrow_order_open` adds the account's
+    /// premium and must be last; CPI is forbidden.
     pub fn marginfi_account_start_borrow_order_open<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -764,9 +766,10 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) End a borrow-order open. Proves the borrow was at least a granule
-    /// and left the rate under the level with no more than a granule to spare (or exhausted the
-    /// order, the bank's liquidity or a bank limit), that a redeploying order deposited what was
-    /// borrowed, and that the account is still healthy.
+    /// and left the rate, plus the premium the finished position pays, under the level with no more
+    /// than a granule to spare (or exhausted the order, the bank's liquidity or a bank limit), that
+    /// a redeploying order deposited what was borrowed without raising the premium another debt
+    /// pays, and that the account is still healthy.
     pub fn marginfi_account_end_borrow_order_open<'info>(
         ctx: Context<'info, EndBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -774,10 +777,10 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) Begin a borrow-order close. Gates on the bank's realized and
-    /// current rates sitting over the order's close level and on the order holding debt, then
-    /// grants the keeper withdraw and repay authority for the rest of the transaction. The legs
-    /// must repay all the destination bank can cover, up to the debt. `end_borrow_order_close`
-    /// must be last; CPI is forbidden.
+    /// current rates, each plus the premium the debt pays, sitting over the order's close level and
+    /// on the order holding debt, then grants the keeper withdraw and repay authority for the rest
+    /// of the transaction. The legs must repay all the destination bank can cover, up to the debt.
+    /// `end_borrow_order_close` must be last; CPI is forbidden.
     pub fn marginfi_account_start_borrow_order_close<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {

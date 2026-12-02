@@ -920,5 +920,30 @@ mod tests {
             "juplend_deposit",
             ix_discriminators::JUPLEND_DEPOSIT,
         );
+        check(
+            &idl_ixs,
+            "lending_account_borrow",
+            ix_discriminators::LENDING_ACCOUNT_BORROW,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_start_borrow_order_open",
+            ix_discriminators::START_BORROW_ORDER_OPEN,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_end_borrow_order_open",
+            ix_discriminators::END_BORROW_ORDER_OPEN,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_start_borrow_order_close",
+            ix_discriminators::START_BORROW_ORDER_CLOSE,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_end_borrow_order_close",
+            ix_discriminators::END_BORROW_ORDER_CLOSE,
+        );
     }
 }

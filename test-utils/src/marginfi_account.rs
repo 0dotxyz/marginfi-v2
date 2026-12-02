@@ -17,8 +17,8 @@ use marginfi_type_crate::pdas::{
 };
 use marginfi_type_crate::types::OracleSetup;
 use marginfi_type_crate::types::{
-    Bank, BankVaultType, BorrowOrder, FeeState, InterestTriggerConfig, MarginfiAccount, Order,
-    OrderTrigger, RebalanceMove, WrappedI80F48,
+    BalanceSide, Bank, BankVaultType, BorrowOrder, FeeState, InterestTriggerConfig,
+    MarginfiAccount, Order, OrderTrigger, RebalanceMove, WrappedI80F48,
 };
 use solana_commitment_config::CommitmentLevel;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -1266,8 +1266,8 @@ impl MarginfiAccountFixture {
         }
     }
 
-    /// Build `start_rebalance`. `ref_banks` are the order's allowlisted banks in index order, each
-    /// going in `remaining_accounts` as `[bank] [token_reserve?] [rewards] [oracles]`.
+    /// Build `start_rebalance`. `ref_banks`, the order's allowlisted banks in index order, go in
+    /// `remaining_accounts` as `[bank] [token_reserve?] [rewards] [oracles]` each, then banks owed.
     pub async fn make_rebalance_start_ix(
         &self,
         ref_banks: Vec<RebalanceBankMeta>,
@@ -1278,9 +1278,9 @@ impl MarginfiAccountFixture {
         executor: Pubkey,
         fee_payer: Pubkey,
     ) -> Instruction {
-        let group = self.load().await.group;
+        let account = self.load().await;
         let mut accounts = marginfi::accounts::StartRebalance {
-            group,
+            group: account.group,
             marginfi_account: self.key,
             rebalance_order,
             executor,
@@ -1292,6 +1292,11 @@ impl MarginfiAccountFixture {
         .to_account_metas(Some(true));
         for b in &ref_banks {
             b.append_to(&mut accounts);
+        }
+        for balance in account.lending_account.balances.iter() {
+            if balance.is_active() && matches!(balance.get_side(), Some(BalanceSide::Liabilities)) {
+                accounts.push(AccountMeta::new_readonly(balance.bank_pk, false));
+            }
         }
         Instruction {
             program_id: marginfi::ID,

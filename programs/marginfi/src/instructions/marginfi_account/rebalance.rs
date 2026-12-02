@@ -18,8 +18,12 @@
 //! budget (uncapped when the order is unlimited); token principal is conserved per bank up to a
 //! small dust tolerance; every withdraw/deposit leg acts on the rebalanced account and one of the
 //! referenced banks; the non-referenced balance set is unchanged, neither altered nor added to;
-//! the account stays healthy at the maintenance requirement if it borrows; and a per-order
-//! cooldown.
+//! the account stays healthy at the maintenance requirement if it borrows; collateral moves only
+//! into a bank whose premium tag pays no more against the tag of each debt the account pays a
+//! premium on, and a bank whose tag pays more is not counted as a better venue; a move between a
+//! bank the premium counts as collateral and one it leaves out is held to a stricter rule: into
+//! the counted bank only if its tag pays nothing against those debts, out of it only if no tag
+//! pays more against them; and a per-order cooldown.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
@@ -30,6 +34,10 @@
 //! A tipped execution escrows the tip in the record until `settle_rebalance_tip`; an untipped one
 //! closes the record at `end_rebalance`. The record's lifetime is independent of the order's and
 //! the account's.
+//!
+//! Residual risk (accepted): the sandwich trusts any transfer hook on the listed order mint, and
+//! tip settlement compares venue yield indices from the move until settlement without tracking
+//! later position moves.
 
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
@@ -75,7 +83,7 @@ use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
-        ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOLEND, EXP_10_I80F48,
+        ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOLEND, EXP_10_I80F48, PREMIUM_ACTIVE,
         REBALANCE_DEFAULT_COOLDOWN_SECONDS, REBALANCE_DEFAULT_MIN_IMPROVEMENT,
         REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED,
     },
@@ -670,6 +678,37 @@ fn parse_rebalance_banks<'info>(
     Ok((banks, &remaining[cursor..]))
 }
 
+/// The premium tags of the banks the account owes with the premium on. Each owed bank is read from
+/// the referenced `banks` or from `owed_banks`, the accounts passed after them.
+fn premium_liability_tags<'info>(
+    account: &MarginfiAccount,
+    banks: &[ParsedBank<'info>],
+    owed_banks: &'info [AccountInfo<'info>],
+) -> MarginfiResult<Vec<u16>> {
+    let mut tags = Vec::new();
+    for balance in account.lending_account.balances.iter() {
+        if !balance.is_active() || !matches!(balance.get_side(), Some(BalanceSide::Liabilities)) {
+            continue;
+        }
+        let loader = match banks.iter().find(|b| b.key == balance.bank_pk) {
+            Some(parsed) => parsed.loader.clone(),
+            None => {
+                let bank_ai = owed_banks
+                    .iter()
+                    .find(|ai| *ai.key == balance.bank_pk)
+                    .ok_or_else(|| error!(MarginfiError::RebalanceLiabilityBankMissing))?;
+                AccountLoader::<Bank>::try_from(bank_ai)
+                    .map_err(|_| error!(MarginfiError::InvalidBankAccount))?
+            }
+        };
+        let bank = loader.load()?;
+        if bank.get_flag(PREMIUM_ACTIVE) && !tags.contains(&bank.premium_tag) {
+            tags.push(bank.premium_tag);
+        }
+    }
+    Ok(tags)
+}
+
 /// The highest bank index a keeper move list references, plus one.
 fn referenced_bank_count(moves: &[RebalanceMove]) -> usize {
     moves
@@ -746,8 +785,7 @@ pub fn start_rebalance<'info>(
     let min_imp = I80F48::from(order.min_improvement);
     let window = order.rate_window();
 
-    let (banks, tail) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
-    check!(tail.is_empty(), MarginfiError::WrongNumberOfOracleAccounts);
+    let (banks, owed_banks) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
 
     // Freshen native banks before reading their rates (integration banks were refreshed by the
     // keeper's venue crank, enforced by the staleness check inside `rate_of`).
@@ -766,6 +804,7 @@ pub fn start_rebalance<'info>(
     let mut models: Vec<Option<NativeRateModel>> = Vec::with_capacity(banks.len());
     // Realized supply APR over the window, measured only for the banks a move touches.
     let mut realized = vec![I80F48::ZERO; banks.len()];
+    let mut mix_tags: Vec<Option<u16>> = Vec::with_capacity(banks.len());
     for (i, parsed) in banks.iter().enumerate() {
         // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
         // membership here makes the parsed set the allowlist exactly.
@@ -811,6 +850,7 @@ pub fn start_rebalance<'info>(
             )?;
         }
         rates.push(rate);
+        mix_tags.push(bank.premium_mix_tag());
         capacity.push(deposit_capacity_of(
             &bank,
             multiplier,
@@ -912,10 +952,40 @@ pub fn start_rebalance<'info>(
         });
     }
 
+    // The collateral mix prices the premium on each debt that pays one, which a move must not
+    // raise. Banks sharing one mix tag need no judging, and each pair of tags is judged once.
+    let group = ctx.accounts.group.load()?;
+    let judges_premium =
+        group.premium_settings.entry_count > 0 && mix_tags.iter().any(|tag| *tag != mix_tags[0]);
+    let liability_tags = if judges_premium {
+        premium_liability_tags(&account, &banks, owed_banks)?
+    } else {
+        Vec::new()
+    };
+    let mut judged: Vec<(Option<u16>, Option<u16>, bool)> = Vec::new();
+    let mut premium_allows = |s: usize, d: usize| {
+        let (from, to) = (mix_tags[s], mix_tags[d]);
+        if from == to {
+            return true;
+        }
+        match judged.iter().find(|j| (j.0, j.1) == (from, to)) {
+            Some(j) => j.2,
+            None => {
+                let allowed = group.move_cannot_raise_premium(from, to, &liability_tags);
+                judged.push((from, to, allowed));
+                allowed
+            }
+        }
+    };
+
     // Every other bank is priced with this move's tokens added on top of its own declared inflow:
     // the rate those tokens would earn there instead of at the destination.
     for m in moves.iter() {
         let d = m.dst_index as usize;
+        check!(
+            premium_allows(m.src_index as usize, d),
+            MarginfiError::RebalanceRaisesPremium
+        );
         // The destination must beat the source, as the source stands today, by the margin.
         check!(
             landed[d]
@@ -948,6 +1018,7 @@ pub fn start_rebalance<'info>(
                 || (models[i].is_some() && landed[i] <= landed[d])
                 || ref_banks[i].tag != 0
                 || tagged_dst[i]
+                || !premium_allows(m.src_index as usize, i)
             {
                 continue;
             }
@@ -1042,7 +1113,7 @@ pub struct StartRebalance<'info> {
     pub instruction_sysvar: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
     // Referenced banks follow in remaining_accounts, one block each (deduped, indexed by the moves):
-    // [bank, (JupLend reserve), oracles]...
+    // [bank, (JupLend reserve), oracles]... then the banks the account owes, which price a premium.
 }
 
 impl<'info> Hashable for StartRebalance<'info> {

@@ -152,6 +152,28 @@ A looper wants USDC leverage only while it is cheap.
 This is aimed at strict shorts and basis trades that are sensitive to the borrow rate, and at
 loopers who want to hold leverage only while it is cheap enough to be worth it.
 
+### What Counts as the Rate
+
+Your levels are compared against what the borrow costs you: the bank's rate plus your account's
+variable borrow premium on that debt, when the bank charges one. The premium depends on the collateral you hold, so two users can see different costs on the same bank.
+
+The bank's rate is measured over your window. The premium is not averaged. It is read as it stands
+at the fill:
+
+- An open counts the premium the finished position will pay. A redeploying fill's deposit is part of your collateral, so it is part of that premium.
+- A close counts the premium your debt is being charged when the close starts.
+
+```
+The SOL bank has charged 3% over your window, and your collateral carries a 2% premium on SOL debt.
+ * Your cost is 5%. An order with open-below 4% does not fill.
+ * An order with open-below 6% fills, as far as the bank's rate plus 2% stays under 6%.
+```
+
+A level prices the order's own debt. If you hold other debt that pays a premium, a redeploying
+fill's deposit joins the collateral behind that debt too. A fill whose deposit would raise the
+premium on another debt is refused, whatever its size. A close takes the deposit back out, so those
+premiums move back toward what the rest of your collateral pays.
+
 ### Partial Fills
 
 Borrowing pushes a bank's rate up. A fill is only allowed if the rate it leaves behind is still
@@ -162,6 +184,11 @@ partial-fill mechanism; there is no separate "partial" mode. If the bank has ple
 fill takes everything. If it has a little, the order fills in pieces as room appears. A bank's
 borrow limit, its liquidity, and the destination's deposit limit each count as "nothing more to
 give". A fill they cap is still the full one.
+
+A redeploying fill moves its own premium, because its deposit joins your collateral. The room under
+your level is measured with that counted: the next granule is priced at the premium it would bring.
+When the deposit carries a lower premium than the rest of your collateral, a larger fill costs less
+per token, so a fill may only fit from some size up. It still has to take all that fits.
 
 One thing the fill rule does not see is your collateral. A fill your account cannot carry is refused
 by the health check. A smaller fill is not accepted in its place. Size `amount` to what your
@@ -270,9 +297,10 @@ what has already been borrowed, and every value has to stay inside the ranges ab
 ### Knowing When a Keeper Acted
 
 Every open emits an event carrying how much was borrowed, how much remains, the rate that justified
-the fill, and the rate it left behind. Every close emits how much was repaid, what the order still
-holds, and the rate that justified it. Front ends read these to tell you a Keeper opened or closed
-part of your position, the same way a Trigger notifies you of an exit.
+the fill, the rate it left behind, and the premium counted on top of both. Every close emits how
+much was repaid, what the order still holds, the rate that justified it, and the premium counted on
+top. Front ends read these to tell you a Keeper opened or closed part of your position, the same way
+a Trigger notifies you of an exit.
 
 ### What Is Not Here Yet
 
@@ -370,17 +398,20 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
 - `UpdateBorrowOrder` (user) - Change a live order's amount, levels, window, cooldown or tip.
 - `CancelBorrowOrder` (user) - Cancel a borrow order and reclaim rent.
 - `StartBorrowOrderOpen` (Keeper) - Begin an open. Checks the bank's realized rate against the open
-  level, then grants the Keeper borrow authority for the transaction. Must be followed by the
-  ordinary `LendingAccountBorrow` (and `LendingAccountDeposit` when redeploying).
-- `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the borrow was at least a granule and left
-  the rate under the level with no more than a granule to spare, or exhausted the order, the bank's
-  liquidity or a bank limit. Also proves that a redeploying order deposited what was borrowed, that
-  no other balance changed, and that the account is healthy over the finished position. Records the
-  fill and pays the tip.
-- `StartBorrowOrderClose` (Keeper) - Begin a close. Checks the bank's realized and current rates
-  against the close level and that the order holds debt, then grants the Keeper withdraw and repay
-  authority for the transaction. Must be followed by `LendingAccountWithdraw` from the destination bank and
-  `LendingAccountRepay` on the order's bank.
+  level (`EndBorrowOrderOpen` adds the premium), then grants the Keeper borrow authority for the
+  transaction. Must be followed by the ordinary `LendingAccountBorrow` (and `LendingAccountDeposit`
+  when redeploying).
+- `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the bank's realized rate plus the premium
+  the finished position pays sits under the level. Proves the borrow was at least a granule and left
+  the rate, premium included, under the level with no more than a granule to spare, or exhausted the
+  order, the bank's liquidity or a bank limit. The spare granule is priced at the premium it would
+  bring. Also proves that a redeploying order deposited what was borrowed, that the deposit raised
+  the premium on no other debt, that no other balance changed, and that the account is healthy over
+  the finished position. Records the fill and pays the tip.
+- `StartBorrowOrderClose` (Keeper) - Begin a close. Checks the bank's realized and current rates,
+  each plus the premium the debt pays, against the close level and that the order holds debt, then
+  grants the Keeper withdraw and repay authority for the transaction. Must be followed by
+  `LendingAccountWithdraw` from the destination bank and `LendingAccountRepay` on the order's bank.
 - `EndBorrowOrderClose` (Keeper) - Must be last. Proves the repayment covered what the destination
   held and could pay out (less a granule) and stayed within what the order owes. Also proves that
   the withdrawal stayed within what was paid (premium settled included), that no other balance

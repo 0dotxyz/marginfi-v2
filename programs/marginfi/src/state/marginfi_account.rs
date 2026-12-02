@@ -10,7 +10,10 @@ use crate::{
     },
     utils::{is_integration_asset_tag, NumTraitsWithTolerance},
 };
-use anchor_lang::prelude::*;
+use anchor_lang::{
+    prelude::*,
+    solana_program::instruction::{get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT},
+};
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
@@ -109,7 +112,8 @@ pub const ALLOW_BORROW_ORDER: u8 = 1 << 3;
 ///
 /// Authorization rules (checked in order):
 /// 1. If `ALLOW_REBALANCE` is set and the account is in a rebalance → `true`
-/// 2. If `ALLOW_BORROW_ORDER` is set and the account is mid borrow-order fill → `true`
+/// 2. If `ALLOW_BORROW_ORDER` is set and the account is mid borrow-order fill → `true` only if the
+///    instruction is top-level (not a CPI)
 /// 3. If `ALLOW_RECEIVERSHIP` is set and the (NOT signer's) account is in receivership → `true`
 /// 4. If `ALLOW_ORDER_EXECUTION` is set and the account is in order execution → `true`
 /// 5. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
@@ -129,7 +133,7 @@ pub fn is_signer_authorized(
     }
 
     if allow & ALLOW_BORROW_ORDER != 0 && marginfi_account.get_flag(ACCOUNT_IN_BORROW_ORDER) {
-        return true;
+        return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
     }
 
     if allow & ALLOW_RECEIVERSHIP != 0 && marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
@@ -655,16 +659,12 @@ fn collect_premium_scratch_entry(
 ) -> MarginfiResult {
     match balance.get_side() {
         Some(BalanceSide::Assets) => {
-            let usd_value = if premium_price > I80F48::ZERO
-                && !matches!(bank.config.risk_tier, RiskTier::Isolated)
-                && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO
-            {
-                calc_value(
+            let usd_value = if premium_price > I80F48::ZERO {
+                bank.premium_collateral_usd(
                     bank.get_asset_amount(balance.asset_shares.into())?,
                     premium_price,
-                    bank.get_balance_decimals(),
-                    None,
-                )?
+                )
+                .ok_or_else(math_error!())?
             } else {
                 I80F48::ZERO
             };
@@ -1222,8 +1222,7 @@ pub fn get_health_components<'info>(
             let need_premium_price = premium_scratch.is_some()
                 && price_for_premium
                 && matches!(balance.get_side(), Some(BalanceSide::Assets))
-                && !matches!(bank.config.risk_tier, RiskTier::Isolated)
-                && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO;
+                && bank.premium_mix_tag().is_some();
 
             // A countable collateral leg the premium weighting cannot price. The health pass
             // may not flag this itself (ReduceOnly + Initial soft-zeroes; stale-skip only

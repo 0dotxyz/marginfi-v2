@@ -1,16 +1,23 @@
-use super::borrow_order_common::{apr, round_trip, setup, usdc, Params, FLOAT, WINDOW};
+use super::borrow_order_common::{
+    apr, level_over, level_under, round_trip, setup, usdc, Params, FLOAT, WINDOW,
+};
 use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::marginfi_account::MarginfiAccountFixture;
-use fixtures::test::DEFAULT_USDC_TEST_BANK_CONFIG;
+use fixtures::test::{DEFAULT_USDC_TEST_BANK_CONFIG, PYTH_SOL_FEED};
 use fixtures::{assert_custom_error, prelude::*};
 use marginfi::{
     constants::ORDER_INIT_FLAT_FEE_DEFAULT, prelude::MarginfiError, state::bank::BankImpl,
 };
 use marginfi_type_crate::constants::BORROW_ORDER_FILL_DUST_ATOMS;
-use marginfi_type_crate::types::{BankConfigOpt, OrderTagType};
+use marginfi_type_crate::types::{
+    u32_to_milli, BankConfigOpt, OrderTagType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_FLASHLOAN,
+    ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+    ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+};
 use solana_program_test::{tokio, BanksClientError};
 use solana_sdk::{instruction::Instruction, signer::Signer as _, transaction::Transaction};
+use test_case::test_case;
 
 #[tokio::test]
 async fn a_fill_opens_once_a_reading_is_a_window_old() -> anyhow::Result<()> {
@@ -138,6 +145,336 @@ async fn a_fill_takes_exactly_what_fits_under_the_level() -> anyhow::Result<()> 
 
     let res = fx.fill_native(1).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillBelowGranule);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_takes_what_fits_under_the_level_once_the_premium_counts() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        open_below: apr(10.0),
+        amount: FLOAT,
+        ..Default::default()
+    })
+    .await?;
+    // A hand borrow prices the premium ahead of the fill. A wallet fill leaves the collateral mix,
+    // and so the premium, as it was.
+    fx.user_borrows(1.0).await?;
+    fx.advance(WINDOW).await;
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let max = fx.max_fill().await;
+    let bank_only_max = fx.max_fill_at(I80F48::ZERO).await;
+    let granule = fx.order_state().await.granule();
+    // Scenario guard: the premium shrinks the fit, which still sits strictly inside the order.
+    assert!(bank_only_max > max && max > granule);
+
+    let res = fx.fill_native(bank_only_max).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
+    let res = fx.fill_native(max - granule).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+
+    fx.fill_native(max).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, max);
+    assert_eq!(order.remaining(), usdc(FLOAT) - max);
+    assert_eq!(fx.premium_apr().await, premium);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_realized_rate_plus_the_premium_must_sit_under_the_level() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.user_borrows(1.0).await?;
+    // Ten minutes at 90% utilization, then idle: the window's average sits well over the spot rate.
+    let (driver, driver_usdc) = fx.spike_utilization(0.9).await?;
+    fx.advance(600).await;
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.advance(WINDOW).await;
+
+    let (realized, _) = fx.bank_rates().await;
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let level = level_over(realized + premium);
+    // Scenario guard: the bank's rate alone clears the refused level, so only the premium holds it.
+    assert!(realized < u32_to_milli(level - 1));
+
+    fx.set_levels(Some(level - 1), None).await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.set_levels(Some(level), None).await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_fill_is_held_to_the_premium_it_will_pay() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let (driver, driver_usdc) = fx.spike_utilization(0.9).await?;
+    fx.advance(600).await;
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.advance(WINDOW).await;
+
+    let (realized, _) = fx.bank_rates().await;
+    // No debt yet, so no premium is on the books. The fill's own collateral prices it at 1%.
+    assert_eq!(fx.premium_apr().await, I80F48::ZERO);
+    fx.set_levels(Some(level_over(realized + u32_to_milli(apr(0.5)))), None)
+        .await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.set_levels(Some(level_over(realized + u32_to_milli(apr(1.5)))), None)
+        .await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redeploying_fill_counts_the_premium_one_more_granule_would_add() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        redeploy: true,
+        open_below: apr(5.0),
+        ..Default::default()
+    })
+    .await?;
+    // What is redeployed pays 5% against USDC debt, over the 1% on SOL, so the premium climbs
+    // with the fill.
+    fx.price_destination_collateral(apr(5.0)).await?;
+    fx.advance(WINDOW).await;
+    let premium_after = fx.premium_after_fill().await;
+    let max = fx.max_fill().await;
+    let granule = fx.order_state().await.granule();
+    let least = max - granule + 1;
+    // Scenario guard: at the premium `least` itself pays another granule would fit. Only that
+    // granule's own premium makes `least` maximal.
+    assert!(max > 2 * granule && fx.max_fill_at(premium_after(least)).await > max);
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
+    let res = fx.fill_native(least - 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+
+    fx.fill_native(least).await?;
+    assert_eq!(fx.order_state().await.filled, least);
+    assert_eq!(fx.premium_apr().await, premium_after(least));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redeploying_fill_stops_where_the_realized_rate_plus_its_premium_meets_the_level(
+) -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        redeploy: true,
+        ..Default::default()
+    })
+    .await?;
+    fx.price_destination_collateral(apr(5.0)).await?;
+    // Ten minutes at 90% utilization, then idle: the window's average sits well over the spot rate.
+    let (driver, driver_usdc) = fx.spike_utilization(0.9).await?;
+    fx.advance(600).await;
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.advance(WINDOW).await;
+
+    let (realized, _) = fx.bank_rates().await;
+    // The premium climbs from 1% toward 5% with the fill, so the fit ends where it reaches 1.2%.
+    fx.set_levels(Some(level_over(realized + u32_to_milli(apr(1.2)))), None)
+        .await?;
+    let premium_after = fx.premium_after_fill().await;
+    let max = fx.max_fill().await;
+    let granule = fx.order_state().await.granule();
+    // Scenario guard: the fit ends inside the order, more than a granule from either end.
+    assert!(max > granule && max < usdc(1_000.0) - granule);
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    let res = fx.fill_native(max - granule).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+
+    fx.fill_native(max).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    assert_eq!(fx.premium_apr().await, premium_after(max));
+    Ok(())
+}
+
+/// A redeploying fill whose deposit pays more against a second debt than the collateral behind it
+/// is refused at any size. The order's own debt may pay more for the deposit, up to its level.
+#[test_case(-1, true, 0.0, true)]
+#[test_case(0, true, 200.0, true)]
+#[test_case(1, true, 0.0, false)]
+#[test_case(1, true, 200.0, false)]
+#[test_case(1, false, 0.0, true)]
+#[tokio::test]
+async fn a_redeploying_fill_cannot_raise_the_premium_on_a_second_debt(
+    steps_over_the_average: i64,
+    second_debt_pays_premium: bool,
+    own_deposit_in_destination: f64,
+    fills: bool,
+) -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        redeploy: true,
+        ..Default::default()
+    })
+    .await?;
+    // What is redeployed pays 5% against the order's USDC debt, over the 1% on SOL.
+    fx.price_destination_collateral(apr(5.0)).await?;
+    // $5,000 of SOL at 1% and $1,000 of the fixed-price token at 4% price the second debt at 1.5%.
+    fx.user_posts_fixed_collateral(apr(4.0)).await?;
+    fx.user_owes_a_second_debt(apr(1.0)).await?;
+    let average = fx.second_debt_premium_rate().await;
+    assert_eq!(average, apr(1.5));
+
+    if own_deposit_in_destination > 0.0 {
+        fx.user_tops_up_destination(own_deposit_in_destination)
+            .await?;
+    }
+    let destination_rate = (i64::from(average) + steps_over_the_average) as u32;
+    fx.price_destination_against_second_debt(destination_rate)
+        .await?;
+    fx.set_second_debt_premium(second_debt_pays_premium).await?;
+    fx.advance(WINDOW).await;
+
+    if !fills {
+        for size in [fx.order_state().await.granule(), usdc(1_000.0)] {
+            let res = fx.fill_native(size).await;
+            assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRaisesPremium);
+        }
+        assert_eq!(fx.second_debt_premium_rate().await, average);
+        return Ok(());
+    }
+
+    // Three fills in a row, the order raised by its first size before each further one.
+    let fill = usdc(1_000.0);
+    for nth in 1..=3 {
+        fx.update(Some(fill * nth), None).await?;
+        let own_premium_after = fx.premium_after_fill().await;
+        let rate_after = fx.second_debt_premium_rate_after_fill().await;
+        // Scenario guard: the deposit costs the order's own debt more and the second debt no more.
+        // Both exact rates are asserted below.
+        assert!(
+            own_premium_after(fill) > own_premium_after(0) && rate_after(fill) <= rate_after(0)
+        );
+
+        fx.fill_native(fill).await?;
+        assert_eq!(fx.order_state().await.filled, fill * nth);
+        assert_eq!(fx.premium_apr().await, own_premium_after(fill));
+        assert_eq!(fx.second_debt_premium_rate().await, rate_after(fill));
+    }
+    Ok(())
+}
+
+/// What the borrower holds in the destination bank before the fill.
+enum InDestination {
+    Nothing,
+    Dust,
+    Deposit,
+}
+
+/// With the account's other collateral outside the premium's mix, a first redeployed deposit would
+/// price a second debt that paid nothing. Dust under a share in the destination is no deposit.
+#[test_case(InDestination::Nothing, false)]
+#[test_case(InDestination::Dust, false)]
+#[test_case(InDestination::Deposit, true)]
+#[tokio::test]
+async fn a_redeploying_fill_cannot_be_the_first_collateral_to_price_a_second_debt(
+    in_destination: InDestination,
+    fills: bool,
+) -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        redeploy: true,
+        ..Default::default()
+    })
+    .await?;
+    match in_destination {
+        InDestination::Nothing => {}
+        InDestination::Dust => {
+            let dust = fx.leave_dust_in_destination().await?;
+            // The balance stays open with shares in it, on neither side of the risk engine.
+            let balance = fx.destination_balance().await.unwrap();
+            assert_eq!(I80F48::from(balance.asset_shares), dust);
+            assert_eq!(balance.get_side(), None);
+        }
+        InDestination::Deposit => fx.user_tops_up_destination(1.0).await?,
+    }
+    fx.take_sol_out_of_the_premium_mix().await?;
+    fx.user_owes_a_second_debt(apr(1.0)).await?;
+    fx.price_destination_against_second_debt(apr(4.0)).await?;
+    fx.advance(WINDOW).await;
+    fx.account_f.try_lending_account_pulse_health().await?;
+    let rate_after = fx.second_debt_premium_rate_after_fill().await;
+    let rate_before = fx.second_debt_premium_rate().await;
+    assert_eq!(rate_before, rate_after(0));
+    // Only the borrower's own deposit already prices the second debt.
+    assert_eq!(rate_before == 0, !fills);
+
+    let fill = usdc(1_000.0);
+    let res = fx.fill_native(fill).await;
+    if fills {
+        res?;
+        assert_eq!(fx.order_state().await.filled, fill);
+        assert_eq!(fx.second_debt_premium_rate().await, rate_after(fill));
+    } else {
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRaisesPremium);
+    }
+    assert_eq!(fx.second_debt_premium_rate().await, rate_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redeploying_fill_that_dilutes_the_premium_takes_all_that_fits() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        redeploy: true,
+        // $50 of SOL prices the first USDC of debt at the full 1%. What is redeployed pays no
+        // premium, so every USDC of the fill dilutes it.
+        collateral: 5.0,
+        open_below: apr(0.97),
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.advance(WINDOW).await;
+    let premium_after = fx.premium_after_fill().await;
+    let (least, max) = (fx.min_fill().await, fx.max_fill().await);
+    let granule = fx.order_state().await.granule();
+    // Scenario guard: nothing under `least` fits, and the fit runs on for more than a granule.
+    assert!(least > granule && max > least + granule && max < usdc(100.0) - granule);
+
+    let res = fx.fill_native(least - 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
+    let res = fx.fill_native(least).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+    let res = fx.fill_native(max - granule).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
+
+    fx.fill_native(max).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    assert_eq!(fx.premium_apr().await, premium_after(max));
     Ok(())
 }
 
@@ -691,6 +1028,45 @@ async fn a_close_before_the_rate_rises_is_refused() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_close_fires_once_the_rate_plus_the_premium_rises_over_the_level() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        redeploy: true,
+        open_below: apr(5.0),
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.advance(WINDOW).await;
+    fx.fill(100.0).await?;
+    fx.advance(WINDOW).await;
+
+    let (realized, spot) = fx.bank_rates().await;
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let level = level_under(realized.min(spot) + premium);
+    // Scenario guard: the bank's rate alone sits under the level, so only the premium closes it.
+    assert!(realized.max(spot) < u32_to_milli(level));
+
+    fx.set_levels(Some(apr(0.5)), Some(level + 1)).await?;
+    let res = fx.close(100.0, false).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderRateNotHighEnough
+    );
+
+    fx.set_levels(None, Some(level)).await?;
+    fx.close(100.0, false).await?;
+    let (_, shares) = fx.debt().await;
+    assert_eq!(
+        I80F48::from(fx.order_state().await.liability_shares),
+        shares
+    );
+    assert_eq!(fx.redeployed().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_full_close_clears_the_debt_and_the_order_can_open_again() -> anyhow::Result<()> {
     let mut fx = setup(round_trip()).await?;
     fx.advance(WINDOW).await;
@@ -1006,5 +1382,81 @@ async fn a_fill_clears_the_liquidation_tag() -> anyhow::Result<()> {
     assert_eq!(fx.account_f.load().await.liquidation_tagged_at, fx.now);
     fx.close(1_000.0, false).await?;
     assert_eq!(fx.account_f.load().await.liquidation_tagged_at, 0);
+    Ok(())
+}
+
+/// The borrow leg defers the circuit-breaker price gate to `end_borrow_order_open`: with the
+/// collateral's live price jumped past the breaker's first deviation tier, the fill reverts.
+#[tokio::test]
+async fn a_fill_end_cb_gate_rejects_a_price_jump() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.advance(WINDOW).await;
+    // Warm the SOL bank's price cache at $10 and enable the breaker (reference seeds at $10).
+    let group_f = &fx.test_f.marginfi_group;
+    group_f.try_pulse_bank_price_cache(fx.sol()).await?;
+    fx.sol()
+        .update_config(
+            BankConfigOpt {
+                circuit_breaker_enabled: Some(true),
+                cb_deviation_bps_tiers: Some([500, 1000, 2500]),
+                cb_tier_durations_seconds: Some([600, 3600, 14400]),
+                cb_escalation_window_mult: Some(2),
+                cb_ema_alpha_bps: Some(1000),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    // Jump SOL to $11: a 1000 bps move past the 500 bps first tier.
+    fx.advance(1).await;
+    fx.test_f
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 11_000_000_000, 0, fx.now)
+        .await;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::CircuitBreakerPriceJump);
+    assert_eq!(fx.order_state().await.filled, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancel_rejects_transient_state() -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let mut account = fx.account_f.load().await;
+
+    for (flag, error) in [
+        (
+            ACCOUNT_IN_RECEIVERSHIP,
+            MarginfiError::UnexpectedLiquidationState,
+        ),
+        (
+            ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+            MarginfiError::UnexpectedLiquidationState,
+        ),
+        (ACCOUNT_IN_FLASHLOAN, MarginfiError::AccountInFlashloan),
+        (
+            ACCOUNT_IN_ORDER_EXECUTION,
+            MarginfiError::UnexpectedOrderExecutionState,
+        ),
+        (ACCOUNT_IN_REBALANCE, MarginfiError::IllegalAction),
+        (ACCOUNT_IN_BORROW_ORDER, MarginfiError::IllegalAction),
+    ] {
+        account.account_flags = flag;
+        fx.account_f.set_account(&account).await?;
+        let res = fx.cancel().await;
+        assert_custom_error!(res.unwrap_err(), error);
+        assert!(fx.test_f.try_load(&fx.order).await?.is_some());
+        assert_eq!(fx.account_f.load().await.active_orders, 1);
+    }
+
+    account.account_flags = 0;
+    fx.account_f.set_account(&account).await?;
+    fx.cancel().await?;
+    assert!(fx.test_f.try_load(&fx.order).await?.is_none());
+    assert_eq!(fx.account_f.load().await.active_orders, 0);
     Ok(())
 }

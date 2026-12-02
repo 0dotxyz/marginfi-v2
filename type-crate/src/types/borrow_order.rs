@@ -14,8 +14,8 @@ use bytemuck::{Pod, Zeroable};
 use super::Pubkey;
 use super::{u32_to_milli, ExecuteOrderBalanceRecord, WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
 
-// A persistent intent to borrow `amount` from `bank` while the rate it has realized over the
-// order's window sits under `open_below_apr`. Partial fills decrement and the order stays open.
+// A persistent intent to borrow `amount` from `bank` while its realized rate over the order's
+// window, plus the account's premium, sits under `open_below_apr`. A partial fill leaves it open.
 assert_struct_size!(BorrowOrder, 256);
 assert_struct_align!(BorrowOrder, 8);
 #[repr(C)]
@@ -34,10 +34,11 @@ pub struct BorrowOrder {
     pub filled: u64,
     /// Unix timestamp (seconds) of the last fill.
     pub last_exec_timestamp: i64,
-    /// Borrow APR under which a fill may open, encoded via `milli_to_u32` (0-1000%).
+    /// Borrow APR under which a fill may open: the bank's rate plus the account's variable-borrow
+    /// premium. Encoded via `milli_to_u32` (0-1000%).
     pub open_below_apr: u32,
-    /// Borrow APR over which the position is repaid from the destination bank. Zero disables the
-    /// close side; requires a destination bank.
+    /// Borrow APR, premium included, over which the position is repaid from the destination bank.
+    /// Zero disables the close side; requires a destination bank.
     pub close_above_apr: u32,
     /// Minimum wall-clock seconds between fills.
     pub cooldown_seconds: u32,
@@ -90,14 +91,17 @@ impl BorrowOrder {
             || now.saturating_sub(self.last_exec_timestamp) >= i64::from(self.cooldown_seconds)
     }
 
-    /// Whether `apr` sits under the level a fill may open at.
-    pub fn opens_at(&self, apr: I80F48) -> bool {
-        apr < u32_to_milli(self.open_below_apr)
+    /// Whether the bank's `apr` plus the account's `premium_apr` sits under the level a fill may
+    /// open at.
+    pub fn opens_at(&self, apr: I80F48, premium_apr: I80F48) -> bool {
+        apr.saturating_add(premium_apr) < u32_to_milli(self.open_below_apr)
     }
 
-    /// Whether `apr` has risen over the level the position is repaid at.
-    pub fn closes_at(&self, apr: I80F48) -> bool {
-        self.has_close_side() && apr > u32_to_milli(self.close_above_apr)
+    /// Whether the bank's `apr` plus the account's `premium_apr` has risen over the level the
+    /// position is repaid at.
+    pub fn closes_at(&self, apr: I80F48, premium_apr: I80F48) -> bool {
+        self.has_close_side()
+            && apr.saturating_add(premium_apr) > u32_to_milli(self.close_above_apr)
     }
 
     /// The balances a fill may move: the borrow bank and the destination bank. A wallet order's
@@ -146,6 +150,8 @@ pub struct BorrowOrderRecord {
     pub pre_destination_shares: WrappedI80F48,
     /// The realized borrow APR that opened the fill.
     pub realized_apr: WrappedI80F48,
+    /// The variable-borrow premium APR the order's debt paid at start, which a close is gated on.
+    pub premium_apr: WrappedI80F48,
     /// The borrow bank's `collected_premium_outstanding` before the fill; a close's repay settles
     /// premium ahead of principal.
     pub pre_collected_premium: WrappedI80F48,
@@ -156,7 +162,6 @@ pub struct BorrowOrderRecord {
     /// `RECORD_OPEN` or `RECORD_CLOSE`: which sandwich this record belongs to.
     pub kind: u8,
     pub _pad0: [u8; 6],
-    _reserved0: [u8; 16],
 }
 
 impl BorrowOrderRecord {
@@ -188,14 +193,24 @@ mod tests {
         let o = order(500, Some(1_500));
         let open = u32_to_milli(o.open_below_apr);
         let close = u32_to_milli(o.close_above_apr);
-        assert!(!o.opens_at(open));
-        assert!(o.opens_at(open - I80F48::DELTA));
-        assert!(!o.closes_at(close));
-        assert!(o.closes_at(close + I80F48::DELTA));
-        assert!(!o.opens_at(open + I80F48::DELTA) && !o.closes_at(close - I80F48::DELTA));
+        let none = I80F48::ZERO;
+        assert!(!o.opens_at(open, none));
+        assert!(o.opens_at(open - I80F48::DELTA, none));
+        assert!(!o.closes_at(close, none));
+        assert!(o.closes_at(close + I80F48::DELTA, none));
+        assert!(
+            !o.opens_at(open + I80F48::DELTA, none) && !o.closes_at(close - I80F48::DELTA, none)
+        );
+
+        // The premium counts toward both levels, the same as the bank's rate.
+        let premium = I80F48::from_num(0.01);
+        assert!(!o.opens_at(open - premium, premium));
+        assert!(o.opens_at(open - premium - I80F48::DELTA, premium));
+        assert!(!o.closes_at(close - premium, premium));
+        assert!(o.closes_at(close - premium + I80F48::DELTA, premium));
 
         // No close level configured: no rate closes.
-        assert!(!order(500, None).closes_at(I80F48::from_num(10)));
+        assert!(!order(500, None).closes_at(I80F48::from_num(10), none));
     }
 
     #[test]

@@ -18,14 +18,18 @@ use {
     anyhow::{anyhow, bail, ensure, Context, Result},
     base64::Engine as _,
     fixed::types::I80F48,
-    marginfi::state::{bank::BankImpl, rate::borrow_rate_at},
+    marginfi::state::{
+        bank::BankImpl,
+        rate::{borrow_rate_at, debt_index_of, realized_borrow_apr},
+    },
     marginfi_type_crate::types::BankVaultType,
     marginfi_type_crate::{
-        constants::MARGINFI_ACCOUNT_SEED,
+        constants::{MARGINFI_ACCOUNT_SEED, PREMIUM_ACTIVE},
         types::{
-            Bank, BorrowOrder, FeeState, InterestTriggerConfig, LiquidationRecord, MarginfiAccount,
-            Order, OrderTrigger, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
-            ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
+            u32_to_milli, BalanceSide, Bank, BorrowOrder, FeeState, InterestTriggerConfig,
+            LiquidationRecord, MarginfiAccount, MarginfiGroup, Order, OrderTrigger,
+            ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+            ACCOUNT_IN_RECEIVERSHIP,
         },
     },
     serde::Deserialize,
@@ -909,12 +913,131 @@ pub fn marginfi_account_cancel_borrow_order(
     Ok(())
 }
 
-/// The largest open that still prices under the order's level.
+/// The USD value `amount` of `bank`'s token carries in the premium's collateral mix, at the bank's
+/// cached oracle price.
+fn premium_collateral_usd(bank: &Bank, amount: I80F48) -> Result<I80F48> {
+    // The cache holds a venue bank's price as the oracle price and the venue's exchange rate.
+    let price = I80F48::from(bank.cache.last_oracle_price)
+        .checked_mul(bank.cache.price_multiplier.into())
+        .context("Collateral price overflow")?;
+    ensure!(
+        price > I80F48::ZERO || bank.premium_mix_tag().is_none(),
+        "A collateral bank has no cached price"
+    );
+    bank.premium_collateral_usd(amount, price)
+        .context("Collateral value overflow")
+}
+
+/// The account's collateral mix as `(usd_value, premium_tag)` legs once a fill of `filled` native
+/// tokens lands. A redeploying fill sits in the destination bank as collateral.
+fn collateral_legs_after_fill(
+    order: &BorrowOrder,
+    account: &MarginfiAccount,
+    banks: &HashMap<Pubkey, Bank>,
+    filled: u64,
+) -> Result<Vec<(I80F48, u16)>> {
+    let mut redeployed = if order.to_bank() {
+        I80F48::from_num(filled)
+    } else {
+        I80F48::ZERO
+    };
+    let mut legs = Vec::new();
+    for balance in account
+        .lending_account
+        .balances
+        .iter()
+        .filter(|b| b.is_active() && matches!(b.get_side(), Some(BalanceSide::Assets)))
+    {
+        let collateral = banks
+            .get(&balance.bank_pk)
+            .context("Collateral bank not found")?;
+        let mut amount = collateral.get_asset_amount(balance.asset_shares.into())?;
+        if balance.bank_pk == order.destination_bank {
+            amount += std::mem::take(&mut redeployed);
+        }
+        legs.push((
+            premium_collateral_usd(collateral, amount)?,
+            collateral.premium_tag,
+        ));
+    }
+    // A first redeploying fill opens the destination balance.
+    if redeployed > I80F48::ZERO {
+        let destination = banks
+            .get(&order.destination_bank)
+            .context("Destination bank not found")?;
+        legs.push((
+            premium_collateral_usd(destination, redeployed)?,
+            destination.premium_tag,
+        ));
+    }
+    Ok(legs)
+}
+
+/// The variable-borrow premium APR the account pays on the order's debt once a fill of `filled`
+/// native tokens lands.
+fn premium_apr_after_fill(
+    order: &BorrowOrder,
+    account: &MarginfiAccount,
+    banks: &HashMap<Pubkey, Bank>,
+    group: &MarginfiGroup,
+    filled: u64,
+) -> Result<I80F48> {
+    let bank = banks.get(&order.bank).context("Order bank not found")?;
+    if bank.flags & PREMIUM_ACTIVE == 0 {
+        return Ok(I80F48::ZERO);
+    }
+    let legs = collateral_legs_after_fill(order, account, banks, filled)?;
+    let rate = group
+        .weighted_premium_rate(legs.into_iter(), bank.premium_tag)
+        .context("Premium rate overflow")?;
+    Ok(u32_to_milli(rate))
+}
+
+/// Whether a redeploying fill leaves every other debt of the account that pays a premium at no
+/// higher a rate, which the program requires of the deposit.
+fn fill_keeps_other_premiums(
+    order: &BorrowOrder,
+    account: &MarginfiAccount,
+    banks: &HashMap<Pubkey, Bank>,
+    group: &MarginfiGroup,
+) -> Result<bool> {
+    if !order.to_bank() {
+        return Ok(true);
+    }
+    let destination = banks
+        .get(&order.destination_bank)
+        .context("Destination bank not found")?;
+    let Some(destination_tag) = destination.premium_mix_tag() else {
+        return Ok(true);
+    };
+    let legs = collateral_legs_after_fill(order, account, banks, 0)?;
+    for balance in account.lending_account.balances.iter().filter(|b| {
+        b.is_active()
+            && b.bank_pk != order.bank
+            && matches!(b.get_side(), Some(BalanceSide::Liabilities))
+    }) {
+        let debt = banks.get(&balance.bank_pk).context("Debt bank not found")?;
+        if debt.flags & PREMIUM_ACTIVE == 0 {
+            continue;
+        }
+        let cannot_raise = group
+            .deposit_cannot_raise_premium(legs.iter().copied(), destination_tag, debt.premium_tag)
+            .context("Premium rate overflow")?;
+        if !cannot_raise {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The largest open that still prices under the order's level, counting the premium
+/// `premium_apr_at` a fill of each size would leave the account paying.
 fn max_borrow_order_fill(
     order: &BorrowOrder,
     bank: &Bank,
     destination: Option<&Bank>,
-    group: &marginfi_type_crate::types::MarginfiGroup,
+    group: &MarginfiGroup,
+    premium_apr_at: impl Fn(u64) -> Result<I80F48>,
 ) -> Result<u64> {
     // The rate is read at the booked debt, origination fee included.
     let fee_rate: I80F48 = bank
@@ -922,11 +1045,20 @@ fn max_borrow_order_fill(
         .interest_rate_config
         .protocol_origination_fee
         .into();
+    // The bank's realized rate as of its last accrual, which the start measures again at fill time.
+    let realized_apr = realized_borrow_apr(
+        bank,
+        order.window_seconds,
+        debt_index_of(bank, I80F48::ONE)?,
+        bank.last_update,
+    )?;
     let fits = |x: u64| -> Result<bool> {
         let booked = (I80F48::from_num(x) * (I80F48::ONE + fee_rate))
             .ceil()
             .to_num::<u64>();
-        Ok(order.opens_at(borrow_rate_at(bank, group, booked)?))
+        let premium_apr = premium_apr_at(x)?;
+        Ok(order.opens_at(realized_apr, premium_apr)
+            && order.opens_at(borrow_rate_at(bank, group, booked)?, premium_apr))
     };
     let mut cap = bank
         .get_available_liquidity()?
@@ -936,7 +1068,17 @@ fn max_borrow_order_fill(
     if let Some(destination) = destination {
         cap = cap.min(destination.get_remaining_deposit_capacity()?);
     }
-    let (mut lo, mut hi) = (0u64, order.remaining().min(cap));
+    largest_fit(order.remaining().min(cap), order.granule(), fits)
+}
+
+/// The largest size up to `top` that `fits`. `fits` may fail for small sizes and hold for larger
+/// ones: the search walks down from the top a `granule` at a time, then refines within the last.
+fn largest_fit(top: u64, granule: u64, fits: impl Fn(u64) -> Result<bool>) -> Result<u64> {
+    let mut lo = top;
+    while lo > 0 && !fits(lo)? {
+        lo = lo.saturating_sub(granule);
+    }
+    let mut hi = lo.saturating_add(granule.saturating_sub(1)).min(top);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid)? {
@@ -965,8 +1107,14 @@ pub fn marginfi_account_fill_borrow_order(config: &Config, order_pk: Pubkey) -> 
         .to_bank()
         .then(|| banks.get(&order.destination_bank))
         .flatten();
-    let amount = max_borrow_order_fill(&order, bank, destination, &group_state)?;
+    let amount = max_borrow_order_fill(&order, bank, destination, &group_state, |filled| {
+        premium_apr_after_fill(&order, &marginfi_account, &banks, &group_state, filled)
+    })?;
     ensure!(amount > 0, "Nothing fits under the order's level");
+    ensure!(
+        fill_keeps_other_premiums(&order, &marginfi_account, &banks, &group_state)?,
+        "The deposit would raise the premium another debt of the account pays"
+    );
     let ui_amount = I80F48::from_num(amount) / EXP_10_I80F48[bank.mint_decimals as usize];
     let token_program = rpc_client.get_account(&bank.mint)?.owner;
     let ata_for = |owner: &Pubkey| {
@@ -1878,4 +2026,120 @@ pub fn marginfi_account_pulse_health(
     println!("Pulse health successful: {sig}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::types::PremiumEntry;
+
+    #[test]
+    fn the_largest_fit_is_found_even_where_small_sizes_do_not_fit() {
+        let largest = |top: u64, fits: &dyn Fn(u64) -> bool| {
+            largest_fit(top, 1_000, |x| Ok(fits(x))).unwrap()
+        };
+        assert_eq!(largest(100_000, &|x| x <= 42_424), 42_424);
+        assert_eq!(largest(30_000, &|x| x <= 42_424), 30_000);
+        // A fill that dilutes its own premium fits only inside a window of sizes.
+        let window = |x: u64| (10_500..=42_424).contains(&x);
+        assert_eq!(largest(100_000, &window), 42_424);
+        assert_eq!(largest(10_499, &window), 0);
+        assert_eq!(largest(100_000, &|_| false), 0);
+        assert_eq!(largest(10_000, &|_| true), 10_000);
+    }
+
+    /// A bank the premium's collateral mix counts, at $1 a token and one atom a share.
+    fn bank(premium_tag: u16, flags: u64) -> Bank {
+        let mut bank = Bank::zeroed();
+        bank.premium_tag = premium_tag;
+        bank.flags = flags;
+        bank.mint_decimals = 6;
+        bank.asset_share_value = I80F48::ONE.into();
+        bank.config.asset_weight_maint = I80F48::ONE.into();
+        bank.cache.last_oracle_price = I80F48::ONE.into();
+        bank.cache.price_multiplier = I80F48::ONE.into();
+        bank
+    }
+
+    #[test]
+    fn a_fill_keeps_other_premiums_only_while_its_deposit_pays_no_more_than_the_mix() {
+        const TAG_COLLATERAL: u16 = 100;
+        const TAG_DESTINATION: u16 = 300;
+        const TAG_DEBT: u16 = 400;
+        let keys: [Pubkey; 4] = std::array::from_fn(|_| Pubkey::new_unique());
+        let [collateral, order_bank, destination, debt] = keys;
+        let mut banks = HashMap::from([
+            (collateral, bank(TAG_COLLATERAL, 0)),
+            (order_bank, bank(TAG_DEBT, PREMIUM_ACTIVE)),
+            (destination, bank(TAG_DESTINATION, 0)),
+            (debt, bank(TAG_DEBT, PREMIUM_ACTIVE)),
+        ]);
+        // $1,000 of collateral, with a debt in the order's bank and one in a second bank.
+        let mut account = MarginfiAccount::zeroed();
+        for (slot, (bank, assets, liabilities)) in [
+            (collateral, 1_000_000_000, 0),
+            (order_bank, 0, 5),
+            (debt, 0, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let balance = &mut account.lending_account.balances[slot];
+            balance.active = 1;
+            balance.bank_pk = bank;
+            balance.asset_shares = I80F48::from_num(assets).into();
+            balance.liability_shares = I80F48::from_num(liabilities).into();
+        }
+        let mut order = BorrowOrder::zeroed();
+        order.bank = order_bank;
+        order.destination_bank = destination;
+        let group_pricing = |destination_rate: u32| {
+            let mut group = MarginfiGroup::zeroed();
+            group.premium_entries[0] = PremiumEntry {
+                collateral_tag: TAG_COLLATERAL,
+                liability_tag: TAG_DEBT,
+                rate: 100,
+            };
+            group.premium_entries[1] = PremiumEntry {
+                collateral_tag: TAG_DESTINATION,
+                liability_tag: TAG_DEBT,
+                rate: destination_rate,
+            };
+            group.premium_settings.entry_count = 2;
+            group
+        };
+        let keeps = |order: &BorrowOrder, banks: &HashMap<Pubkey, Bank>, destination_rate| {
+            fill_keeps_other_premiums(order, &account, banks, &group_pricing(destination_rate))
+        };
+
+        assert!(keeps(&order, &banks, 99).unwrap());
+        assert!(keeps(&order, &banks, 100).unwrap());
+        assert!(!keeps(&order, &banks, 101).unwrap());
+
+        // The second debt's bank stops charging, which leaves only the order's own debt.
+        banks.get_mut(&debt).unwrap().flags = 0;
+        assert!(keeps(&order, &banks, 101).unwrap());
+        banks.get_mut(&debt).unwrap().flags = PREMIUM_ACTIVE;
+
+        // A wallet order deposits nothing, and a destination the mix leaves out prices nothing.
+        let mut wallet_order = order;
+        wallet_order.destination_bank = Pubkey::default();
+        assert!(keeps(&wallet_order, &banks, 101).unwrap());
+        banks
+            .get_mut(&destination)
+            .unwrap()
+            .config
+            .asset_weight_maint = I80F48::ZERO.into();
+        assert!(keeps(&order, &banks, 101).unwrap());
+        banks
+            .get_mut(&destination)
+            .unwrap()
+            .config
+            .asset_weight_maint = I80F48::ONE.into();
+
+        // Collateral with no cached price cannot be weighed.
+        banks.get_mut(&collateral).unwrap().cache.last_oracle_price = I80F48::ZERO.into();
+        assert!(keeps(&order, &banks, 101).is_err());
+    }
 }

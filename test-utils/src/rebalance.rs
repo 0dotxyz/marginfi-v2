@@ -18,8 +18,12 @@ use marginfi_type_crate::pdas::{
 use marginfi_type_crate::{
     constants::{INTEREST_MAX_WINDOW_SECONDS, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED},
     pdas::{derive_juplend_rate_model, derive_juplend_token_reserve},
-    types::{InterestTriggerConfig, OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48},
+    types::{
+        milli_to_u32, InterestTriggerConfig, OrderTrigger, PremiumEntry, RebalanceMove,
+        RebalanceRecord, WrappedI80F48,
+    },
 };
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::sysvar;
 use solana_sdk::{
     account::{Account, AccountSharedData},
@@ -41,6 +45,14 @@ pub const SPIKE_COLLATERAL: f64 = 300.0;
 /// Above what a ten-minute spike realizes over the window, below the spiked bank's rate once the
 /// move has landed in it.
 const SPIKE_MARGIN_APR: f64 = 0.02;
+
+/// Premium tags of the source, the first destination, a dearer second destination and the SOL bank.
+pub const TAG_SRC: u16 = 100;
+pub const TAG_SAME: u16 = 101;
+pub const TAG_DEAR: u16 = 102;
+pub const TAG_SOL: u16 = 200;
+/// A liability tag no premium pair names.
+pub const TAG_UNPRICED: u16 = 201;
 
 /// Settings of a fixture whose banks hold only the history the program itself recorded.
 pub struct LiveParams {
@@ -605,6 +617,67 @@ impl RebalanceFixture {
         Ok(())
     }
 
+    /// Tag `bank` and charge `rate` on debt tagged `TAG_SOL` against what sits in it.
+    pub async fn price_bank_against_sol_debt(
+        &self,
+        bank: &BankFixture,
+        tag: u16,
+        rate: u32,
+    ) -> anyhow::Result<()> {
+        let group_f = &self.test_f.marginfi_group;
+        group_f
+            .try_configure_group_premium(PremiumEntry {
+                collateral_tag: tag,
+                liability_tag: TAG_SOL,
+                rate,
+            })
+            .await?;
+        group_f.try_configure_bank_premium(bank, tag, true).await?;
+        Ok(())
+    }
+
+    /// Price the source and first destination alike against debt tagged `TAG_SOL`, and `dear` one
+    /// rate step more. The SOL bank carries `debt_tag`, its premium on when `debt_pays_premium`.
+    pub async fn price_against_sol_debt(
+        &self,
+        dear: &BankFixture,
+        debt_tag: u16,
+        debt_pays_premium: bool,
+    ) -> anyhow::Result<()> {
+        let rate = milli_to_u32(I80F48::from_num(0.01));
+        for (bank, tag, rate) in [
+            (&self.src_bank_f, TAG_SRC, rate),
+            (&self.dst_bank_f, TAG_SAME, rate),
+            (dear, TAG_DEAR, rate + 1),
+        ] {
+            self.price_bank_against_sol_debt(bank, tag, rate).await?;
+        }
+        let sol_bank = self.test_f.get_bank(&BankMint::Sol);
+        self.test_f
+            .marginfi_group
+            .try_configure_bank_premium(sol_bank, debt_tag, debt_pays_premium)
+            .await?;
+        Ok(())
+    }
+
+    /// The premium rate (milli-u32 encoding) the user's SOL debt pays.
+    pub async fn sol_debt_premium_rate(&self) -> u32 {
+        let sol_bank = self.test_f.get_bank(&BankMint::Sol);
+        let account = self.user.load().await;
+        let debt = account.lending_account.get_balance(&sol_bank.key);
+        debt.unwrap().premium_rate_snapshot
+    }
+
+    /// The premium rate (milli-u32 encoding) debt tagged `TAG_SOL` pays when all the collateral
+    /// carries `collateral_tag`.
+    pub async fn sol_debt_premium_rate_on(&self, collateral_tag: u16) -> u32 {
+        let group = self.test_f.marginfi_group.load().await;
+        let collateral = [(I80F48::ONE, collateral_tag)];
+        group
+            .weighted_premium_rate(collateral.into_iter(), TAG_SOL)
+            .unwrap()
+    }
+
     /// The order tag on the user's balance in `bank`, or `None` without one.
     pub async fn balance_tag(&self, bank: Pubkey) -> Option<u16> {
         self.user
@@ -659,11 +732,17 @@ impl RebalanceFixture {
                 self.keeper.pubkey(),
             )
             .await;
+        let dst_bank_f = BankFixture::new(
+            self.test_f.context.clone(),
+            dst,
+            &self.dst_bank_f.mint,
+            None,
+        );
         let deposit_ix = self
             .user
             .make_deposit_ix_with_authority(
                 self.keeper_usdc,
-                &self.dst_bank_f,
+                &dst_bank_f,
                 DEPOSIT_USDC,
                 None,
                 self.keeper.pubkey(),
@@ -680,6 +759,25 @@ impl RebalanceFixture {
             )
             .await;
         vec![start_ix, withdraw_ix, deposit_ix, end_ix]
+    }
+
+    /// [`Self::build_sandwich_among`] without the last meta of `owed` in `start_rebalance`.
+    /// `attempt` keeps a repeat's signature distinct.
+    pub async fn build_sandwich_without_owed_bank(
+        &self,
+        others: &[Pubkey],
+        owed: Pubkey,
+        attempt: u32,
+    ) -> Vec<Instruction> {
+        let mut ixs = self
+            .build_sandwich_among(self.src_bank_f.key, self.dst_bank_f.key, others)
+            .await;
+        let metas = &mut ixs[0].accounts;
+        let last = metas.iter().rposition(|meta| meta.pubkey == owed).unwrap();
+        metas.remove(last);
+        let limit = ComputeBudgetInstruction::set_compute_unit_limit(400_000 + attempt);
+        ixs.insert(0, limit);
+        ixs
     }
 
     /// Like `build_sandwich` but deposits only `deposit_ui` into `dst` while still withdrawing the full

@@ -4,10 +4,10 @@ use fixtures::{
     assert_custom_error,
     prelude::*,
     rebalance::{
-        drive_rate, drive_utilization, rebalance_move, setup, setup_live,
+        drive_rate, drive_utilization, rebalance_move, record_pda_at, setup, setup_live,
         setup_multi_venue_fixture, spike_params, LiveParams, RebalanceFixture, DEPOSIT_USDC,
-        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, SPIKE_BORROW, SPIKE_COLLATERAL, TEST_WINDOW,
-        VENUE_DEPOSIT_NATIVE,
+        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, SPIKE_BORROW, SPIKE_COLLATERAL, TAG_DEAR,
+        TAG_SAME, TAG_SOL, TAG_SRC, TAG_UNPRICED, TEST_WINDOW, VENUE_DEPOSIT_NATIVE,
     },
 };
 use marginfi::prelude::MarginfiError;
@@ -15,9 +15,9 @@ use marginfi_type_crate::{
     constants::{INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS, REBALANCE_ORDER_SEED},
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
-        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        milli_to_u32, BankConfig, BankConfigOpt, PremiumEntry, WrappedI80F48, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -573,6 +573,217 @@ async fn rebalance_borrowing_account_passes_health() -> anyhow::Result<()> {
 
     assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
     assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+    Ok(())
+}
+
+/// The best-paying bank charges the borrower one rate step more premium on its SOL debt, so the
+/// move into it is refused. The next-best bank charges the same as the source and takes the move.
+#[tokio::test]
+async fn rebalance_keeps_a_borrowers_collateral_out_of_a_dearer_premium() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    // A further borrow leaves the second destination paying more than the first after the deposit.
+    drive_rate(&f.test_f, &dear, 300.0, 100.0).await?;
+    let others = [dear.key];
+    let to_same = || f.build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &others);
+    // Scenario guard: with no premium in play, the second destination is the better venue.
+    let res = f.process(&to_same().await).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    let premium_before = f.sol_debt_premium_rate().await;
+    assert_eq!(premium_before, f.sol_debt_premium_rate_on(TAG_SRC).await);
+
+    let to_dear = f
+        .build_sandwich_among(f.src_bank_f.key, dear.key, &[f.dst_bank_f.key])
+        .await;
+    let res = f.process(&to_dear).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceRaisesPremium);
+
+    let old_src = f.asset_shares(f.src_bank_f.key).await;
+    f.process(&to_same().await).await?;
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+    assert_eq!(f.sol_debt_premium_rate().await, premium_before);
+    Ok(())
+}
+
+/// A keeper cannot hide a move into the dearer bank among moves the premium allows: every move of
+/// an execution is judged.
+#[tokio::test]
+async fn rebalance_judges_every_move_against_the_premium() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+
+    let half = DEPOSIT_USDC / 2.0;
+    let (to_same, to_dear) = (rebalance_move(0, 1, half), rebalance_move(0, 2, half));
+    for moves in [vec![to_same, to_dear], vec![to_dear, to_same]] {
+        let mut ixs = f
+            .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[dear.key])
+            .await;
+        let seq = f.user.load().await.rebalance_execution_seq;
+        ixs[0] = f
+            .user
+            .make_rebalance_start_ix(
+                [f.src_bank_f.key, f.dst_bank_f.key, dear.key]
+                    .map(|bank| f.bank_meta(bank))
+                    .to_vec(),
+                moves,
+                seq,
+                f.order_pda,
+                record_pda_at(f.user.key, seq),
+                f.keeper.pubkey(),
+                f.keeper.pubkey(),
+            )
+            .await;
+        let res = f.process(&ixs).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceRaisesPremium);
+    }
+    Ok(())
+}
+
+/// A move into a bank whose tag charges the borrower half as much goes through, and the debt's
+/// premium falls to what the new collateral pays.
+#[tokio::test]
+async fn rebalance_into_a_cheaper_premium_lowers_what_the_borrower_pays() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    let rate = milli_to_u32(I80F48::from_num(0.01));
+    f.price_bank_against_sol_debt(&f.src_bank_f, TAG_SRC, rate)
+        .await?;
+    f.price_bank_against_sol_debt(&f.dst_bank_f, TAG_SAME, rate / 2)
+        .await?;
+    f.test_f
+        .marginfi_group
+        .try_configure_bank_premium(sol_bank, TAG_SOL, true)
+        .await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    assert_eq!(
+        f.sol_debt_premium_rate().await,
+        f.sol_debt_premium_rate_on(TAG_SRC).await
+    );
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&ixs).await?;
+    assert_moved_to_dst(&f).await;
+    assert_eq!(
+        f.sol_debt_premium_rate().await,
+        f.sol_debt_premium_rate_on(TAG_SAME).await
+    );
+    Ok(())
+}
+
+/// A move is judged only against debts that pay a premium: with the premium off on the SOL debt,
+/// or its bank under a tag the dearer bank does not price, that bank takes the move as best venue.
+#[test_case(TAG_SOL, false)]
+#[test_case(TAG_UNPRICED, true)]
+#[tokio::test]
+async fn rebalance_judges_a_premium_only_against_debts_that_pay_it(
+    debt_tag: u16,
+    debt_pays_premium: bool,
+) -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    drive_rate(&f.test_f, &dear, 300.0, 100.0).await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, debt_tag, debt_pays_premium)
+        .await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+
+    let to_same = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[dear.key])
+        .await;
+    let res = f.process(&to_same).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    let to_dear = f
+        .build_sandwich_among(f.src_bank_f.key, dear.key, &[f.dst_bank_f.key])
+        .await;
+    f.process(&to_dear).await?;
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(
+        f.asset_shares(dear.key).await,
+        I80F48::from_num(DEPOSIT_USDC * 1_000_000.0) / f.share_value(&dear).await
+    );
+    assert_eq!(f.sol_debt_premium_rate().await, 0);
+    Ok(())
+}
+
+/// `start_rebalance` reads the banks the account owes only where the group prices pairs and the
+/// referenced banks carry different tags. An owed bank that is itself referenced is read there.
+#[tokio::test]
+async fn rebalance_needs_the_owed_banks_only_to_judge_a_premium() -> anyhow::Result<()> {
+    // A 100% required improvement refuses every move after the premium is judged.
+    let f = setup(I80F48::from_num(1.0), 0).await?;
+    let dear = f.add_second_dst().await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    let others = [dear.key];
+
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 0)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    // The group prices a pair, with the referenced banks still under one tag.
+    let rate = milli_to_u32(I80F48::from_num(0.01));
+    f.test_f
+        .marginfi_group
+        .try_configure_group_premium(PremiumEntry {
+            collateral_tag: TAG_DEAR,
+            liability_tag: TAG_SOL,
+            rate,
+        })
+        .await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 1)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 2)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::RebalanceLiabilityBankMissing
+    );
+    let mut ixs = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &others)
+        .await;
+    ixs.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_003));
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    // The account also owes a referenced bank, which its own block already carries.
+    let user_usdc = f.test_f.usdc_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_usdc.key, &dear, 1.0).await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, dear.key, 4)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 5)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::RebalanceLiabilityBankMissing
+    );
     Ok(())
 }
 

@@ -137,10 +137,9 @@ impl BorrowOrderImpl for BorrowOrder {
             self.liability_shares = I80F48::ZERO.into();
         } else {
             let left = held.checked_sub(shares).ok_or_else(math_error!())?;
+            // The share of the debt left, at most one, scales the principal.
             let principal = I80F48::from_num(self.filled)
-                .checked_mul(left)
-                .ok_or_else(math_error!())?
-                .checked_div(tracked)
+                .checked_mul(left.checked_div(tracked).ok_or_else(math_error!())?)
                 .ok_or_else(math_error!())?;
             self.filled = principal.round().to_num();
             self.liability_shares = left.into();
@@ -274,6 +273,42 @@ mod tests {
             .unwrap();
         assert_eq!(o.filled, 0);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::ZERO);
+    }
+
+    /// `filled` times the shares left passes I80F48 from about 7.8e11 of each, which is 780 SOL.
+    #[test]
+    fn a_partial_repayment_of_a_large_order_keeps_its_books() {
+        let large = |amount: u64| {
+            let destination = BorrowDestination::Bank(Pubkey::new_unique());
+            place(amount, milli(500), None, None, destination).unwrap()
+        };
+        // 1,000 SOL in lamports, 30% of it repaid.
+        let mut o = large(1_000_000_000_000);
+        o.record_fill(
+            1_000_000_000_000,
+            I80F48::from_num(1_000_000_000_000u64),
+            10,
+        )
+        .unwrap();
+        o.record_repay(
+            I80F48::from_num(300_000_000_000u64),
+            I80F48::from_num(1_000_000_000_000u64),
+            20,
+        )
+        .unwrap();
+        assert_eq!(o.filled, 700_000_000_000);
+        assert_eq!(
+            I80F48::from(o.liability_shares),
+            I80F48::from_num(700_000_000_000u64)
+        );
+
+        // The largest order there can be, half of it repaid.
+        let mut o = large(u64::MAX);
+        let all = I80F48::from_num(u64::MAX);
+        o.record_fill(u64::MAX, all, 10).unwrap();
+        o.record_repay(all / 2, all, 20).unwrap();
+        assert_eq!(o.filled, 1 << 63);
+        assert_eq!(I80F48::from(o.liability_shares), all / 2);
     }
 
     #[test]

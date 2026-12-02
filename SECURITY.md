@@ -750,12 +750,36 @@ Rebalance Orders are an exception to rate limits because they are net-neutral to
 During rebalances, we can guarantee the funds do not leave our platform; therefore rebalance is
 permitted to ignore rate limits. This does generate some odd edge cases where a bank whose limit is
 otherwise hit can be exited through a rebalance Order, but this is because we lack the ability to
-create flow limits on groups of banks (e.g., all USDC banks). That behavior is tolerated. See also
-the doc on `should_skip_rate_limit`:
+create flow limits on groups of banks (e.g., all USDC banks). That behavior is tolerated. A borrow
+order that redeploys into another bank of the same mint is exempt the same way: neither its borrow
+from one bank nor its deposit into the other is counted by a rate limiter. See also the doc on
+`should_skip_rate_limit`:
 ```
-/// Rebalance is an internal same-mint move (withdraw from one bank, deposit into another), so it
-/// is net-neutral to protocol outflow and must not consume a bank's rate-limit budget.
+/// True for flashloan, liquidation, deleverage, auto-rebalance and bank-to-bank borrow-order fills.
+/// The last two move tokens between same-mint banks, so they are not protocol outflow.
 ```
+
+### Keepers Can Shift a Variable Borrow Premium Within Limits
+
+An account's variable borrow premium is priced on its collateral, and two keeper flows change that
+collateral: an auto-rebalance, and a borrow order that redeploys into another bank. Each is refused
+when it would raise the premium on a debt the user did not price. A rebalance may not move
+collateral into a bank whose premium tag charges more against a debt the account pays a premium on.
+A redeploying fill may not deposit into a bank that charges more against another debt than the
+collateral already behind it. The order's own debt is priced by the order's level instead.
+
+The following are tolerated:
+
+- A borrow order's close takes the redeployed deposit back out, so the premium on the account's
+  other debts returns toward what the rest of its collateral pays. Refusing the close would hold the
+  user in debt they asked to leave.
+- Both rules are judged at the prices of the instruction's own health pass. A later price move can
+  leave a debt paying somewhat more than the user's own collateral alone would.
+- A rebalance between a bank the premium counts and one it leaves out (isolated or zero weight) is
+  judged without the account's other collateral, so some moves that would not raise a premium are
+  refused.
+- Order execution and liquidation remove collateral the user or the liquidator picked. The premium
+  on the debts left behind follows the collateral that remains.
 
 ### Staked Bank Propagation Wipes Individually Configured Settings
 

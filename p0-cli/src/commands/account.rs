@@ -184,17 +184,20 @@ pub enum AccountCommand {
         interest_min_negative_apr_bps: Option<u32>,
     },
 
-    /// Place a persistent order to borrow while a bank's realized rate sits under a level
+    /// Place a persistent order to borrow while the realized rate plus premium is under a level
     PlaceBorrowOrder {
         #[clap(long, help = "Bank to borrow from")]
         bank: String,
         #[clap(long, help = "Total to borrow across all fills, in UI units")]
         amount: f64,
-        #[clap(long, help = "Borrow APR a fill may open under, in basis points")]
+        #[clap(
+            long,
+            help = "Borrow APR, premium included, a fill may open under, in basis points"
+        )]
         open_below_apr_bps: u32,
         #[clap(
             long,
-            help = "Borrow APR over which the position is repaid from the destination bank, in basis points; omit to open only"
+            help = "Borrow APR, premium included, over which the position is repaid from the destination bank, in basis points; omit to open only"
         )]
         close_above_apr_bps: Option<u32>,
         #[clap(

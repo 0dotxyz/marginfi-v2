@@ -541,6 +541,10 @@ pub enum MarginfiError {
     RebalanceInterestTaggedBalance, // 6721
     #[msg("Rebalance cannot move a balance held by a borrow order")]
     RebalanceBorrowTaggedBalance, // 6722
+    #[msg("Rebalance cannot move a borrower's collateral into a bank that may raise its premium")]
+    RebalanceRaisesPremium, // 6723
+    #[msg("Rebalance across premium tags needs every bank the account owes")]
+    RebalanceLiabilityBankMissing, // 6724
     // ************** END AUTO-REBALANCE ERRORS
     // ************** BEGIN SCOPE ERRORS (starting at 6800)
     #[msg("Scope oracle account is not owned by the Scope program or is malformed")]
@@ -599,7 +603,9 @@ pub enum MarginfiError {
     BorrowOrderCloseIncomplete, // 7016
     #[msg("Fill moved less than a granule of the order")]
     BorrowOrderFillBelowGranule, // 7017
-                                 // ************** END BORROW ORDER ERRORS
+    #[msg("Fill's deposit raises the premium another debt of the account pays")]
+    BorrowOrderRaisesPremium, // 7018
+                              // ************** END BORROW ORDER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -880,6 +886,8 @@ impl From<u32> for MarginfiError {
             6720 => MarginfiError::RebalanceTaggedBalanceSplit,
             6721 => MarginfiError::RebalanceInterestTaggedBalance,
             6722 => MarginfiError::RebalanceBorrowTaggedBalance,
+            6723 => MarginfiError::RebalanceRaisesPremium,
+            6724 => MarginfiError::RebalanceLiabilityBankMissing,
 
             // Premium-specific errors (starting at 6610)
             6610 => MarginfiError::PremiumEntryInvalid,
@@ -920,6 +928,7 @@ impl From<u32> for MarginfiError {
             7015 => MarginfiError::BorrowOrderFillNotMaximal,
             7016 => MarginfiError::BorrowOrderCloseIncomplete,
             7017 => MarginfiError::BorrowOrderFillBelowGranule,
+            7018 => MarginfiError::BorrowOrderRaisesPremium,
 
             _ => MarginfiError::InternalLogicError,
         }
