@@ -115,8 +115,6 @@ pub struct Params {
     pub redeploy: bool,
     /// USDC a third party borrows before the first reading, so the bank charges a real rate.
     pub utilize: f64,
-    /// Origination fee the bank books on top of every borrow, as a fraction.
-    pub origination_fee: f64,
     /// Charge a 1% premium on USDC borrowed against SOL.
     pub premium: bool,
     /// SOL the borrower posts, at the $10 test oracle.
@@ -134,7 +132,6 @@ impl Default for Params {
             keeper_tip: 0,
             redeploy: false,
             utilize: 0.0,
-            origination_fee: 0.0,
             premium: false,
             collateral: COLLATERAL,
         }
@@ -157,18 +154,6 @@ pub async fn setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
     let usdc = test_f.get_bank(&BankMint::Usdc);
     let sol = test_f.get_bank(&BankMint::Sol);
 
-    if p.origination_fee > 0.0 {
-        test_f
-            .marginfi_group
-            .try_lending_pool_configure_bank_interest_only(
-                usdc,
-                InterestRateConfigOpt {
-                    protocol_origination_fee: Some(I80F48::from_num(p.origination_fee).into()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-    }
     if p.premium {
         let group_f = &test_f.marginfi_group;
         group_f
@@ -570,6 +555,24 @@ impl BorrowOrderFixture {
             .try_pulse_bank_price_cache(self.usdc())
             .await
             .unwrap();
+    }
+
+    /// Set `bank`'s origination fee, as a fraction of each borrow.
+    pub async fn set_origination_fee(
+        &self,
+        bank: &BankFixture,
+        fee: I80F48,
+    ) -> Result<(), BanksClientError> {
+        self.test_f
+            .marginfi_group
+            .try_lending_pool_configure_bank_interest_only(
+                bank,
+                InterestRateConfigOpt {
+                    protocol_origination_fee: Some(fee.into()),
+                    ..Default::default()
+                },
+            )
+            .await
     }
 
     /// Charge `rate` on debt tagged `liability_tag` against what sits in `bank`, tagged `tag`.

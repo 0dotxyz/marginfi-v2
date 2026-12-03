@@ -307,6 +307,11 @@ impl Bank {
         }
     }
 
+    /// Whether a borrow from this bank books an origination fee on top of the amount it takes.
+    pub fn has_origination_fee(&self) -> bool {
+        I80F48::from(self.config.interest_rate_config.protocol_origination_fee) != I80F48::ZERO
+    }
+
     /// Taking the most favorable asset weight of:
     /// - the bank's configured weight,
     /// - cross-asset e-mode weight for its tag,
@@ -820,5 +825,20 @@ mod rate_reading_tests {
                 .timestamp,
             newest - window
         );
+    }
+}
+
+#[cfg(test)]
+mod origination_fee_tests {
+    use super::*;
+
+    #[test]
+    fn a_bank_has_an_origination_fee_at_any_rate_but_zero() {
+        let mut bank = Bank::zeroed();
+        assert!(!bank.has_origination_fee());
+        for fee in [I80F48::DELTA, -I80F48::DELTA, I80F48::MAX, I80F48::MIN] {
+            bank.config.interest_rate_config.protocol_origination_fee = fee.into();
+            assert!(bank.has_origination_fee());
+        }
     }
 }

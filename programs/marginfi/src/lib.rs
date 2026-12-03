@@ -702,7 +702,7 @@ pub mod marginfi {
     /// (user) Place a persistent order to borrow `amount` from a bank while the rate it has
     /// realized over `window_seconds`, plus the account's variable-borrow premium, sits under
     /// `open_below_apr`. Fills what fits under the level and stays open for the rest. Charges the
-    /// flat order-init fee.
+    /// flat order-init fee. Refuses a bank that charges an origination fee.
     /// * close_above_apr - repay from the destination bank once the realized rate plus the premium
     ///   rises over this; omit or pass zero to open only.
     /// * keeper_tip - lamports paid to the keeper from the account's fee pool per open and close.
@@ -755,10 +755,11 @@ pub mod marginfi {
         marginfi_account::cancel_borrow_order(ctx)
     }
 
-    /// (permissionless keeper) Begin a borrow-order open. Gates on the bank's realized rate, then
-    /// grants the keeper borrow authority for the rest of the transaction. The borrow leg takes
-    /// what fits under the level to within a granule. `end_borrow_order_open` adds the account's
-    /// premium and must be last; CPI is forbidden.
+    /// (permissionless keeper) Begin a borrow-order open. Refuses a bank that charges an
+    /// origination fee. Gates on the bank's realized rate, then grants the keeper borrow authority
+    /// for the rest of the transaction. The borrow leg takes what fits under the level to within a
+    /// granule. `end_borrow_order_open` adds the account's premium and must be last; CPI is
+    /// forbidden.
     pub fn marginfi_account_start_borrow_order_open<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {

@@ -1039,12 +1039,6 @@ fn max_borrow_order_fill(
     group: &MarginfiGroup,
     premium_apr_at: impl Fn(u64) -> Result<I80F48>,
 ) -> Result<u64> {
-    // The rate is read at the booked debt, origination fee included.
-    let fee_rate: I80F48 = bank
-        .config
-        .interest_rate_config
-        .protocol_origination_fee
-        .into();
     // The bank's realized rate as of its last accrual, which the start measures again at fill time.
     let realized_apr = realized_borrow_apr(
         bank,
@@ -1053,12 +1047,9 @@ fn max_borrow_order_fill(
         bank.last_update,
     )?;
     let fits = |x: u64| -> Result<bool> {
-        let booked = (I80F48::from_num(x) * (I80F48::ONE + fee_rate))
-            .ceil()
-            .to_num::<u64>();
         let premium_apr = premium_apr_at(x)?;
         Ok(order.opens_at(realized_apr, premium_apr)
-            && order.opens_at(borrow_rate_at(bank, group, booked)?, premium_apr))
+            && order.opens_at(borrow_rate_at(bank, group, x)?, premium_apr))
     };
     let mut cap = bank
         .get_available_liquidity()?
@@ -1102,6 +1093,10 @@ pub fn marginfi_account_fill_borrow_order(config: &Config, order_pk: Pubkey) -> 
     let group_state = config.mfi_program.account(group)?;
     let banks = HashMap::from_iter(load_all_banks(config, Some(group))?);
     let bank = banks.get(&order.bank).context("Order bank not found")?;
+    ensure!(
+        !bank.has_origination_fee(),
+        "The order's bank charges an origination fee, so the order does not open"
+    );
 
     let destination = order
         .to_bank()

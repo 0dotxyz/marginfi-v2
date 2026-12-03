@@ -632,30 +632,92 @@ async fn a_redeploying_fill_deposits_into_the_destination_bank() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn a_fill_on_a_bank_with_an_origination_fee_books_the_fee_and_passes() -> anyhow::Result<()> {
+async fn placement_refuses_a_bank_that_charges_an_origination_fee() -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let fixed = fx.test_f.get_bank(&BankMint::Fixed);
+
+    fx.set_origination_fee(fixed, I80F48::DELTA).await?;
+    let res = fx.place_on(fixed.key, &Params::default()).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+
+    fx.set_origination_fee(fixed, I80F48::ZERO).await?;
+    fx.place_on(fixed.key, &Params::default()).await?;
+    Ok(())
+}
+
+/// The smallest fee a bank can carry, and a typical 0.5%.
+#[test_case(I80F48::DELTA)]
+#[test_case(I80F48::from_num(0.005))]
+#[tokio::test]
+async fn an_open_is_refused_while_the_bank_charges_an_origination_fee(
+    fee: I80F48,
+) -> anyhow::Result<()> {
     let mut fx = setup(Params {
-        origination_fee: 0.01,
         amount: 100.0,
         ..Default::default()
     })
     .await?;
-
     fx.advance(WINDOW).await;
-    fx.fill(100.0).await?;
 
-    // The fee rate is quantized by its I80F48 storage.
+    fx.set_origination_fee(fx.usdc(), fee).await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+    assert_eq!(fx.order_state().await.filled, 0);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+
+    fx.set_origination_fee(fx.usdc(), I80F48::ZERO).await?;
+    fx.fill(100.0).await?;
     assert_eq!(fx.order_state().await.filled, usdc(100.0));
     let (debt, _) = fx.debt().await;
-    let stored_fee: I80F48 = fx
-        .usdc()
-        .load()
-        .await
-        .config
-        .interest_rate_config
-        .protocol_origination_fee
-        .into();
-    let delivered = I80F48::from_num(usdc(100.0));
-    assert_eq!(debt, delivered + delivered * stored_fee);
+    assert_eq!(debt, I80F48::from_num(usdc(100.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_origination_fee_on_the_destination_bank_does_not_stop_an_open() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        redeploy: true,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.advance(WINDOW).await;
+
+    fx.set_origination_fee(fx.dst(), I80F48::from_num(0.005))
+        .await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    assert_eq!(fx.redeployed().await, I80F48::from_num(usdc(100.0)));
+    let (debt, _) = fx.debt().await;
+    assert_eq!(debt, I80F48::from_num(usdc(100.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_repays_while_the_bank_charges_an_origination_fee_and_no_open_follows(
+) -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    fx.advance(WINDOW).await;
+    fx.fill(1_000.0).await?;
+    fx.user_tops_up_destination(10.0).await?;
+
+    let (driver, driver_usdc) = fx.spike_utilization(0.8).await?;
+    fx.advance(WINDOW).await;
+    fx.set_origination_fee(fx.usdc(), I80F48::from_num(0.005))
+        .await?;
+    let (owed, _) = fx.debt().await;
+    let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
+    fx.close(ui, true).await?;
+    assert_eq!(fx.order_state().await.filled, 0);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.advance(WINDOW).await;
+    let res = fx.fill(1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
     Ok(())
 }
 

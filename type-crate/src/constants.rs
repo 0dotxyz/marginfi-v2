@@ -134,8 +134,8 @@ const _: () = assert!(
 /// Default seconds between fills on a borrow order, used when the user does not set one.
 pub const BORROW_ORDER_DEFAULT_COOLDOWN_SECONDS: u32 = 3_600; // 1 hour
 
-/// Native units a borrow-order fill's booked debt may differ from the authorized amount plus its
-/// origination fee: the share round-trip rounds by a unit either way.
+/// Native units a borrow-order fill's share-derived amount may differ from its target: the share
+/// round-trip rounds by a unit either way.
 pub const BORROW_ORDER_FILL_DUST_ATOMS: u64 = 2;
 
 /// A borrow-order fill's granule, in basis points of the order's `amount`: an open may leave at most

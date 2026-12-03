@@ -46,10 +46,10 @@ import {
   bnToBigIntSafe,
   divI80,
   I80F48_SCALE,
-  mulI80,
   nativeToI80Scaled,
   toI80Scaled,
 } from "../../utils/bn-utils";
+import { defaultInterestRateConfigRaw, I80F48_ZERO } from "../../utils/types";
 
 /**
  * Steps the shared clock past a rate window, so this lives in the orders mocha process (see the
@@ -90,17 +90,19 @@ describe("Borrow orders", () => {
       : oracles.usdcOracle.publicKey;
 
   const place = async (args: {
+    bank?: PublicKey;
     windowSeconds?: number | null;
     destinationBank?: PublicKey | null;
     openBelowApr?: number;
     closeAboveApr?: number;
   }) => {
+    const bank = args.bank ?? usdcBank;
     const ix = await placeBorrowOrderIx(program, {
       group,
       marginfiAccount: ownerAcc,
       authority: owner.wallet.publicKey,
       feePayer: owner.wallet.publicKey,
-      bank: usdcBank,
+      bank,
       amount: AMOUNT,
       openBelowApr: args.openBelowApr ?? aprToU32(1),
       closeAboveApr: args.closeAboveApr,
@@ -109,7 +111,7 @@ describe("Borrow orders", () => {
       destinationBank: args.destinationBank,
     });
     await owner.mrgnProgram.provider.sendAndConfirm(new Transaction().add(ix));
-    return deriveBorrowOrderPda(program.programId, ownerAcc, usdcBank)[0];
+    return deriveBorrowOrderPda(program.programId, ownerAcc, bank)[0];
   };
 
   const cancel = async (target: PublicKey) => {
@@ -259,6 +261,11 @@ describe("Borrow orders", () => {
       // The u16 ceiling, ~18h, outlasts every clock step this spec takes.
       oracleMaxAge: 65_535,
     };
+    // A borrow order needs a bank with no origination fee. The other banks keep the default 1%.
+    const noOriginationFee = {
+      ...defaultInterestRateConfigRaw(),
+      protocolOriginationFee: I80F48_ZERO,
+    };
     for (const [mint, seed, bank] of [
       [wsolMint, SOL_SEED, solBank],
       [usdcMint, USDC_SEED, usdcBank],
@@ -270,7 +277,9 @@ describe("Borrow orders", () => {
         seed,
         bank,
         oracleFor(bank),
-        config,
+        bank.equals(usdcBank)
+          ? { ...config, interestRateConfig: noOriginationFee }
+          : config,
       );
     }
 
@@ -356,6 +365,16 @@ describe("Borrow orders", () => {
       },
       "BorrowOrderInvalidConfig",
       7000,
+    );
+  });
+
+  it("rejects a bank that charges an origination fee - BorrowOrderOriginationFee", async () => {
+    await expectFailedTxWithError(
+      async () => {
+        await place({ bank: usdcDstBank });
+      },
+      "BorrowOrderOriginationFee",
+      7019,
     );
   });
 
@@ -467,20 +486,16 @@ describe("Borrow orders", () => {
       BigInt(usdcAfter) - BigInt(usdcBefore),
       bnToBigIntSafe(AMOUNT),
     );
-    // The debt carries the origination fee at the bank's stored rate, at a share value of 1.
+    // At a share value of 1 the debt is the fill, with no origination fee on top.
     const acc = await program.account.marginfiAccount.fetch(ownerAcc);
     const liab = acc.lendingAccount.balances.find(
       (b: any) => b.active !== 0 && b.bankPk.equals(usdcBank),
     );
     const bank = await program.account.bank.fetch(usdcBank);
     assert.equal(toI80Scaled(bank.liabilityShareValue), I80F48_SCALE);
-    const fillScaled = bnToBigIntSafe(AMOUNT) << 48n;
-    const feeScaled = toI80Scaled(
-      bank.config.interestRateConfig.protocolOriginationFee,
-    );
     assert.equal(
       toI80Scaled(liab.liabilityShares),
-      fillScaled + mulI80(fillScaled, feeScaled),
+      bnToBigIntSafe(AMOUNT) << 48n,
     );
   });
 

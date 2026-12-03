@@ -152,6 +152,11 @@ A looper wants USDC leverage only while it is cheap.
 This is aimed at strict shorts and basis trades that are sensitive to the borrow rate, and at
 loopers who want to hold leverage only while it is cheap enough to be worth it.
 
+Borrow orders work only on banks that charge no origination fee, the one-off fee some banks add to
+your debt on every borrow. An order that opens and closes many times would pay it each time. You
+cannot place an order on a bank that charges one. If a bank turns the fee on after you placed your
+order, the order stops opening until the fee is back to zero. Closing still works.
+
 ### What Counts as the Rate
 
 Your levels are compared against what the borrow costs you: the bank's rate plus your account's
@@ -394,13 +399,14 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   tag, including when its balance was closed or its tag was cleared.
 - `PlaceBorrowOrder` (user) - Place a borrow order on a bank, with an optional same-mint
   destination bank, an optional close level (which requires the destination) and a keeper tip.
-  Charges the flat order-init fee and takes a rate reading of the bank.
+  Charges the flat order-init fee and takes a rate reading of the bank. Refuses a bank that charges
+  an origination fee.
 - `UpdateBorrowOrder` (user) - Change a live order's amount, levels, window, cooldown or tip.
 - `CancelBorrowOrder` (user) - Cancel a borrow order and reclaim rent.
-- `StartBorrowOrderOpen` (Keeper) - Begin an open. Checks the bank's realized rate against the open
-  level (`EndBorrowOrderOpen` adds the premium), then grants the Keeper borrow authority for the
-  transaction. Must be followed by the ordinary `LendingAccountBorrow` (and `LendingAccountDeposit`
-  when redeploying).
+- `StartBorrowOrderOpen` (Keeper) - Begin an open. Refuses a bank that charges an origination fee.
+  Checks the bank's realized rate against the open level (`EndBorrowOrderOpen` adds the premium),
+  then grants the Keeper borrow authority for the transaction. Must be followed by the ordinary
+  `LendingAccountBorrow` (and `LendingAccountDeposit` when redeploying).
 - `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the bank's realized rate plus the premium
   the finished position pays sits under the level. Proves the borrow was at least a granule and left
   the rate, premium included, under the level with no more than a granule to spare, or exhausted the

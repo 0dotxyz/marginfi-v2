@@ -605,7 +605,9 @@ pub enum MarginfiError {
     BorrowOrderFillBelowGranule, // 7017
     #[msg("Fill's deposit raises the premium another debt of the account pays")]
     BorrowOrderRaisesPremium, // 7018
-                              // ************** END BORROW ORDER ERRORS
+    #[msg("Borrow orders do not open on a bank that charges an origination fee")]
+    BorrowOrderOriginationFee, // 7019
+                               // ************** END BORROW ORDER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -929,6 +931,7 @@ impl From<u32> for MarginfiError {
             7016 => MarginfiError::BorrowOrderCloseIncomplete,
             7017 => MarginfiError::BorrowOrderFillBelowGranule,
             7018 => MarginfiError::BorrowOrderRaisesPremium,
+            7019 => MarginfiError::BorrowOrderOriginationFee,
 
             _ => MarginfiError::InternalLogicError,
         }

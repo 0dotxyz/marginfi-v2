@@ -151,6 +151,10 @@ pub fn place_borrow_order(
             is_supported_bank(&bank),
             MarginfiError::BorrowOrderUnsupportedBank
         );
+        check!(
+            !bank.has_origination_fee(),
+            MarginfiError::BorrowOrderOriginationFee
+        );
         // The borrow leg refuses a bank the account already lends in.
         check!(
             asset_shares_in(&account, &bank_key) == I80F48::ZERO,
@@ -371,6 +375,10 @@ fn start_fill<'info>(
                     order.remaining() > 0,
                     MarginfiError::BorrowOrderExceedsRemaining
                 );
+                check!(
+                    !bank.has_origination_fee(),
+                    MarginfiError::BorrowOrderOriginationFee
+                );
                 // The bank's rate alone. `end` adds the premium the finished position pays.
                 check!(
                     order.opens_at(realized_apr, I80F48::ZERO),
@@ -519,23 +527,11 @@ pub fn end_borrow_order_open<'info>(
         let bank = ctx.accounts.bank.load()?;
         let group = ctx.accounts.group.load()?;
 
-        // The debt delta carries the origination fee; price it back to what the leg delivered.
+        // The debt delta is what the leg delivered: `start` admits no origination fee.
         let borrowed_shares = liability_shares_in(&account, &order.bank)
             .checked_sub(record.pre_liability_shares.into())
             .ok_or_else(math_error!())?;
-        let fee_rate: I80F48 = bank
-            .config
-            .interest_rate_config
-            .protocol_origination_fee
-            .into();
-        let delivered = bank
-            .get_liability_amount(borrowed_shares)?
-            .checked_div(
-                I80F48::ONE
-                    .checked_add(fee_rate)
-                    .ok_or_else(math_error!())?,
-            )
-            .ok_or_else(math_error!())?;
+        let delivered = bank.get_liability_amount(borrowed_shares)?;
         let delivered_atoms: u64 = delivered.round().to_num();
         let granule = order.granule();
         check!(
