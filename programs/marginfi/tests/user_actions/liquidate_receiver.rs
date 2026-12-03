@@ -8,7 +8,7 @@ use marginfi::state::bank::BankImpl;
 use marginfi::{constants::LIQUIDATION_FLAT_FEE_DEFAULT, prelude::*};
 use marginfi_type_crate::{
     constants::LIQUIDATION_RECORD_SEED,
-    types::{Bank, BankConfigOpt, ACCOUNT_IN_RECEIVERSHIP},
+    types::{Bank, BankConfigOpt, RequirementType, ACCOUNT_IN_RECEIVERSHIP},
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::*;
@@ -656,6 +656,20 @@ async fn liquidate_receiver_happy_path() -> anyhow::Result<()> {
     assert_eq!(liquidator_usdc_tokens, native!(98, "USDC"));
 
     let liquidatee_ma = liquidatee.load().await;
+    let health_cache = &liquidatee_ma.health_cache;
+    assert!(health_cache.is_engine_ok());
+    assert!(health_cache.is_computed(RequirementType::Maintenance));
+    assert!(health_cache.is_computed(RequirementType::Equity));
+    assert!(!health_cache.is_computed(RequirementType::Initial));
+    assert!(I80F48::from(health_cache.asset_value_maint) > I80F48::ZERO);
+    assert!(I80F48::from(health_cache.liability_value_maint) > I80F48::ZERO);
+    assert_eq!(I80F48::from(health_cache.asset_value), I80F48::ZERO);
+    assert_eq!(I80F48::from(health_cache.liability_value), I80F48::ZERO);
+    assert!(health_cache.prices.iter().all(|price| *price == [0; 8]));
+    assert_eq!(
+        health_cache.program_version,
+        marginfi::constants::PROGRAM_VERSION
+    );
     let sol_bank_state = sol_bank.load().await;
     let usdc_bank_state = usdc_bank.load().await;
     let sol_index = liquidatee_ma

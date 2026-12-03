@@ -5,7 +5,7 @@ use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
 use fixtures::{assert_custom_error, native, prelude::*, ui_to_native};
 use marginfi::{assert_eq_with_tolerance, prelude::*, state::bank::BankImpl};
-use marginfi_type_crate::types::{Bank, BankConfigOpt, BankVaultType, EmodeEntry};
+use marginfi_type_crate::types::{Bank, BankConfigOpt, BankVaultType, EmodeEntry, RequirementType};
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
 use solana_sdk::clock::Clock;
@@ -190,7 +190,9 @@ async fn marginfi_account_borrow_success(
 
     let health_cache = marginfi_account.health_cache;
     assert!(health_cache.is_engine_ok());
+    assert!(health_cache.is_oracle_ok());
     assert!(health_cache.is_healthy());
+    assert!(health_cache.is_computed(RequirementType::Initial));
 
     let asset_value: I80F48 = health_cache.asset_value.into();
     let asset_value: f64 = asset_value.to_num();
