@@ -23,7 +23,10 @@ import {
   blankBankConfigOptRaw,
   defaultBankConfigOptRaw,
   HEALTH_CACHE_ENGINE_OK,
+  HEALTH_CACHE_EQUITY_COMPUTED,
   HEALTH_CACHE_HEALTHY,
+  HEALTH_CACHE_INIT_COMPUTED,
+  HEALTH_CACHE_MAINT_COMPUTED,
   HEALTH_CACHE_ORACLE_OK,
   HEALTH_CACHE_PROGRAM_VERSION_0_1_5,
   ORACLE_CONF_INTERVAL,
@@ -88,7 +91,7 @@ describe("Health pulse", () => {
     // determine what the price would be if the oracle was in a particular state.
     assert.equal(
       cacheAfter.flags,
-      HEALTH_CACHE_HEALTHY + HEALTH_CACHE_ENGINE_OK
+      HEALTH_CACHE_HEALTHY | HEALTH_CACHE_ENGINE_OK | HEALTH_CACHE_INIT_COMPUTED
     );
     // no error, the risk engine didn't reject this even with the bad oracle because there are no
     // liabilities, so any asset balance is valid!
@@ -153,7 +156,12 @@ describe("Health pulse", () => {
     assert.approximately(cA.timestamp.toNumber(), now, 3);
     assert.equal(
       cA.flags,
-      HEALTH_CACHE_HEALTHY + HEALTH_CACHE_ENGINE_OK + HEALTH_CACHE_ORACLE_OK
+      HEALTH_CACHE_HEALTHY |
+        HEALTH_CACHE_ENGINE_OK |
+        HEALTH_CACHE_ORACLE_OK |
+        HEALTH_CACHE_INIT_COMPUTED |
+        HEALTH_CACHE_MAINT_COMPUTED |
+        HEALTH_CACHE_EQUITY_COMPUTED
     );
     assert.equal(cA.programVersion, HEALTH_CACHE_PROGRAM_VERSION_0_1_5);
     assert.approximately(
@@ -261,7 +269,11 @@ describe("Health pulse", () => {
     // populated, and the risk engine and oracle report no failures.
     assert.equal(
       cacheAfter.flags,
-      HEALTH_CACHE_ENGINE_OK + HEALTH_CACHE_ORACLE_OK
+      HEALTH_CACHE_ENGINE_OK |
+        HEALTH_CACHE_ORACLE_OK |
+        HEALTH_CACHE_INIT_COMPUTED |
+        HEALTH_CACHE_MAINT_COMPUTED |
+        HEALTH_CACHE_EQUITY_COMPUTED
     );
     assert.equal(cacheAfter.mrgnErr, 6009); // RiskEngineInitRejected
     const adjustedAssetPrice = oracles.tokenAPrice * (1.0 - confidence);
@@ -407,7 +419,12 @@ describe("Health pulse", () => {
     assert.approximately(cacheAfter.timestamp.toNumber(), now, 3);
     assert.equal(
       cacheAfter.flags,
-      HEALTH_CACHE_HEALTHY + HEALTH_CACHE_ENGINE_OK + HEALTH_CACHE_ORACLE_OK
+      HEALTH_CACHE_HEALTHY |
+        HEALTH_CACHE_ENGINE_OK |
+        HEALTH_CACHE_ORACLE_OK |
+        HEALTH_CACHE_INIT_COMPUTED |
+        HEALTH_CACHE_MAINT_COMPUTED |
+        HEALTH_CACHE_EQUITY_COMPUTED
     );
 
     const adjustedAssetPrice = oracles.tokenAPrice * (1.0 - confidence);
