@@ -111,7 +111,8 @@ pub const ALLOW_BORROW_ORDER: u8 = 1 << 3;
 /// Returns `true` if the signer is authorized, `false` otherwise.
 ///
 /// Authorization rules (checked in order):
-/// 1. If `ALLOW_REBALANCE` is set and the account is in a rebalance → `true`
+/// 1. If `ALLOW_REBALANCE` is set and the account is in a rebalance → `true` only if the
+///    instruction is top-level (not a CPI)
 /// 2. If `ALLOW_BORROW_ORDER` is set and the account is mid borrow-order fill → `true` only if the
 ///    instruction is top-level (not a CPI)
 /// 3. If `ALLOW_RECEIVERSHIP` is set and the (NOT signer's) account is in receivership → `true`
@@ -129,7 +130,9 @@ pub fn is_signer_authorized(
     // cannot authorize unrelated instructions; bounded by the rebalance start/end value-conservation
     // checks and the exclusive-ix allowlist (only withdraw/deposit + start/end may appear).
     if allow & ALLOW_REBALANCE != 0 && marginfi_account.get_flag(ACCOUNT_IN_REBALANCE) {
-        return true;
+        // Defense-in-depth: the allowlist permits only top-level instructions. If an otherwise
+        // allowed instruction were somehow reached by CPI, we would reject it here.
+        return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
     }
 
     if allow & ALLOW_BORROW_ORDER != 0 && marginfi_account.get_flag(ACCOUNT_IN_BORROW_ORDER) {

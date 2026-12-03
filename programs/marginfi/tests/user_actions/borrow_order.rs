@@ -1457,22 +1457,10 @@ async fn a_fill_end_cb_gate_rejects_a_price_jump() -> anyhow::Result<()> {
     })
     .await?;
     fx.advance(WINDOW).await;
-    // Warm the SOL bank's price cache at $10 and enable the breaker (reference seeds at $10).
+    // Enable the breaker on the SOL bank, then pulse at $10 to seed its reference.
+    fx.sol().update_config(standard_cb_config(), None).await?;
     let group_f = &fx.test_f.marginfi_group;
     group_f.try_pulse_bank_price_cache(fx.sol()).await?;
-    fx.sol()
-        .update_config(
-            BankConfigOpt {
-                circuit_breaker_enabled: Some(true),
-                cb_deviation_bps_tiers: Some([500, 1000, 2500]),
-                cb_tier_durations_seconds: Some([600, 3600, 14400]),
-                cb_escalation_window_mult: Some(2),
-                cb_ema_alpha_bps: Some(1000),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
 
     // Jump SOL to $11: a 1000 bps move past the 500 bps first tier.
     fx.advance(1).await;

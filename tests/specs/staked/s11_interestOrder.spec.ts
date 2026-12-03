@@ -60,7 +60,7 @@ describe("Interest trigger on a staked asset balance", () => {
     await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
 
     // A fresh account, so the health check here depends only on the LST position this spec opens
-    // and not on what s01-s09 left on this user.
+    // and not on what s01-s10 left on this user.
     userAccount = await createThrowawayMarginfiAccount(
       user,
       stakedMarginfiGroup.publicKey,
