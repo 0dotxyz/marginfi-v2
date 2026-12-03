@@ -134,11 +134,11 @@ fn check_drift_market_fresh(market: &MinimalSpotMarket, clock: &Clock) -> Margin
     Ok(())
 }
 
-/// The bank's rate-bearing venue account within `oracle_ais`: index 0 for single-account fixed
-/// integration setups (`FixedKamino`, `FixedDrift`, `FixedJuplend`) and index 1 for multi-account
-/// integration setups (including 3-account `KaminoMSOL`, `JuplendMSOL`, `KaminoLST`, and
-/// `JuplendLST`, where `oracle_ais[2]` is the Marinade state or SPL stake pool). Native banks have
-/// none.
+/// The bank's rate-bearing venue account within `oracle_ais`. Every integration oracle setup stores
+/// the venue (Kamino reserve, Drift spot market, Solend reserve, JupLend `Lending`) at
+/// `oracle_keys[1]`, which is also the key the venue loaders enforce, so it is located by key rather
+/// than by position: its index varies by setup (0 for `Fixed*`, 1 otherwise, with a trailing Marinade
+/// state or stake pool for the mSOL/LST setups). `None` for native banks, or if the venue is absent.
 fn venue_ai<'info>(
     bank: &Bank,
     oracle_ais: &'info [AccountInfo<'info>],
@@ -146,11 +146,11 @@ fn venue_ai<'info>(
     if !is_integration_asset_tag(bank.config.asset_tag) {
         return None;
     }
-    if oracle_ais.len() == 1 {
-        oracle_ais.first()
-    } else {
-        oracle_ais.get(1)
-    }
+    let venue = bank.config.oracle_keys[1];
+    // Note: this doesn't allow remaining accounts to be passed in arbitrary order (because logic
+    // elsewhere is still brittle and expects the assigned order), it's just a hack to find the ai
+    // at slot 0, 1, or wherever it is supposed to appear in the account packing
+    oracle_ais.iter().find(|ai| *ai.key == venue)
 }
 
 /// Supply APR for `bank` as it would read after `extra_native` NATIVE tokens are supplied to it,
@@ -614,40 +614,83 @@ mod slot_pacing {
         assert!(slots_per_second_from(3_599, 3_600).is_none());
         assert!(slots_per_second_from(14_401, 3_600).is_none());
     }
+}
+
+/// `venue_ai` finds the rate-bearing account for every integration oracle setup, wherever the
+/// pricing path places it (#753: the mSOL/LST setups carry a trailing Marinade state / stake pool).
+#[cfg(test)]
+mod venue_selection {
+    use super::*;
+    use crate::state::marginfi_account::get_remaining_accounts_per_bank;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::types::OracleSetup;
+
+    /// Integration setups and where `price.rs` reads the venue within `oracle_ais`.
+    const SETUPS: &[(u8, OracleSetup, usize)] = &[
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoPythPush, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoSwitchboardPull, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::ScopeKamino, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::FixedKamino, 0),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoMSOL, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoLST, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::DriftPythPull, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::DriftSwitchboardPull, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::FixedDrift, 0),
+        (ASSET_TAG_SOLEND, OracleSetup::SolendPythPull, 1),
+        (ASSET_TAG_SOLEND, OracleSetup::SolendSwitchboardPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendPythPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendSwitchboardPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::ScopeJuplend, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::FixedJuplend, 0),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendMSOL, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendLST, 1),
+    ];
 
     #[test]
-    fn venue_ai_selects_correct_index_for_1_2_and_3_account_setups() {
-        use bytemuck::Zeroable;
-        let mut bank = Bank::zeroed();
-        let k0 = Pubkey::new_unique();
-        let k1 = Pubkey::new_unique();
-        let k2 = Pubkey::new_unique();
+    fn venue_ai_finds_the_venue_for_every_integration_setup() {
         let owner = Pubkey::new_unique();
-        let mut l0 = 0u64;
-        let mut l1 = 0u64;
-        let mut l2 = 0u64;
-        let mut d0 = [];
-        let mut d1 = [];
-        let mut d2 = [];
-        let ai0 = AccountInfo::new(&k0, false, false, &mut l0, &mut d0, &owner, false);
-        let ai1 = AccountInfo::new(&k1, false, false, &mut l1, &mut d1, &owner, false);
-        let ai2 = AccountInfo::new(&k2, false, false, &mut l2, &mut d2, &owner, false);
-        let ais_1 = [ai0.clone()];
-        let ais_2 = [ai0.clone(), ai1.clone()];
-        let ais_3 = [ai0, ai1, ai2];
-
-        // Native bank returns None
-        bank.config.asset_tag = ASSET_TAG_DEFAULT;
-        assert!(venue_ai(&bank, &ais_3).is_none());
-
-        // Integration bank: 1-account fixed setup picks index 0; 2-account and 3-account
-        // (KaminoMSOL / JuplendMSOL / KaminoLST / JuplendLST) setups pick index 1.
-        for tag in [ASSET_TAG_KAMINO, ASSET_TAG_JUPLEND] {
+        for &(tag, setup, venue_index) in SETUPS {
+            let mut bank = Bank::zeroed();
             bank.config.asset_tag = tag;
-            assert_eq!(venue_ai(&bank, &[]).map(|a| *a.key), None);
-            assert_eq!(venue_ai(&bank, &ais_1).map(|a| *a.key), Some(k0));
-            assert_eq!(venue_ai(&bank, &ais_2).map(|a| *a.key), Some(k1));
-            assert_eq!(venue_ai(&bank, &ais_3).map(|a| *a.key), Some(k1));
+            bank.config.oracle_setup = setup;
+            let n = get_remaining_accounts_per_bank(&bank).unwrap() - 1;
+            assert!(venue_index < n, "{setup:?}: venue index out of range");
+
+            let keys: Vec<Pubkey> = (0..n).map(|_| Pubkey::new_unique()).collect();
+            let venue = keys[venue_index];
+            bank.config.oracle_keys[1] = venue;
+            let mut lamports = vec![0u64; n];
+            let mut data: Vec<[u8; 0]> = vec![[]; n];
+            let ais: Vec<AccountInfo> = keys
+                .iter()
+                .zip(lamports.iter_mut())
+                .zip(data.iter_mut())
+                .map(|((k, l), d)| AccountInfo::new(k, false, false, l, d, &owner, false))
+                .collect();
+
+            assert_eq!(
+                venue_ai(&bank, &ais).map(|a| *a.key),
+                Some(venue),
+                "{setup:?}"
+            );
+            // Fails closed when the venue is missing: callers map `None` to an error.
+            let without: Vec<AccountInfo> =
+                ais.iter().filter(|a| *a.key != venue).cloned().collect();
+            assert!(venue_ai(&bank, &without).is_none(), "{setup:?}");
+        }
+    }
+
+    #[test]
+    fn venue_ai_is_none_for_native_banks() {
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let (mut lamports, mut data) = (0u64, []);
+        let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut data, &owner, false);
+        for tag in [ASSET_TAG_DEFAULT, ASSET_TAG_SOL, ASSET_TAG_STAKED] {
+            let mut bank = Bank::zeroed();
+            bank.config.asset_tag = tag;
+            bank.config.oracle_keys[1] = key;
+            assert!(venue_ai(&bank, std::slice::from_ref(&ai)).is_none());
         }
     }
 }

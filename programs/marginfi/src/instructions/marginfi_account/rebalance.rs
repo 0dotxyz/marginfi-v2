@@ -52,8 +52,9 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            calc_value, check_account_maint_health, get_remaining_accounts_per_bank,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            account_not_frozen_for_authority, calc_value, check_account_maint_health,
+            get_remaining_accounts_per_bank, run_cb_price_gate, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -84,8 +85,8 @@ use marginfi_type_crate::{
     types::{
         BalanceSide, Bank, HealthCache, MarginfiAccount, MarginfiGroup, OraclePriceType,
         RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank, WrappedI80F48,
-        ACCOUNT_FROZEN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS,
-        MAX_REBALANCE_MOVES, ORDER_BLOCKING_FLAGS,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -289,7 +290,7 @@ pub struct PlaceRebalanceOrder<'info> {
 }
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
-/// mid-operation, see `check_order_close_state`). Permissionlessly, anyone may close a stale order once it can no longer act: the
+/// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
 /// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
@@ -305,9 +306,9 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
                 // The authority may close their own order anytime (unless the account is frozen);
                 // anyone else may close it only once it holds no position in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
-                if by_authority {
+                if let Some(signer) = signer {
                     check!(
-                        !marginfi_account.get_flag(ACCOUNT_FROZEN),
+                        account_not_frozen_for_authority(&marginfi_account, signer),
                         MarginfiError::AccountFrozen
                     );
                 }
@@ -439,8 +440,10 @@ pub fn update_rebalance_order(
 pub struct UpdateRebalanceOrder<'info> {
     #[account(
         has_one = authority @ MarginfiError::Unauthorized,
-        constraint = !marginfi_account.load()?.get_flag(ACCOUNT_FROZEN)
-            @ MarginfiError::AccountFrozen,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
@@ -581,8 +584,10 @@ pub fn withdraw_rebalance_fee_pool(
 pub struct WithdrawRebalanceFeePool<'info> {
     #[account(
         has_one = authority @ MarginfiError::Unauthorized,
-        constraint = !marginfi_account.load()?.get_flag(ACCOUNT_FROZEN)
-            @ MarginfiError::AccountFrozen,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
