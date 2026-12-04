@@ -1,9 +1,11 @@
 use super::premium::{advance_clock, premium_test_fixture, setup_borrower};
-use anchor_lang::prelude::Clock;
 use bytemuck::from_bytes_mut;
 use fixed::types::I80F48;
-use fixtures::bank::BankFixture;
 use fixtures::marginfi_account::MarginfiAccountFixture;
+use fixtures::transfer_position::{
+    accrued_usdc_source, asset_shares, indebted_source, liability_shares, set_order_tag,
+    usdc_depositor, user_with_usdc_deposit,
+};
 use fixtures::{assert_custom_error, prelude::*, ui_to_native};
 use marginfi::prelude::*;
 use marginfi::state::bank::BankImpl;
@@ -12,52 +14,7 @@ use marginfi_type_crate::types::{
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
-use solana_sdk::{signature::Keypair, signer::Signer};
-
-pub(super) async fn liability_shares(
-    account: &MarginfiAccountFixture,
-    bank: &BankFixture,
-) -> I80F48 {
-    account
-        .load()
-        .await
-        .lending_account
-        .get_balance(&bank.key)
-        .unwrap()
-        .liability_shares
-        .into()
-}
-
-/// A lender funding the SOL bank, and a source account holding `usdc_deposit` USDC that borrowed
-/// 30 SOL against it.
-pub(super) async fn indebted_source(
-    test_f: &TestFixture,
-    usdc_deposit: f64,
-) -> MarginfiAccountFixture {
-    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
-    let lender_f = test_f.create_marginfi_account().await;
-    let lender_sol = test_f.sol_mint.create_token_account_and_mint_to(500).await;
-    lender_f
-        .try_bank_deposit(lender_sol.key, sol_bank_f, 200.0, None)
-        .await
-        .unwrap();
-    let source_f = test_f.create_marginfi_account().await;
-    let source_usdc = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to(10_000)
-        .await;
-    source_f
-        .try_bank_deposit(source_usdc.key, usdc_bank_f, usdc_deposit, None)
-        .await
-        .unwrap();
-    let source_sol = test_f.sol_mint.create_token_account_and_mint_to(100).await;
-    source_f
-        .try_bank_borrow(source_sol.key, sol_bank_f, 30.0)
-        .await
-        .unwrap();
-    source_f
-}
+use solana_sdk::signature::Keypair;
 
 #[tokio::test]
 async fn test_position_transfer_basic() -> anyhow::Result<()> {
@@ -936,58 +893,6 @@ async fn test_position_transfer_collateral_into_debt_holder() -> anyhow::Result<
     Ok(())
 }
 
-/// A source holding 1,000 USDC and a destination holding SOL, after a day of USDC borrowing has
-/// moved the USDC share value off 1.
-async fn accrued_usdc_source(
-    test_f: &TestFixture,
-) -> anyhow::Result<(MarginfiAccountFixture, MarginfiAccountFixture)> {
-    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
-
-    let source_account_f = test_f.create_marginfi_account().await;
-    let source_token_account = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to(2_000)
-        .await;
-    source_account_f
-        .try_bank_deposit(source_token_account.key, usdc_bank_f, 1_000.0, None)
-        .await?;
-
-    let dest_account_f = test_f.create_marginfi_account().await;
-    let dest_sol_deposit = test_f.sol_mint.create_token_account_and_mint_to(2000).await;
-    dest_account_f
-        .try_bank_deposit(dest_sol_deposit.key, sol_bank_f, 500.0, None)
-        .await?;
-
-    let borrower_account = test_f.create_marginfi_account().await;
-    let borrower_sol_deposit = test_f.sol_mint.create_token_account_and_mint_to(100).await;
-    borrower_account
-        .try_bank_deposit(borrower_sol_deposit.key, sol_bank_f, 50.0, None)
-        .await?;
-    let borrower_usdc_borrow = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
-    borrower_account
-        .try_bank_borrow(borrower_usdc_borrow.key, usdc_bank_f, 100.0)
-        .await?;
-
-    test_f.advance_time(86400).await;
-    let now_ts = {
-        let ctx = test_f.context.borrow_mut();
-        let clock: Clock = ctx.banks_client.get_sysvar().await?;
-        clock.unix_timestamp
-    };
-    test_f
-        .set_pyth_oracle_timestamp(PYTH_USDC_FEED, now_ts)
-        .await;
-    test_f
-        .set_pyth_oracle_timestamp(PYTH_SOL_FEED, now_ts)
-        .await;
-    test_f
-        .marginfi_group
-        .try_accrue_interest(usdc_bank_f)
-        .await?;
-    Ok((source_account_f, dest_account_f))
-}
-
 #[tokio::test]
 async fn test_position_transfer_with_accrued_interest() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -1036,81 +941,6 @@ async fn test_position_transfer_with_accrued_interest() -> anyhow::Result<()> {
     assert_eq!(total_asset_shares_after, total_asset_shares_before);
 
     Ok(())
-}
-
-/// An account holding a 500 USDC deposit.
-pub(super) async fn usdc_depositor(test_f: &TestFixture) -> MarginfiAccountFixture {
-    let source_f = test_f.create_marginfi_account().await;
-    let source_usdc = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to(1_000)
-        .await;
-    source_f
-        .try_bank_deposit(
-            source_usdc.key,
-            test_f.get_bank(&BankMint::Usdc),
-            500.0,
-            None,
-        )
-        .await
-        .unwrap();
-    source_f
-}
-
-/// An account of a new authority holding a 10 USDC deposit.
-pub(super) async fn user_with_usdc_deposit(
-    test_f: &TestFixture,
-) -> (Keypair, MarginfiAccountFixture) {
-    let user = Keypair::new();
-    let user_f = MarginfiAccountFixture::new_with_authority(
-        test_f.context.clone(),
-        &test_f.marginfi_group.key,
-        &user,
-    )
-    .await;
-    let user_usdc = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to_with_owner(&user.pubkey(), 10)
-        .await;
-    user_f
-        .try_bank_deposit_with_authority(
-            user_usdc.key,
-            test_f.get_bank(&BankMint::Usdc),
-            10.0,
-            None,
-            &user,
-        )
-        .await
-        .unwrap();
-    (user, user_f)
-}
-
-/// Sets the order tag on `account`'s balance in `bank`.
-async fn set_order_tag(
-    account: &MarginfiAccountFixture,
-    bank: &BankFixture,
-    tag: u16,
-) -> anyhow::Result<()> {
-    let mut state = account.load().await;
-    state
-        .lending_account
-        .balances
-        .iter_mut()
-        .find(|b| b.is_active() && b.bank_pk == bank.key)
-        .unwrap()
-        .tag = tag;
-    account.set_account(&state).await
-}
-
-pub(super) async fn asset_shares(account: &MarginfiAccountFixture, bank: &BankFixture) -> I80F48 {
-    account
-        .load()
-        .await
-        .lending_account
-        .get_balance(&bank.key)
-        .unwrap()
-        .asset_shares
-        .into()
 }
 
 /// Receiving collateral is not health-checked, as with a deposit, so a transfer can top up an

@@ -13,15 +13,19 @@ import {
 import {
   borrowIx,
   claimPositionEscrowIx,
-  composeRemainingAccounts,
   depositIx,
   escrowPositionIx,
   lendingAccountTransferAssetPositionIx,
   lendingAccountTransferLiabilityPositionIx,
   returnPositionEscrowIx,
+  setAccountFreezeIx,
+  setPositionTransferFlagsIx,
 } from "../../utils/user-instructions";
 import { editGlobalFeeState } from "../../utils/group-instructions";
-import { getBankrunBlockhash } from "../../utils/tools";
+import {
+  buildHealthRemainingAccounts,
+  processBankrunTransaction,
+} from "../../utils/tools";
 import { genericMultiBankTestSetup } from "../../genericSetups";
 import { assertBankrunTxFailed } from "../../utils/genericTests";
 import { nativeToI80Scaled, toI80Scaled } from "../../utils/bn-utils";
@@ -59,29 +63,13 @@ describe("Position transfer", () => {
   const lamports = async (key: PublicKey) =>
     BigInt((await banksClient.getAccount(key))!.lamports);
 
-  const send = async (tx: Transaction, ...signers: MockUser[]) => {
-    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
-    tx.sign(...signers.map((u) => u.wallet));
-    return banksClient.tryProcessTransaction(tx);
-  };
-
-  const bankAndOracle = async (bank: PublicKey) => [
-    bank,
-    (await bankrunProgram.account.bank.fetch(bank)).config.oracleKeys[0],
-  ];
-
-  /** `[bank, oracle]` per active balance (plus `extraBank`), in the on-chain descending order */
-  const observation = async (accountPk: PublicKey, extraBank?: PublicKey) => {
-    const acc = await bankrunProgram.account.marginfiAccount.fetch(accountPk);
-    const banks = acc.lendingAccount.balances
-      .filter((b) => b.active === 1)
-      .map((b) => b.bankPk);
-    if (extraBank && !banks.some((b) => b.equals(extraBank))) {
-      banks.push(extraBank);
-    }
-    const groups = await Promise.all(banks.map(bankAndOracle));
-    return composeRemainingAccounts(groups);
-  };
+  const send = (tx: Transaction, ...signers: MockUser[]) =>
+    processBankrunTransaction(
+      bankrunContext,
+      tx,
+      signers.map((u) => u.wallet),
+      true,
+    );
 
   const deposit = async (user: MockUser, bank: PublicKey, amount: BN) => {
     const tx = new Transaction().add(
@@ -103,7 +91,9 @@ describe("Position transfer", () => {
         marginfiAccount: account(user),
         bank,
         tokenAccount: user.lstAlphaAccount,
-        remaining: await observation(account(user), bank),
+        remaining: await buildHealthRemainingAccounts(account(user), {
+          includedBankPks: [bank],
+        }),
         amount,
       }),
     );
@@ -155,7 +145,7 @@ describe("Position transfer", () => {
     sendTransfer(
       await lendingAccountTransferAssetPositionIx(bankrunProgram, {
         ...(await transferArgs(source, destination, bank, amount, consenting, signer)),
-        remaining: await observation(account(source)),
+        remaining: await buildHealthRemainingAccounts(account(source)),
       }),
       signer,
       consenting,
@@ -172,7 +162,9 @@ describe("Position transfer", () => {
     sendTransfer(
       await lendingAccountTransferLiabilityPositionIx(bankrunProgram, {
         ...(await transferArgs(source, destination, bank, amount, consenting, source)),
-        remaining: await observation(account(destination), bank),
+        remaining: await buildHealthRemainingAccounts(account(destination), {
+          includedBankPks: [bank],
+        }),
       }),
       source,
       consenting,
@@ -192,13 +184,11 @@ describe("Position transfer", () => {
     disableReceive: boolean,
   ) => {
     const tx = new Transaction().add(
-      await user.mrgnBankrunProgram.methods
-        .marginfiAccountSetPositionTransferFlags(disableReceive)
-        .accounts({
-          marginfiAccount: account(user),
-          authority: user.wallet.publicKey,
-        })
-        .instruction(),
+      await setPositionTransferFlagsIx(user.mrgnBankrunProgram, {
+        marginfiAccount: account(user),
+        authority: user.wallet.publicKey,
+        disableReceive,
+      }),
     );
     const result = await send(tx, user);
     assert.isNull(result.result);
@@ -206,14 +196,12 @@ describe("Position transfer", () => {
 
   const setFreeze = async (user: MockUser, frozen: boolean) => {
     const tx = new Transaction().add(
-      await groupAdmin.mrgnBankrunProgram.methods
-        .marginfiAccountSetFreeze(frozen)
-        .accounts({
-          group,
-          marginfiAccount: account(user),
-          admin: groupAdmin.wallet.publicKey,
-        })
-        .instruction(),
+      await setAccountFreezeIx(groupAdmin.mrgnBankrunProgram, {
+        group,
+        marginfiAccount: account(user),
+        admin: groupAdmin.wallet.publicKey,
+        frozen,
+      }),
     );
     const result = await send(tx, groupAdmin);
     assert.isNull(result.result);
@@ -405,6 +393,7 @@ describe("Position transfer", () => {
 
   /** Sends `amount` from user 1 into its escrow for `receiver` in the collateral bank */
   const escrow = async (receiver: MockUser, amount: BN) => {
+    const bank = await bankrunProgram.account.bank.fetch(collateralBank);
     const tx = new Transaction().add(
       await escrowPositionIx(bankrunProgram, {
         group,
@@ -417,7 +406,7 @@ describe("Position transfer", () => {
         feePayer: users[1].wallet.publicKey,
         globalFeeWallet: feeWallet,
         amount,
-        remaining: composeRemainingAccounts([await bankAndOracle(collateralBank)]),
+        remaining: [collateralBank, bank.config.oracleKeys[0]],
       }),
     );
     const result = await send(tx, users[1]);

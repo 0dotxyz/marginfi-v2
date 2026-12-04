@@ -13,6 +13,7 @@ pub mod marginfi_account;
 pub mod marginfi_group;
 pub mod order;
 pub mod panic_state;
+pub mod position_escrow;
 pub mod premium;
 pub mod price;
 pub mod rate;

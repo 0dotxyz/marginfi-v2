@@ -1,12 +1,14 @@
 use super::price::{OraclePriceFeedAdapter, PriceAdapter};
 use crate::{
     allocator::{heap_pos, heap_restore},
-    check, check_eq, debug, live, math_error,
+    check, check_eq,
+    constants::PROGRAM_VERSION,
+    debug, live, math_error,
     prelude::{MarginfiError, MarginfiResult},
     state::bank::BankImpl,
     state::premium::{
-        BalancePremiumImpl, PremiumScratch, PremiumScratchEntry, SCRATCH_ASSET, SCRATCH_LIABILITY,
-        SCRATCH_PREMIUM_ACTIVE, SCRATCH_UNPRICEABLE,
+        BalancePremiumImpl, MarginfiAccountPremiumImpl, PremiumScratch, PremiumScratchEntry,
+        SCRATCH_ASSET, SCRATCH_LIABILITY, SCRATCH_PREMIUM_ACTIVE, SCRATCH_UNPRICEABLE,
     },
     utils::{is_integration_asset_tag, NumTraitsWithTolerance},
 };
@@ -14,13 +16,15 @@ use anchor_lang::{
     prelude::*,
     solana_program::instruction::{get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT},
 };
+use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
         ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
         ASSET_TAG_SOLEND, ASSET_TAG_STAKED, BANKRUPT_THRESHOLD, BANK_SAME_ASSET_EMODE_ELIGIBLE,
-        CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, JUPLEND_EMERGENCY, KAMINO_MARKET_EMERGENCY,
-        MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
+        CIRCUIT_BREAKER_ENABLED, EMPTY_BALANCE_THRESHOLD, EXP_10_I80F48, JUPLEND_EMERGENCY,
+        KAMINO_MARKET_EMERGENCY, MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, PREMIUM_ACTIVE,
+        ZERO_AMOUNT_THRESHOLD,
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
@@ -30,6 +34,7 @@ use marginfi_type_crate::{
         ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
         ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
         ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED,
     },
 };
 use std::{
@@ -208,6 +213,73 @@ pub fn deposit_is_halt_safe(marginfi_account: &MarginfiAccount, bank_pk: &Pubkey
         .lending_account
         .get_balance_index(bank_pk)
         .is_ok()
+}
+
+/// Errors if `account` is disabled, or mid flashloan, receivership, order execution, deleverage or
+/// rebalance.
+pub fn check_position_transfer_state(account: &MarginfiAccount) -> MarginfiResult {
+    check!(
+        !account.get_flag(ACCOUNT_DISABLED),
+        MarginfiError::AccountDisabled
+    );
+    check!(
+        !account.get_flag(ACCOUNT_IN_FLASHLOAN),
+        MarginfiError::AccountInFlashloan
+    );
+    check!(
+        !account.get_flag(
+            ACCOUNT_IN_RECEIVERSHIP
+                | ACCOUNT_IN_ORDER_EXECUTION
+                | ACCOUNT_IN_DELEVERAGE
+                | ACCOUNT_IN_REBALANCE
+        ),
+        MarginfiError::ForbiddenIx
+    );
+    Ok(())
+}
+
+/// Errors if `account` has disabled receiving positions, or is frozen and the group admin does not
+/// act for it.
+pub fn check_can_receive_position(account: &MarginfiAccount, admin_acts: bool) -> MarginfiResult {
+    check!(
+        !account.get_flag(ACCOUNT_FROZEN) || admin_acts,
+        MarginfiError::AccountFrozen
+    );
+    check!(
+        !account.get_flag(ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED),
+        MarginfiError::PositionTransferReceiveDisabled
+    );
+    Ok(())
+}
+
+/// Errors if `account` holds the other side of `side` in `bank_key`.
+pub fn check_no_opposite_side(
+    account: &MarginfiAccount,
+    bank_key: &Pubkey,
+    side: BalanceSide,
+) -> MarginfiResult {
+    let opposite_side = match side {
+        BalanceSide::Assets => BalanceSide::Liabilities,
+        BalanceSide::Liabilities => BalanceSide::Assets,
+    };
+    if let Some(balance) = account.lending_account.get_balance(bank_key) {
+        check!(
+            balance.is_empty(opposite_side),
+            MarginfiError::PositionTransferDestinationHoldsOppositeSide
+        );
+    }
+    Ok(())
+}
+
+/// True if `account` holds a deposit in `bank_key` that no order tags. Only such a deposit takes
+/// positions without its authority's signature.
+pub fn takes_unsolicited_deposit(account: &MarginfiAccount, bank_key: &Pubkey) -> bool {
+    match account.lending_account.get_balance(bank_key) {
+        Some(balance) => {
+            balance.tag == 0 && matches!(balance.get_side(), Some(BalanceSide::Assets))
+        }
+        None => false,
+    }
 }
 
 /// Runs the inline circuit-breaker price gate (`BankImpl::cb_price_gate`) for every CB-enabled
@@ -1781,6 +1853,47 @@ pub fn check_account_init_health_and_clear_tag<'info>(
     Ok(())
 }
 
+/// Non-inlined so each account's `PremiumScratch` gets its own frame within the SBF stack budget.
+#[inline(never)]
+pub fn check_health_and_refresh_premium<'info>(
+    account: &mut MarginfiAccount,
+    group: &MarginfiGroup,
+    observation_ais: &'info [AccountInfo<'info>],
+    clock: &Clock,
+    carries_risk: bool,
+    takes_on_debt: bool,
+    ratchet_on_incomplete: bool,
+) -> MarginfiResult {
+    let mut health_cache = HealthCache::zeroed();
+    health_cache.timestamp = clock.unix_timestamp;
+    let mut premium_scratch = PremiumScratch::default();
+    check_account_init_health_and_clear_tag(
+        account,
+        group,
+        observation_ais,
+        &mut Some(&mut health_cache),
+        &mut Some(&mut premium_scratch),
+    )?;
+    health_cache.program_version = PROGRAM_VERSION;
+    health_cache.set_engine_ok(true);
+    account.set_health_cache(health_cache);
+    if takes_on_debt {
+        check!(
+            !premium_scratch.refresh_unavailable(),
+            MarginfiError::PremiumSnapshotUnavailable
+        );
+    }
+    if carries_risk {
+        run_cb_price_gate(account, observation_ais)?;
+    }
+    account.update_premium_snapshots(
+        group,
+        &premium_scratch,
+        clock.unix_timestamp as u64,
+        ratchet_on_incomplete,
+    )
+}
+
 /// Initial health check: errors if initial health is negative.
 pub fn check_account_init_health<'info>(
     marginfi_account: &MarginfiAccount,
@@ -2460,6 +2573,14 @@ impl<'a> BankAccountWrapper<'a> {
             MarginfiError::IllegalBalanceState,
             "Transfer would leave negative shares"
         );
+        if side == BalanceSide::Liabilities {
+            let liability_shares = I80F48::from(self.balance.liability_shares);
+            check!(
+                liability_shares <= I80F48::ZERO || liability_shares >= EMPTY_BALANCE_THRESHOLD,
+                MarginfiError::IllegalBalanceState,
+                "Transfer would leave positive liability shares below the empty balance threshold"
+            );
+        }
         update_position_counts(self.bank, self.balance, had_assets, had_liabs);
         if had_liabs && self.balance.is_empty(BalanceSide::Liabilities) {
             self.balance.write_off_premium();
@@ -3813,6 +3934,41 @@ mod test {
         );
     }
 
+    #[test]
+    fn opposite_side_check_turns_at_the_empty_balance_threshold() {
+        let bank = Pubkey::new_unique();
+        let mut account = MarginfiAccount::zeroed();
+        account.lending_account.balances[0].active = 1;
+        account.lending_account.balances[0].bank_pk = bank;
+        for (held, allowed) in [
+            (EMPTY_BALANCE_THRESHOLD - I80F48::DELTA, true),
+            (EMPTY_BALANCE_THRESHOLD, false),
+            (EMPTY_BALANCE_THRESHOLD + I80F48::DELTA, false),
+        ] {
+            let expected: Option<anchor_lang::error::Error> = (!allowed)
+                .then(|| MarginfiError::PositionTransferDestinationHoldsOppositeSide.into());
+            let balance = &mut account.lending_account.balances[0];
+            balance.liability_shares = held.into();
+            balance.asset_shares = I80F48::ZERO.into();
+            assert_eq!(
+                check_no_opposite_side(&account, &bank, BalanceSide::Assets).err(),
+                expected
+            );
+            let balance = &mut account.lending_account.balances[0];
+            balance.asset_shares = held.into();
+            balance.liability_shares = I80F48::ZERO.into();
+            assert_eq!(
+                check_no_opposite_side(&account, &bank, BalanceSide::Liabilities).err(),
+                expected
+            );
+        }
+        let other_bank = Pubkey::new_unique();
+        assert_eq!(
+            check_no_opposite_side(&account, &other_bank, BalanceSide::Assets).err(),
+            None
+        );
+    }
+
     /// Verify the operation-kind checks clamp sub-threshold dust to zero so
     /// it can't leak shares onto the prohibited side.
     mod tolerance_clamping {
@@ -3972,6 +4128,48 @@ mod test {
                 assert_eq!(wrapper.balance.get_side(), Some(side));
                 assert_eq!(wrapper.balance.tag, 0);
             }
+        }
+
+        #[test]
+        fn liability_share_transfer_rejects_dust_below_the_empty_balance_threshold() {
+            let held = I80F48!(10);
+            let dust = EMPTY_BALANCE_THRESHOLD - I80F48::DELTA;
+            for (left, allowed) in [
+                (I80F48::ZERO, true),
+                (dust, false),
+                (EMPTY_BALANCE_THRESHOLD, true),
+                (EMPTY_BALANCE_THRESHOLD + I80F48::DELTA, true),
+            ] {
+                let expected: Option<anchor_lang::error::Error> =
+                    (!allowed).then(|| MarginfiError::IllegalBalanceState.into());
+                // A sender left holding `left`, then a receiver given `left`.
+                for (start, moved) in [(held, left - held), (I80F48::ZERO, left)] {
+                    let (mut bank, mut balance) =
+                        make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48::ZERO, start);
+                    let mut wrapper = BankAccountWrapper {
+                        balance: &mut balance,
+                        bank: &mut bank,
+                    };
+                    assert_eq!(
+                        wrapper
+                            .transfer_shares(BalanceSide::Liabilities, moved)
+                            .err(),
+                        expected
+                    );
+                }
+            }
+
+            // An asset move runs on a balance that already holds liability dust.
+            let (mut bank, mut balance) =
+                make_bank_and_balance(I80F48::ONE, I80F48::ONE, held, dust);
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper
+                .transfer_shares(BalanceSide::Assets, I80F48!(-4))
+                .unwrap();
+            assert_eq!(I80F48::from(wrapper.balance.asset_shares), I80F48!(6));
         }
 
         /// `withdraw` on a bank with fractional `asset_share_value`. Choose an

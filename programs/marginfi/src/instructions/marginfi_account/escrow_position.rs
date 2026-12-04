@@ -1,7 +1,3 @@
-use super::transfer_position::{
-    charge_position_transfer, check_can_receive, check_no_opposite_side, check_position_flags,
-    takes_unsolicited_deposit,
-};
 use crate::{
     check,
     constants::POSITION_ESCROW_EXPIRY_SECONDS,
@@ -11,13 +7,16 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            deposit_is_halt_safe, BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
+            check_can_receive_position, check_no_opposite_side, check_position_transfer_state,
+            deposit_is_halt_safe, takes_unsolicited_deposit, BankAccountWrapper,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
+        position_escrow::PositionEscrowImpl,
     },
     utils::{
-        fetch_unbiased_price_for_bank_cache, validate_asset_tags, validate_bank_state,
-        InstructionKind,
+        charge_position_transfer, fetch_unbiased_price_for_bank_cache, validate_asset_tags,
+        validate_bank_state, InstructionKind,
     },
 };
 use anchor_lang::prelude::*;
@@ -30,9 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves `amount` of the source's deposit in `bank` into an escrow `receiver_authority` may accept
-/// into any of its accounts. The source must hold no debts; the receiver is checked only at accept.
-/// Each send restarts the expiry. Remaining accounts: the bank and its oracles.
+/// Moves `amount` of the source's deposit in `bank` into an escrow for `receiver_authority`. The
+/// receiver is checked only at accept. Remaining accounts: the bank and its oracles.
 pub fn lending_account_escrow_position<'info>(
     ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
     amount: u64,
@@ -48,13 +46,15 @@ pub fn lending_account_escrow_position<'info>(
     // `load_init` succeeds only on the first send, before Anchor writes the discriminator.
     let mut escrow = match ctx.accounts.position_escrow.load_init() {
         Ok(mut escrow) => {
-            escrow.bank = bank_key;
-            escrow.source_account = ctx.accounts.source_marginfi_account.key();
-            escrow.receiver_account = receiver_account;
-            escrow.receiver_authority = receiver_authority;
-            escrow.memo = memo;
-            escrow.rent_payer = ctx.accounts.fee_payer.key();
-            escrow.bump = ctx.bumps.position_escrow;
+            escrow.initialize(
+                bank_key,
+                ctx.accounts.source_marginfi_account.key(),
+                receiver_account,
+                receiver_authority,
+                memo,
+                ctx.accounts.fee_payer.key(),
+                ctx.bumps.position_escrow,
+            );
             source_account.increment_active_position_escrows()?;
             escrow
         }
@@ -63,7 +63,7 @@ pub fn lending_account_escrow_position<'info>(
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
-    check_position_flags(&source_account)?;
+    check_position_transfer_state(&source_account)?;
     check!(
         !source_account.lending_account.has_liabilities(),
         MarginfiError::PositionEscrowSourceHasDebt
@@ -145,32 +145,28 @@ pub fn lending_account_escrow_position<'info>(
     Ok(())
 }
 
-/// Moves the escrowed shares into an account of the receiver's authority: any of them when it
-/// signs, or else one holding an untagged deposit in the bank. The group admin may accept into a
-/// frozen account of the receiver's authority. Closes the escrow.
+/// Moves the escrowed shares into an account of the receiver's authority: any when it signs, a
+/// frozen one when the group admin signs, else one holding an untagged deposit. Closes the escrow.
 pub fn lending_account_claim_position_escrow(
     ctx: Context<ReleasePositionEscrow>,
 ) -> MarginfiResult {
     {
         let escrow = ctx.accounts.position_escrow.load()?;
         let destination = ctx.accounts.destination_marginfi_account.load()?;
+        let signer = ctx.accounts.authority.as_ref().map(|s| s.key());
 
         let owned_by_receiver = destination.authority == escrow.receiver_authority;
-        let receiver_signed = ctx
-            .accounts
-            .authority
-            .as_ref()
-            .is_some_and(|signer| signer.key() == escrow.receiver_authority);
+        let receiver_signed = signer == Some(escrow.receiver_authority);
         let accepted = owned_by_receiver && receiver_signed;
         let admin_accepted = owned_by_receiver
             && destination.get_flag(ACCOUNT_FROZEN)
-            && admin_signed(ctx.accounts)?;
+            && signer == Some(ctx.accounts.group.load()?.governance_admin);
         let swept = owned_by_receiver && takes_unsolicited_deposit(&destination, &escrow.bank);
         check!(
             accepted || admin_accepted || swept,
             MarginfiError::PositionTransferConsentRequired
         );
-        check_can_receive(&destination, admin_accepted)?;
+        check_can_receive_position(&destination, admin_accepted)?;
         validate_bank_state(
             &*ctx.accounts.bank.load()?,
             InstructionKind::FailsIfPausedOrReduceState,
@@ -202,7 +198,8 @@ pub fn lending_account_return_position_escrow(
             MarginfiError::Unauthorized
         );
         check!(
-            !destination.get_flag(ACCOUNT_FROZEN) || admin_signed(ctx.accounts)?,
+            !destination.get_flag(ACCOUNT_FROZEN)
+                || signer == Some(ctx.accounts.group.load()?.governance_admin),
             MarginfiError::AccountFrozen
         );
         validate_bank_state(
@@ -229,7 +226,7 @@ fn release_position_escrow(ctx: Context<ReleasePositionEscrow>, returned: bool) 
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
-    check_position_flags(&destination)?;
+    check_position_transfer_state(&destination)?;
     check_no_opposite_side(&destination, &bank_key, BalanceSide::Assets)?;
     validate_asset_tags(&bank, &destination)?;
     bank.accrue_interest(
@@ -266,15 +263,6 @@ fn release_position_escrow(ctx: Context<ReleasePositionEscrow>, returned: bool) 
     });
 
     Ok(())
-}
-
-/// True if the signer is the group admin (`governance_admin`).
-fn admin_signed(accounts: &ReleasePositionEscrow) -> MarginfiResult<bool> {
-    let admin = accounts.group.load()?.governance_admin;
-    Ok(accounts
-        .authority
-        .as_ref()
-        .is_some_and(|s| s.key() == admin))
 }
 
 #[derive(Accounts)]

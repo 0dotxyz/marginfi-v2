@@ -1224,3 +1224,22 @@ export const returnPositionEscrowIx = (
     .accounts(releasePositionEscrowAccounts(program, args))
     .instruction();
 };
+
+export type SetPositionTransferFlagsArgs = {
+  marginfiAccount: PublicKey;
+  authority: PublicKey;
+  disableReceive: boolean;
+};
+
+export const setPositionTransferFlagsIx = (
+  program: Program<Marginfi>,
+  args: SetPositionTransferFlagsArgs,
+) => {
+  return program.methods
+    .marginfiAccountSetPositionTransferFlags(args.disableReceive)
+    .accounts({
+      marginfiAccount: args.marginfiAccount,
+      authority: args.authority,
+    })
+    .instruction();
+};

@@ -1,5 +1,8 @@
 use crate::{
-    check,
+    check, check_eq,
+    constants::{
+        DEFAULT_POSITION_TRANSFER_FEE_LAMPORTS, DEFAULT_POSITION_TRANSFER_MIN_VALUE_USD_CENTS,
+    },
     events::RateLimitFlowEvent,
     state::{
         bank::BankImpl,
@@ -28,7 +31,7 @@ use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOLEND},
     types::{
-        Bank, BankOperationalState, MarginfiAccount, MarginfiGroup, OraclePriceType,
+        Bank, BankOperationalState, FeeState, MarginfiAccount, MarginfiGroup, OraclePriceType,
         OraclePriceWithConfidence, PriceBias, WrappedI80F48,
     },
 };
@@ -475,6 +478,57 @@ pub fn is_integration_asset_tag(asset_tag: u8) -> bool {
         ASSET_TAG_KAMINO | ASSET_TAG_DRIFT | ASSET_TAG_SOLEND | ASSET_TAG_JUPLEND
     )
 }
+
+/// Errors if `amount` of the bank's token is worth less than the configured minimum, then charges
+/// the flat fee from `fee_payer`. Returns the fee in lamports.
+#[allow(clippy::too_many_arguments)]
+pub fn charge_position_transfer<'info>(
+    fee_state: &FeeState,
+    group: &MarginfiGroup,
+    bank_key: &Pubkey,
+    bank: &Bank,
+    clock: &Clock,
+    remaining_accounts: &'info [AccountInfo<'info>],
+    amount: I80F48,
+    fee_payer: AccountInfo<'info>,
+    global_fee_wallet: AccountInfo<'info>,
+    system_program: &Program<'info, System>,
+) -> MarginfiResult<u32> {
+    check_eq!(
+        global_fee_wallet.key(),
+        group.fee_state_cache.global_fee_wallet,
+        MarginfiError::InvalidGlobalFeeWallet
+    );
+    let min_value_usd_cents = match fee_state.position_transfer_min_value_usd_cents {
+        0 => DEFAULT_POSITION_TRANSFER_MIN_VALUE_USD_CENTS,
+        cents => cents,
+    };
+    let fee = match fee_state.position_transfer_fee {
+        0 => DEFAULT_POSITION_TRANSFER_FEE_LAMPORTS,
+        fee => fee,
+    };
+
+    let price =
+        fetch_asset_price_for_bank_low_bias(bank_key, bank, clock, remaining_accounts, false)?;
+    let usd_value = calc_value(amount, price, bank.get_balance_decimals(), None)?;
+    check!(
+        usd_value >= I80F48::from_num(min_value_usd_cents) / I80F48::from_num(100),
+        MarginfiError::InvalidPositionTransferAmount
+    );
+
+    anchor_lang::system_program::transfer(
+        CpiContext::new(
+            system_program.key(),
+            anchor_lang::system_program::Transfer {
+                from: fee_payer,
+                to: global_fee_wallet,
+            },
+        ),
+        u64::from(fee),
+    )?;
+    Ok(fee)
+}
+
 /// Records withdrawal outflow on bank-level rate limiter and validates against
 /// group-level rate limits (read-only). Emits a `RateLimitFlowEvent` for the
 /// delegate flow admin to aggregate off-chain and update the group
