@@ -13,7 +13,7 @@ use solana_sdk::transaction::Transaction;
 /// halt by pulsing a large oracle spike — driving the halt entirely through real instructions.
 /// Afterward `feed` is restored to `base_native` and every standard feed is refreshed to the
 /// post-trip clock, so callers can exercise a halted but otherwise healthy bank.
-async fn enable_cb_and_trip_halt(
+pub(crate) async fn enable_cb_and_trip_halt(
     test_f: &TestFixture,
     bank: &BankFixture,
     feed: Pubkey,

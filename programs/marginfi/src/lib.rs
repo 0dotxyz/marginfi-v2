@@ -648,7 +648,7 @@ pub mod marginfi {
     /// (receiver authority, or permissionless sweep; group admin if the destination is frozen)
     /// Move the escrowed shares into an account of the receiver's authority that holds no debt in
     /// the bank: any of them when it signs, or else one holding a deposit there that no order tags.
-    /// Closes the escrow.
+    /// Closes the escrow. Fails on a bank that is paused, reduce-only or killed by bankruptcy.
     pub fn lending_account_claim_position_escrow(
         ctx: Context<ReleasePositionEscrow>,
     ) -> MarginfiResult {
@@ -657,7 +657,8 @@ pub mod marginfi {
 
     /// (receiver authority, or permissionless after expiry; group admin if the source is frozen)
     /// Move the escrowed shares back to the source account, which must hold no debt in the bank.
-    /// Closes the escrow.
+    /// Closes the escrow. Fails on a paused bank, and runs on one that is reduce-only or killed by
+    /// bankruptcy.
     pub fn lending_account_return_position_escrow(
         ctx: Context<ReleasePositionEscrow>,
     ) -> MarginfiResult {

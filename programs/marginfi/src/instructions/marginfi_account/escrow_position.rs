@@ -207,7 +207,7 @@ pub fn lending_account_return_position_escrow(
         );
         validate_bank_state(
             &*ctx.accounts.bank.load()?,
-            InstructionKind::FailsInPausedState,
+            InstructionKind::FailsInPausedButNotKilledState,
             deposit_is_halt_safe(&destination, &escrow.bank),
         )?;
     }

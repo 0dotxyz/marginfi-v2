@@ -3,7 +3,7 @@ mod actions_during_pause;
 mod bank_resize;
 mod bankruptcy;
 mod bankruptcy_auth;
-mod circuit_breaker;
+pub(crate) mod circuit_breaker;
 mod configure_bank_authority;
 mod create_marginfi_group;
 mod deleverage;

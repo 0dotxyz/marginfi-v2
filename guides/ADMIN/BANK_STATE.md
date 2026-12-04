@@ -52,9 +52,10 @@ direction.
 
 ### KilledByBankruptcy
 
-The bank was killed by a bankruptcy event and is irrecoverable. All operations are blocked. This
-state can only be set programmatically by the `handle_bankruptcy` instruction when a bankruptcy
-event wipes out all remaining assets in the bank. It **cannot** be set manually by an admin.
+The bank was killed by a bankruptcy event and is irrecoverable. All operations are blocked, except
+returning a [position escrow](#position-escrows) to its sender. This state can only be set
+programmatically by the `handle_bankruptcy` instruction when a bankruptcy event wipes out all
+remaining assets in the bank. It **cannot** be set manually by an admin.
 
 ## Summary Table
 
@@ -65,6 +66,25 @@ event wipes out all remaining assets in the bank. It **cannot** be set manually 
 | **ReduceOnly** | No | No | Yes | Yes | Yes | $0 | Full value |
 | **ReduceOnlyWithBorrowingPower** | No | No | Yes | Yes | Yes | Full value | Full value |
 | **KilledByBankruptcy** | No | No | No | No | No | N/A | N/A |
+
+## Position Escrows
+
+A position escrow holds shares of one bank until the receiver claims them or they go back to the
+sender. The state the bank is in at that time decides which of the two works:
+
+| State | Claim | Return |
+|-------|-------|--------|
+| **Paused** | No | No |
+| **Operational** | Yes | Yes |
+| **ReduceOnly** | No | Yes |
+| **ReduceOnlyWithBorrowingPower** | No | Yes |
+| **KilledByBankruptcy** | No | Yes |
+
+- **Paused**: the escrow stays in place until the bank reopens. Its expiry keeps running.
+- **KilledByBankruptcy**: the shares are worth nothing. The return lets the sender close the escrow,
+  drop the balance with `lending_account_close_balance`, and close or transfer its account.
+- **Circuit-breaker halt**: a claim or return only goes into an account that already holds a
+  balance in the bank.
 
 ## State Transitions
 

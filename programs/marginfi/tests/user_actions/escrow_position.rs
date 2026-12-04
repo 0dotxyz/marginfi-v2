@@ -1,17 +1,21 @@
+use super::close_balance::set_operational_state;
 use super::premium::{advance_clock, premium_test_fixture};
 use super::transfer_position::{
     asset_shares, indebted_source, liability_shares, usdc_depositor, user_with_usdc_deposit,
 };
+use crate::admin_actions::circuit_breaker::enable_cb_and_trip_halt;
 use anchor_lang::prelude::Clock;
 use fixed::types::I80F48;
 use fixtures::bank::BankFixture;
 use fixtures::marginfi_account::MarginfiAccountFixture;
+use fixtures::test::PYTH_USDC_FEED;
 use fixtures::utils::find_position_escrow_pda;
 use fixtures::{assert_custom_error, native, prelude::*};
 use marginfi::constants::POSITION_ESCROW_EXPIRY_SECONDS;
 use marginfi::prelude::*;
 use marginfi_type_crate::types::{
-    PositionEscrow, ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED, SECONDS_PER_DAY,
+    BankOperationalState, PositionEscrow, ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED,
+    SECONDS_PER_DAY,
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
@@ -91,6 +95,32 @@ async fn now(test_f: &TestFixture) -> i64 {
     let ctx = test_f.context.borrow_mut();
     let clock: Clock = ctx.banks_client.get_sysvar().await.unwrap();
     clock.unix_timestamp
+}
+
+/// Kills the USDC bank with a bankruptcy: a borrower takes all `usdc_deposits` held in the bank and
+/// loses its SOL collateral, and no insurance covers the debt.
+async fn kill_usdc_bank(test_f: &TestFixture, usdc_deposits: f64) -> anyhow::Result<()> {
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
+    let mut borrower = test_f.create_marginfi_account().await;
+    let borrower_sol = test_f.sol_mint.create_token_account_and_mint_to(200).await;
+    borrower
+        .try_bank_deposit(borrower_sol.key, sol_bank_f, 200.0, None)
+        .await?;
+    let borrower_usdc = test_f.usdc_mint.create_empty_token_account().await;
+    borrower
+        .try_bank_borrow(borrower_usdc.key, usdc_bank_f, usdc_deposits)
+        .await?;
+    borrower.nullify_assets_for_bank(sol_bank_f.key).await?;
+    test_f
+        .marginfi_group
+        .try_handle_bankruptcy(usdc_bank_f, &borrower)
+        .await?;
+    assert_eq!(
+        usdc_bank_f.load().await.config.operational_state,
+        BankOperationalState::KilledByBankruptcy
+    );
+    Ok(())
 }
 
 /// Escrowed shares leave the source but stay in the bank's totals, where the bank also counts them
@@ -648,5 +678,131 @@ async fn position_escrow_return_rejects_a_source_in_debt_to_the_bank() -> anyhow
     assert_eq!(asset_shares(&source, usdc_bank_f).await, escrowed);
     assert_eq!(liability_shares(&source, usdc_bank_f).await, I80F48::ZERO);
     assert!(is_closed(&test_f, escrow).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn position_escrow_paused_bank_blocks_claims_and_returns() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+
+    let group = &test_f.marginfi_group;
+    set_operational_state(group, usdc_bank_f, BankOperationalState::Paused).await?;
+    let res = receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
+    let res = source
+        .try_return_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
+
+    set_operational_state(group, usdc_bank_f, BankOperationalState::Operational).await?;
+    receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(asset_shares(&receiver, usdc_bank_f).await, usdc_shares(100));
+    assert!(is_closed(&test_f, escrow).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn position_escrow_reduce_only_bank_blocks_claims_not_returns() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+
+    let group = &test_f.marginfi_group;
+    set_operational_state(group, usdc_bank_f, BankOperationalState::ReduceOnly).await?;
+    let res = receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankReduceOnly);
+
+    source
+        .try_return_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(asset_shares(&source, usdc_bank_f).await, usdc_shares(500));
+    assert!(is_closed(&test_f, escrow).await);
+    Ok(())
+}
+
+/// After a return on a killed bank, the source can close the worthless balance and its account.
+#[tokio::test]
+async fn position_escrow_killed_bank_blocks_claims_not_returns() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+    kill_usdc_bank(&test_f, 500.0).await?;
+    let bank_shares = total_asset_shares(usdc_bank_f).await;
+
+    let res = receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankKilledByBankruptcy);
+
+    source
+        .try_return_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(asset_shares(&source, usdc_bank_f).await, usdc_shares(500));
+    assert_eq!(total_asset_shares(usdc_bank_f).await, bank_shares);
+    assert_eq!(total_escrowed_asset_shares(usdc_bank_f).await, I80F48::ZERO);
+    assert!(is_closed(&test_f, escrow).await);
+
+    source.try_balance_close(usdc_bank_f).await?;
+    source.try_close_account(0).await?;
+    assert!(is_closed(&test_f, source.key).await);
+    Ok(())
+}
+
+/// A halt on a killed bank still limits a return: it lands in a source that kept a balance in the
+/// bank, and opens no new balance until the halt ends.
+#[tokio::test]
+async fn position_escrow_killed_bank_return_obeys_a_halt() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let source_with_balance = usdc_depositor(&test_f).await;
+    let escrow_with_balance = escrow_usdc(&test_f, &source_with_balance, &receiver, 100.0).await?;
+    let source_without_balance = usdc_depositor(&test_f).await;
+    let escrow_without_balance =
+        escrow_usdc(&test_f, &source_without_balance, &receiver, 500.0).await?;
+    source_without_balance
+        .try_balance_close(usdc_bank_f)
+        .await?;
+    kill_usdc_bank(&test_f, 1_000.0).await?;
+    enable_cb_and_trip_halt(&test_f, usdc_bank_f, PYTH_USDC_FEED, 1_000_000).await?;
+    let halt_ends_at = usdc_bank_f.load().await.cb_halt_ended_at;
+
+    source_with_balance
+        .try_return_position_escrow(escrow_with_balance, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(
+        asset_shares(&source_with_balance, usdc_bank_f).await,
+        usdc_shares(500)
+    );
+
+    advance_clock(&test_f, halt_ends_at - 1 - now(&test_f).await).await;
+    let res = source_without_balance
+        .try_return_position_escrow(escrow_without_balance, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankCircuitBreakerHalted);
+
+    advance_clock(&test_f, 1).await;
+    source_without_balance
+        .try_return_position_escrow(escrow_without_balance, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(
+        asset_shares(&source_without_balance, usdc_bank_f).await,
+        usdc_shares(500)
+    );
+    assert_eq!(total_escrowed_asset_shares(usdc_bank_f).await, I80F48::ZERO);
     Ok(())
 }

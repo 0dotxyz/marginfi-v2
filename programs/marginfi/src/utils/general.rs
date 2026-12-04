@@ -247,6 +247,8 @@ pub enum InstructionKind {
     FailsInPausedState,
     /// E.g. borrow, deposit
     FailsIfPausedOrReduceState,
+    /// E.g. returning a position escrow
+    FailsInPausedButNotKilledState,
 }
 
 // TODO remove redundant checks for these elsewhere in the program (they are nested many laters deep
@@ -263,7 +265,9 @@ pub fn validate_bank_state(
     kind: InstructionKind,
     is_halt_safe: bool,
 ) -> MarginfiResult {
-    if bank.config.operational_state == BankOperationalState::KilledByBankruptcy {
+    let fails_if_killed = !matches!(kind, InstructionKind::FailsInPausedButNotKilledState);
+    if bank.config.operational_state == BankOperationalState::KilledByBankruptcy && fails_if_killed
+    {
         return err!(MarginfiError::BankKilledByBankruptcy);
     }
     // Bank exists but has not completed one-time setup (e.g. JupLend seed deposit). Block every
@@ -282,7 +286,7 @@ pub fn validate_bank_state(
     // For a `CircuitBroken` bank this resolves to the pre-break state; otherwise it is just
     // `operational_state`.
     let effective_state = bank.cb_effective_operational_state();
-    if effective_state == BankOperationalState::KilledByBankruptcy {
+    if effective_state == BankOperationalState::KilledByBankruptcy && fails_if_killed {
         return err!(MarginfiError::BankKilledByBankruptcy);
     }
     if effective_state == BankOperationalState::Uninitialized {
@@ -294,7 +298,9 @@ pub fn validate_bank_state(
             return err!(MarginfiError::BankReduceOnly);
         }
 
-        InstructionKind::FailsInPausedState if effective_state == BankOperationalState::Paused => {
+        InstructionKind::FailsInPausedState | InstructionKind::FailsInPausedButNotKilledState
+            if effective_state == BankOperationalState::Paused =>
+        {
             return err!(MarginfiError::BankPaused);
         }
 
@@ -574,14 +580,14 @@ pub fn record_deposit_inflow(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_asset_tags;
+    use super::{validate_asset_tags, validate_bank_state, InstructionKind};
     use crate::MarginfiError;
     use bytemuck::Zeroable;
     use marginfi_type_crate::constants::{
         ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_KAMINO, ASSET_TAG_SOL, ASSET_TAG_SOLEND,
         ASSET_TAG_STAKED,
     };
-    use marginfi_type_crate::types::{Bank, MarginfiAccount};
+    use marginfi_type_crate::types::{Bank, BankOperationalState, MarginfiAccount};
 
     fn bank_with_tag(asset_tag: u8) -> Bank {
         let mut bank = Bank::zeroed();
@@ -715,5 +721,67 @@ mod tests {
 
         let bank = bank_with_tag(ASSET_TAG_SOLEND);
         assert!(validate_asset_tags(&bank, &account).is_ok());
+    }
+
+    fn bank_in_state(state: BankOperationalState) -> Bank {
+        let mut bank = Bank::zeroed();
+        bank.config.operational_state = state;
+        bank
+    }
+
+    fn circuit_broken_bank(pre_break_state: BankOperationalState) -> Bank {
+        let mut bank = bank_in_state(BankOperationalState::CircuitBroken);
+        bank.cb_pre_break_state = pre_break_state as u8;
+        bank
+    }
+
+    #[test]
+    fn escrow_return_kind_fails_only_if_paused_or_uninitialized() {
+        let kind = InstructionKind::FailsInPausedButNotKilledState;
+        let cases = [
+            (
+                BankOperationalState::Paused,
+                Some(MarginfiError::BankPaused),
+            ),
+            (BankOperationalState::Operational, None),
+            (BankOperationalState::ReduceOnly, None),
+            (BankOperationalState::KilledByBankruptcy, None),
+            (
+                BankOperationalState::Uninitialized,
+                Some(MarginfiError::BankUninitialized),
+            ),
+            (BankOperationalState::ReduceOnlyWithBorrowingPower, None),
+        ];
+        for (state, error) in cases {
+            let expected = error.map(anchor_lang::error::Error::from);
+            let broken = circuit_broken_bank(state);
+            assert_eq!(
+                validate_bank_state(&bank_in_state(state), kind, true).err(),
+                expected
+            );
+            assert_eq!(validate_bank_state(&broken, kind, true).err(), expected);
+            assert_eq!(
+                validate_bank_state(&broken, kind, false).err(),
+                Some(MarginfiError::BankCircuitBreakerHalted.into())
+            );
+        }
+    }
+
+    #[test]
+    fn killed_bank_fails_every_other_kind() {
+        let state = BankOperationalState::KilledByBankruptcy;
+        for kind in [
+            InstructionKind::Unrestricted,
+            InstructionKind::FailsInReduceState,
+            InstructionKind::FailsInPausedState,
+            InstructionKind::FailsIfPausedOrReduceState,
+        ] {
+            for bank in [bank_in_state(state), circuit_broken_bank(state)] {
+                assert_eq!(
+                    validate_bank_state(&bank, kind, true).err(),
+                    Some(MarginfiError::BankKilledByBankruptcy.into())
+                );
+            }
+        }
     }
 }
