@@ -136,6 +136,10 @@ August 2025-December 2026
 
 Thank you to the following individuals for reporting Medium+ severity bug reports:
 
+* [Tobias Brantschen](http://www.linkedin.com/in/tobias-brantschen) of Brantschen Labs
+  (https://brlabs.ch) for identifying a bug in handling of the single-validator stake program (SVSP)
+  where SVSP tokens could be incorrectly over-valued.
+
 * https://github.com/mySebbe for identifying a bug where debts below the zero threshold can remain
   on the books after a borrow, enabling the extraction of assets where 1 satoshi/lamport/atom is
   worth more than ~1/10 of the Solana tx fee. 
