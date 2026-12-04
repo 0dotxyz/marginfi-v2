@@ -12,11 +12,17 @@ use bytemuck::{Pod, Zeroable};
 
 #[cfg(not(feature = "anchor"))]
 use super::Pubkey;
-use super::{u32_to_milli, ExecuteOrderBalanceRecord, WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
+use super::{
+    u32_to_centi, u32_to_milli, ExecuteOrderBalanceRecord, WrappedI80F48, MAX_ALLOWED_BANKS,
+    MAX_LENDING_ACCOUNT_BALANCES,
+};
 
-// A persistent intent to borrow `amount` from `bank` while its realized rate over the order's
-// window, plus the account's premium, sits under `open_below_apr`. A partial fill leaves it open.
-assert_struct_size!(BorrowOrder, 256);
+/// Most banks a borrow order may list to deposit into.
+pub const MAX_BORROW_ORDER_DESTINATIONS: usize = MAX_ALLOWED_BANKS;
+
+// A persistent order on a borrow of `amount` from `bank`: its open triggers borrow while the cost
+// is low, its close triggers repay once it is high. With no open trigger it takes over a borrow.
+assert_struct_size!(BorrowOrder, 552);
 assert_struct_align!(BorrowOrder, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -28,17 +34,18 @@ pub struct BorrowOrder {
     pub authority: Pubkey,
     /// The bank borrowed from, and whose rate the order watches.
     pub bank: Pubkey,
-    /// Total to borrow across all fills, in native token units.
+    /// Total to borrow across all fills, in native token units. For an order with no open
+    /// trigger, the borrow it took over when it was placed.
     pub amount: u64,
-    /// Borrowed so far. `amount - filled` is what a further fill may take.
+    /// Borrowed so far, or taken over. `amount - filled` is what a further fill may take.
     pub filled: u64,
     /// Unix timestamp (seconds) of the last fill.
     pub last_exec_timestamp: i64,
-    /// Borrow APR under which a fill may open: the bank's rate plus the account's variable-borrow
-    /// premium. Encoded via `milli_to_u32` (0-1000%).
+    /// Borrow APR, the account's variable-borrow premium included, under which a fill may open.
+    /// Encoded via `milli_to_u32` (0-1000%). Zero sets no level.
     pub open_below_apr: u32,
-    /// Borrow APR, premium included, over which the position is repaid from the destination bank.
-    /// Zero disables the close side; requires a destination bank.
+    /// Borrow APR, premium included, over which the borrow is repaid: from the destination bank,
+    /// or by selling `collateral_bank`'s deposit. Zero sets no level.
     pub close_above_apr: u32,
     /// Minimum wall-clock seconds between fills.
     pub cooldown_seconds: u32,
@@ -48,17 +55,38 @@ pub struct BorrowOrder {
     /// Bit 0 (`DESTINATION_WALLET`) - borrowed funds go to the authority's ATA.
     pub flags: u8,
     pub bump: u8,
-    pub _pad0: [u8; 6],
-    /// Same-mint bank the borrowed funds are deposited into, so they earn while the order holds
-    /// them. Default when the funds go to the wallet.
-    pub destination_bank: Pubkey,
+    /// Number of populated entries in `destination_banks`. Zero when the funds go to the wallet.
+    pub destination_bank_count: u8,
+    pub _pad0: [u8; 5],
+    /// The listed bank holding the order's deposit, which its fills join and its closes withdraw
+    /// from. The first open picks it, and a close that empties the order clears it.
+    pub deposit_bank: Pubkey,
+    /// Same-mint banks the borrowed funds may be deposited into: none for a wallet order, two or
+    /// more for a reverse order, one otherwise. The first `destination_bank_count` are set.
+    pub destination_banks: [Pubkey; MAX_BORROW_ORDER_DESTINATIONS],
     /// Liability shares in `bank` the order's fills hold, net of its closes. Interest included,
     /// this is the most a close may repay.
     pub liability_shares: WrappedI80F48,
     /// Lamports paid to the keeper from the account's fee pool for each open and each close, as far
     /// as the pool's spendable balance goes.
     pub keeper_tip: u64,
-    _reserved0: [u64; 7],
+    /// The rebalance order a reverse order is placed with, which moves its deposit between
+    /// `destination_banks` and closes with it. Default for any other order.
+    pub rebalance_order: Pubkey,
+    /// Spread over which a fill may open: the destination bank's supply APR less the borrow APR,
+    /// premium included. Encoded as `open_below_apr` is. Zero sets no spread.
+    pub open_above_spread: u32,
+    /// Spread under which the position is repaid from the destination bank. Zero sets no spread;
+    /// requires a destination bank.
+    pub close_below_spread: u32,
+    /// The bank whose deposit a wallet order's close sells to repay the borrow. Default for an
+    /// order with no close trigger, and for an order that deposits.
+    pub collateral_bank: Pubkey,
+    /// The most a close may take of `collateral_bank`'s deposit over the worth of what it repays,
+    /// as a share of that worth. Encoded via `centi_to_u32` (0-100%).
+    pub max_slippage: u32,
+    pub _pad1: [u8; 4],
+    _reserved0: [u64; 2],
 }
 
 impl BorrowOrder {
@@ -71,13 +99,116 @@ impl BorrowOrder {
         self.flags & Self::DESTINATION_WALLET != 0
     }
 
-    /// Whether borrowed funds are redeployed into `destination_bank`.
+    /// Whether borrowed funds are deposited into one of `destination_banks`: any order but a
+    /// wallet order.
     pub fn to_bank(&self) -> bool {
-        self.destination_bank != Pubkey::default()
+        self.destination_bank_count > 0
+    }
+
+    /// Whether a rebalance order moves the order's deposit between the banks it lists.
+    pub fn is_reverse(&self) -> bool {
+        self.rebalance_order != Pubkey::default()
+    }
+
+    /// The banks the order may deposit into.
+    pub fn destinations(&self) -> &[Pubkey] {
+        let count = (self.destination_bank_count as usize).min(MAX_BORROW_ORDER_DESTINATIONS);
+        &self.destination_banks[..count]
+    }
+
+    /// Whether one of the listed banks holds the order's deposit.
+    pub fn has_deposit_bank(&self) -> bool {
+        self.deposit_bank != Pubkey::default()
+    }
+
+    /// Whether a fill may deposit into `bank`: the one holding the order's deposit, or any listed
+    /// bank while none does.
+    pub fn may_deposit_into(&self, bank: &Pubkey) -> bool {
+        if self.has_deposit_bank() {
+            self.deposit_bank == *bank
+        } else {
+            self.destinations().contains(bank)
+        }
+    }
+
+    /// Whether a keeper may borrow for the order. An order with no open trigger never borrows.
+    pub fn has_open_side(&self) -> bool {
+        self.open_below_apr > 0 || self.open_above_spread > 0
     }
 
     pub fn has_close_side(&self) -> bool {
-        self.close_above_apr > 0
+        self.close_above_apr > 0 || self.close_below_spread > 0
+    }
+
+    /// Whether a close repays by selling the deposit in `collateral_bank`.
+    pub fn sells_collateral(&self) -> bool {
+        self.collateral_bank != Pubkey::default()
+    }
+
+    /// The banks whose balances carry the order's tag while it holds a borrow: the one borrowed
+    /// from, and its one destination bank or a wallet order's collateral, else the default key.
+    pub fn tagged_banks(&self) -> [Pubkey; 2] {
+        let pinned = if self.sells_collateral() {
+            self.collateral_bank
+        } else if self.to_bank() && !self.is_reverse() {
+            self.destination_banks[0]
+        } else {
+            Pubkey::default()
+        };
+        [self.bank, pinned]
+    }
+
+    /// The bank a close takes the repayment from: the collateral a wallet order sells, or the
+    /// bank holding the order's deposit. Default while there is none.
+    pub fn close_source(&self) -> Pubkey {
+        if self.sells_collateral() {
+            self.collateral_bank
+        } else {
+            self.deposit_bank
+        }
+    }
+
+    /// The most collateral a close may take, by value, for a payment worth `paid_value`:
+    /// `paid_value * (1 + max_slippage)`. `None` on overflow.
+    pub fn collateral_allowance(&self, paid_value: I80F48) -> Option<I80F48> {
+        paid_value.checked_mul(I80F48::ONE.checked_add(u32_to_centi(self.max_slippage))?)
+    }
+
+    /// The least debt, by value, a close must pay for collateral worth `collateral_value`: the
+    /// inverse of `collateral_allowance`. `None` on overflow.
+    pub fn collateral_cover(&self, collateral_value: I80F48) -> Option<I80F48> {
+        collateral_value.checked_div(I80F48::ONE.checked_add(u32_to_centi(self.max_slippage))?)
+    }
+
+    /// The debt a close could repay, out of `closable` worth `closable_value`, by selling
+    /// collateral worth `sellable_value` at the max slippage. `None` on overflow.
+    pub fn reachable_by_sale(
+        &self,
+        closable: I80F48,
+        closable_value: I80F48,
+        sellable_value: I80F48,
+    ) -> Option<I80F48> {
+        let cover_value = self.collateral_cover(sellable_value)?;
+        if cover_value >= closable_value {
+            return Some(closable);
+        }
+        closable.checked_mul(cover_value.checked_div(closable_value)?)
+    }
+
+    /// The keeper's tip for an open or close that moved `moved` of the order's `amount`, as far
+    /// as `spendable` lamports go.
+    pub fn tip_for(&self, moved: u64, spendable: u64) -> u64 {
+        let earned =
+            u128::from(self.keeper_tip) * u128::from(moved) / u128::from(self.amount.max(1));
+        u64::try_from(earned)
+            .unwrap_or(u64::MAX)
+            .min(self.keeper_tip)
+            .min(spendable)
+    }
+
+    /// Whether the order opens or closes on a spread, which reads what its destination bank pays.
+    pub fn has_spread(&self) -> bool {
+        self.open_above_spread > 0 || self.close_below_spread > 0
     }
 
     /// Native tokens a further fill may still take.
@@ -91,23 +222,76 @@ impl BorrowOrder {
             || now.saturating_sub(self.last_exec_timestamp) >= i64::from(self.cooldown_seconds)
     }
 
-    /// Whether the bank's `apr` plus the account's `premium_apr` sits under the level a fill may
-    /// open at.
-    pub fn opens_at(&self, apr: I80F48, premium_apr: I80F48) -> bool {
-        apr.saturating_add(premium_apr) < u32_to_milli(self.open_below_apr)
+    /// Whether the bank's `borrow_apr` plus the account's `premium_apr` is under the open level.
+    pub fn under_open_level(&self, borrow_apr: I80F48, premium_apr: I80F48) -> bool {
+        borrow_apr.saturating_add(premium_apr) < u32_to_milli(self.open_below_apr)
     }
 
-    /// Whether the bank's `apr` plus the account's `premium_apr` has risen over the level the
-    /// position is repaid at.
-    pub fn closes_at(&self, apr: I80F48, premium_apr: I80F48) -> bool {
-        self.has_close_side()
-            && apr.saturating_add(premium_apr) > u32_to_milli(self.close_above_apr)
+    /// Whether the bank's `borrow_apr` plus the account's `premium_apr` is over the close level.
+    pub fn over_close_level(&self, borrow_apr: I80F48, premium_apr: I80F48) -> bool {
+        self.close_above_apr > 0
+            && borrow_apr.saturating_add(premium_apr) > u32_to_milli(self.close_above_apr)
     }
 
-    /// The balances a fill may move: the borrow bank and the destination bank. A wallet order's
-    /// destination is the default key, which matches no balance.
-    pub fn banks(&self) -> [Pubkey; 2] {
-        [self.bank, self.destination_bank]
+    /// What a position earns over its cost: the `supply_apr` its deposit is paid, less the bank's
+    /// `borrow_apr` plus the account's `premium_apr`. Negative when the borrow costs more.
+    pub fn spread(supply_apr: I80F48, borrow_apr: I80F48, premium_apr: I80F48) -> I80F48 {
+        supply_apr.saturating_sub(borrow_apr.saturating_add(premium_apr))
+    }
+
+    /// Whether that spread is over the open spread.
+    pub fn over_open_spread(
+        &self,
+        supply_apr: I80F48,
+        borrow_apr: I80F48,
+        premium_apr: I80F48,
+    ) -> bool {
+        self.open_above_spread > 0
+            && Self::spread(supply_apr, borrow_apr, premium_apr)
+                > u32_to_milli(self.open_above_spread)
+    }
+
+    /// Whether that spread is under the close spread.
+    pub fn under_close_spread(
+        &self,
+        supply_apr: I80F48,
+        borrow_apr: I80F48,
+        premium_apr: I80F48,
+    ) -> bool {
+        self.close_below_spread > 0
+            && Self::spread(supply_apr, borrow_apr, premium_apr)
+                < u32_to_milli(self.close_below_spread)
+    }
+
+    /// The open triggers `rates` meet at `premium_apr`: the level, and the spread.
+    fn open_triggers_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> (bool, bool) {
+        let spread = rates.supply_apr.is_some_and(|supply_apr| {
+            self.over_open_spread(supply_apr, rates.borrow_apr, premium_apr)
+        });
+        (self.under_open_level(rates.borrow_apr, premium_apr), spread)
+    }
+
+    /// Whether `rates` meet a close trigger at `premium_apr`: over the level, or under the spread.
+    fn close_trigger_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> bool {
+        self.over_close_level(rates.borrow_apr, premium_apr)
+            || rates.supply_apr.is_some_and(|supply_apr| {
+                self.under_close_spread(supply_apr, rates.borrow_apr, premium_apr)
+            })
+    }
+
+    /// Whether a fill may open on the window's `realized` rates and the `spot` rates it leaves:
+    /// at `premium_apr` both meet the same open trigger and neither meets a close trigger.
+    pub fn may_open(
+        &self,
+        realized: BorrowOrderRates,
+        spot: BorrowOrderRates,
+        premium_apr: I80F48,
+    ) -> bool {
+        let (level, spread) = self.open_triggers_met(realized, premium_apr);
+        let (level_spot, spread_spot) = self.open_triggers_met(spot, premium_apr);
+        ((level && level_spot) || (spread && spread_spot))
+            && !self.close_trigger_met(realized, premium_apr)
+            && !self.close_trigger_met(spot, premium_apr)
     }
 
     /// Liability shares a close may repay: what the order's fills hold, capped at what the account
@@ -133,9 +317,20 @@ impl BorrowOrder {
     }
 }
 
+/// One reading of the rates a borrow order is judged on: realized over its window, or as they
+/// stand once a fill has landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorrowOrderRates {
+    /// The bank's borrow APR, before the account's premium.
+    pub borrow_apr: I80F48,
+    /// The supply APR of the bank the funds are deposited into. `None` where it is not read: the
+    /// order has no spread, or the bank has no reading as old as the window.
+    pub supply_apr: Option<I80F48>,
+}
+
 // Per-fill state a `start_borrow_order_*` records so the matching `end` can prove what actually
 // moved. Created and closed inside one transaction, so none exist between them.
-assert_struct_size!(BorrowOrderRecord, 1048);
+assert_struct_size!(BorrowOrderRecord, 1080);
 assert_struct_align!(BorrowOrderRecord, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -144,10 +339,13 @@ assert_struct_align!(BorrowOrderRecord, 8);
 pub struct BorrowOrderRecord {
     pub order: Pubkey,
     pub executor: Pubkey,
+    /// The bank whose deposit the fill changes: the destination an open deposits into or a close
+    /// withdraws from, or the collateral a close sells. Default for a wallet order's open.
+    pub asset_bank: Pubkey,
     /// Liability shares in the borrow bank before the fill.
     pub pre_liability_shares: WrappedI80F48,
-    /// Asset shares in the destination bank before the fill. Zero when funds go to the wallet.
-    pub pre_destination_shares: WrappedI80F48,
+    /// Asset shares in `asset_bank` before the fill. Zero for a wallet order's open.
+    pub pre_asset_shares: WrappedI80F48,
     /// The realized borrow APR that opened the fill.
     pub realized_apr: WrappedI80F48,
     /// The variable-borrow premium APR the order's debt paid at start, which a close is gated on.
@@ -194,23 +392,190 @@ mod tests {
         let open = u32_to_milli(o.open_below_apr);
         let close = u32_to_milli(o.close_above_apr);
         let none = I80F48::ZERO;
-        assert!(!o.opens_at(open, none));
-        assert!(o.opens_at(open - I80F48::DELTA, none));
-        assert!(!o.closes_at(close, none));
-        assert!(o.closes_at(close + I80F48::DELTA, none));
+        assert!(!o.under_open_level(open, none));
+        assert!(o.under_open_level(open - I80F48::DELTA, none));
+        assert!(!o.over_close_level(close, none));
+        assert!(o.over_close_level(close + I80F48::DELTA, none));
         assert!(
-            !o.opens_at(open + I80F48::DELTA, none) && !o.closes_at(close - I80F48::DELTA, none)
+            !o.under_open_level(open + I80F48::DELTA, none)
+                && !o.over_close_level(close - I80F48::DELTA, none)
         );
 
         // The premium counts toward both levels, the same as the bank's rate.
         let premium = I80F48::from_num(0.01);
-        assert!(!o.opens_at(open - premium, premium));
-        assert!(o.opens_at(open - premium - I80F48::DELTA, premium));
-        assert!(!o.closes_at(close - premium, premium));
-        assert!(o.closes_at(close - premium + I80F48::DELTA, premium));
+        assert!(!o.under_open_level(open - premium, premium));
+        assert!(o.under_open_level(open - premium - I80F48::DELTA, premium));
+        assert!(!o.over_close_level(close - premium, premium));
+        assert!(o.over_close_level(close - premium + I80F48::DELTA, premium));
 
         // No close level configured: no rate closes.
-        assert!(!order(500, None).closes_at(I80F48::from_num(10), none));
+        assert!(!order(500, None).over_close_level(I80F48::from_num(10), none));
+    }
+
+    /// Both spreads are strict, like the levels, and each is off at zero.
+    #[test]
+    fn the_open_and_close_spreads_are_strict_and_off_at_zero() {
+        let mut o = order(500, None);
+        let rate = |bps: u32| {
+            u32_to_milli(milli_to_u32(
+                I80F48::from_num(bps) / I80F48::from_num(10_000),
+            ))
+        };
+        // No spread set: no supply rate opens or closes on it.
+        assert!(!o.over_open_spread(I80F48::from_num(10), I80F48::ZERO, I80F48::ZERO));
+        assert!(!o.under_close_spread(I80F48::ZERO, I80F48::from_num(10), I80F48::ZERO));
+
+        o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
+        o.close_below_spread = milli_to_u32(I80F48::from_num(50) / I80F48::from_num(10_000));
+        let (open, close) = (rate(200), rate(50));
+        // A deposit paid 6% against a borrow at 3% plus a 1% premium earns a 2% spread.
+        let (apr, premium) = (I80F48::from_num(0.03), I80F48::from_num(0.01));
+        let cost = apr + premium;
+        assert_eq!(BorrowOrder::spread(cost + open, apr, premium), open);
+        assert!(!o.over_open_spread(cost + open, apr, premium));
+        assert!(o.over_open_spread(cost + open + I80F48::DELTA, apr, premium));
+        assert!(!o.under_close_spread(cost + close, apr, premium));
+        assert!(o.under_close_spread(cost + close - I80F48::DELTA, apr, premium));
+        // A deposit paid less than the borrow costs earns a negative spread, under any close.
+        assert!(BorrowOrder::spread(I80F48::ZERO, apr, premium) < I80F48::ZERO);
+        assert!(o.under_close_spread(I80F48::ZERO, apr, premium));
+        assert!(o.has_close_side());
+    }
+
+    fn rates(apr: I80F48, supply_apr: Option<I80F48>) -> BorrowOrderRates {
+        BorrowOrderRates {
+            borrow_apr: apr,
+            supply_apr,
+        }
+    }
+
+    /// An open needs the window's rates and the rates the fill leaves to clear the same trigger.
+    #[test]
+    fn an_open_needs_both_readings_to_clear_the_same_trigger() {
+        let mut o = order(500, None);
+        o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
+        let level = u32_to_milli(o.open_below_apr);
+        let spread = u32_to_milli(o.open_above_spread);
+        let none = I80F48::ZERO;
+        let under = level - I80F48::DELTA;
+        // Over the level, a reading clears the spread once the deposit is paid this much.
+        let over = level + I80F48::ONE;
+        let (wide, narrow) = (Some(over + spread + I80F48::DELTA), Some(over + spread));
+
+        assert!(o.may_open(rates(under, None), rates(under, None), none));
+        assert!(!o.may_open(rates(level, None), rates(under, None), none));
+        assert!(!o.may_open(rates(under, None), rates(level, None), none));
+        assert!(o.may_open(rates(over, wide), rates(over, wide), none));
+        assert!(!o.may_open(rates(over, narrow), rates(over, wide), none));
+        assert!(!o.may_open(rates(over, wide), rates(over, narrow), none));
+        // The level on one reading and the spread on the other clear neither.
+        let level_only = rates(under, Some(under + spread));
+        assert!(!o.may_open(level_only, rates(over, wide), none));
+        assert!(!o.may_open(rates(over, wide), level_only, none));
+        // A destination with no reading a window old opens nothing on the spread.
+        assert!(!o.may_open(rates(over, None), rates(over, wide), none));
+    }
+
+    /// An open is refused while either reading meets a close trigger, each as strict as it is
+    /// alone.
+    #[test]
+    fn an_open_is_refused_while_either_reading_meets_a_close_trigger() {
+        let premium = I80F48::from_num(0.01);
+        let rate = |bps: u32| {
+            u32_to_milli(milli_to_u32(
+                I80F48::from_num(bps) / I80F48::from_num(10_000),
+            ))
+        };
+
+        // Opens on its level, closes on a spread: the borrow costs 3% with the premium.
+        let mut o = order(500, None);
+        o.close_below_spread = milli_to_u32(I80F48::from_num(100) / I80F48::from_num(10_000));
+        let apr = I80F48::from_num(0.02);
+        let on = Some(apr + premium + rate(100));
+        let short = on.map(|supply| supply - I80F48::DELTA);
+        assert!(o.may_open(rates(apr, on), rates(apr, on), premium));
+        assert!(!o.may_open(rates(apr, short), rates(apr, on), premium));
+        assert!(!o.may_open(rates(apr, on), rates(apr, short), premium));
+        // The window's supply rate is unread: the spread is judged on what the fill leaves.
+        assert!(o.may_open(rates(apr, None), rates(apr, on), premium));
+        assert!(!o.may_open(rates(apr, None), rates(apr, short), premium));
+
+        // Opens on a spread, closes on a level: the deposit is paid 50% throughout.
+        let mut o = order(0, Some(1_000));
+        o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
+        let supply = Some(I80F48::from_num(0.5));
+        let on = rate(1_000) - premium;
+        let past = on + I80F48::DELTA;
+        assert!(o.may_open(rates(on, supply), rates(on, supply), premium));
+        assert!(!o.may_open(rates(past, supply), rates(on, supply), premium));
+        assert!(!o.may_open(rates(on, supply), rates(past, supply), premium));
+    }
+
+    #[test]
+    fn the_tip_follows_the_share_of_the_order_moved_and_what_the_pool_can_spend() {
+        let mut o = order(500, None);
+        o.amount = 10_000;
+        o.keeper_tip = 1_000_000;
+        assert_eq!(o.tip_for(10_000, u64::MAX), 1_000_000);
+        assert_eq!(o.tip_for(2_500, u64::MAX), 250_000);
+        assert_eq!(o.tip_for(1, u64::MAX), 100);
+        assert_eq!(o.tip_for(0, u64::MAX), 0);
+        // A payment over the amount, premium included, earns the whole tip and no more.
+        assert_eq!(o.tip_for(10_001, u64::MAX), 1_000_000);
+        assert_eq!(o.tip_for(10_000, 400_000), 400_000);
+
+        // The largest tip on the largest order does not overflow.
+        o.amount = u64::MAX;
+        o.keeper_tip = u64::MAX;
+        assert_eq!(o.tip_for(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(o.tip_for(u64::MAX / 2, u64::MAX), u64::MAX / 2);
+    }
+
+    #[test]
+    fn a_sale_may_take_the_payments_worth_plus_the_max_slippage() {
+        let mut o = order(500, Some(1_200));
+        let paid = I80F48::from_num(5_000);
+        // No slippage: collateral worth exactly what was paid.
+        assert_eq!(o.collateral_allowance(paid), Some(paid));
+        assert_eq!(o.collateral_cover(paid), Some(paid));
+
+        o.max_slippage = crate::types::centi_to_u32(I80F48::from_num(0.25));
+        let slippage = u32_to_centi(o.max_slippage);
+        let allowance = o.collateral_allowance(paid).unwrap();
+        assert_eq!(allowance, paid * (I80F48::ONE + slippage));
+        // Collateral worth the allowance repays what was paid, to the last bit of the division.
+        let cover = o.collateral_cover(allowance).unwrap();
+        assert!((cover - paid).abs() <= I80F48::DELTA * 2);
+        // The whole deposit sold at 100% slippage repays half its worth.
+        o.max_slippage = u32::MAX;
+        assert_eq!(o.collateral_cover(paid), Some(paid / 2));
+        assert_eq!(o.collateral_allowance(I80F48::MAX), None);
+    }
+
+    #[test]
+    fn a_sale_reaches_the_debt_its_collateral_covers_and_no_more_than_the_order_owes() {
+        let mut o = order(500, Some(1_200));
+        o.max_slippage = u32::MAX;
+        let reach = |closable: u64, closable_value: u64, sellable_value: u64| {
+            o.reachable_by_sale(
+                I80F48::from_num(closable),
+                I80F48::from_num(closable_value),
+                I80F48::from_num(sellable_value),
+            )
+        };
+        // At 100% slippage, collateral worth 2,000 covers 1,000 of debt: all of it, on the line.
+        assert_eq!(reach(5_000, 1_000, 2_000), Some(I80F48::from_num(5_000)));
+        assert_eq!(reach(5_000, 1_000, 4_000), Some(I80F48::from_num(5_000)));
+        // Collateral worth 1,000 covers half the debt's worth, so half the debt.
+        assert_eq!(reach(5_000, 1_000, 1_000), Some(I80F48::from_num(2_500)));
+        assert_eq!(reach(5_000, 1_000, 0), Some(I80F48::ZERO));
+
+        // The largest debt a balance holds, worth a trillion dollars, half covered: no overflow.
+        let trillion = 1_000_000_000_000;
+        assert_eq!(
+            reach(u64::MAX, trillion, trillion),
+            Some(I80F48::from_num(u64::MAX) / 2)
+        );
     }
 
     #[test]
@@ -255,5 +620,26 @@ mod tests {
         assert_eq!(o.granule(), 199);
         o.amount = 50;
         assert_eq!(o.granule(), 1);
+    }
+
+    #[test]
+    fn a_fill_deposits_into_a_listed_bank_until_one_is_picked_then_only_into_it() {
+        let key = |n: u8| -> Pubkey { bytemuck::cast([n; 32]) };
+        let mut o = order(500, None);
+        // A wallet order lists nothing and deposits nowhere.
+        assert!(!o.to_bank() && o.destinations().is_empty());
+        assert!(!o.may_deposit_into(&key(1)));
+
+        o.destination_banks[0] = key(1);
+        o.destination_banks[1] = key(2);
+        o.destination_bank_count = 2;
+        assert!(o.to_bank() && !o.has_deposit_bank());
+        assert_eq!(o.destinations(), [key(1), key(2)]);
+        assert!(o.may_deposit_into(&key(1)) && o.may_deposit_into(&key(2)));
+        assert!(!o.may_deposit_into(&key(3)));
+
+        o.deposit_bank = key(2);
+        assert!(o.has_deposit_bank());
+        assert!(o.may_deposit_into(&key(2)) && !o.may_deposit_into(&key(1)));
     }
 }

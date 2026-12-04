@@ -10,6 +10,8 @@ use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
 use juplend_mocks::state::{Lending, TokenReserve};
 use kamino_mocks::state::{CurvePoint, MinimalReserve};
+use marginfi::state::marginfi_account::LendingAccountImpl;
+use marginfi::state::price::{OraclePriceFeedAdapter, PriceAdapter};
 use marginfi::state::rate::{venue_multiplier, yield_index_of};
 use marginfi_type_crate::pdas::{
     derive_drift_spot_market_vault, derive_drift_state, derive_drift_user, derive_drift_user_stats,
@@ -19,8 +21,8 @@ use marginfi_type_crate::{
     constants::{INTEREST_MAX_WINDOW_SECONDS, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED},
     pdas::{derive_juplend_rate_model, derive_juplend_token_reserve},
     types::{
-        milli_to_u32, InterestTriggerConfig, OrderTrigger, PremiumEntry, RebalanceMove,
-        RebalanceRecord, WrappedI80F48,
+        milli_to_u32, InterestTriggerConfig, OraclePriceType, OrderTagType, OrderTrigger,
+        PremiumEntry, PriceBias, RebalanceMove, RebalanceRecord, WrappedI80F48,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -594,27 +596,14 @@ impl RebalanceFixture {
         Ok(order)
     }
 
-    /// Place a borrow order on `borrow_bank` that redeploys into `destination`.
-    pub async fn place_borrow_order_into(
-        &self,
-        borrow_bank: &BankFixture,
-        destination: &BankFixture,
-    ) -> anyhow::Result<()> {
-        let ix = self.user.make_place_borrow_order_ix(
-            &self.test_f.marginfi_group,
-            borrow_bank.key,
-            Some(destination.key),
-            marginfi::instruction::MarginfiAccountPlaceBorrowOrder {
-                amount: 1,
-                open_below_apr: 1,
-                close_above_apr: None,
-                cooldown_seconds: None,
-                window_seconds: None,
-                keeper_tip: None,
-            },
-        );
-        self.process_as_payer(&[ix]).await?;
-        Ok(())
+    /// Tag the user's balance in `bank` the way a borrow order's fill tags the bank it deposits
+    /// into.
+    pub async fn tag_for_borrow_order(&self, bank: &BankFixture) -> anyhow::Result<()> {
+        let mut account = self.user.load().await;
+        account
+            .lending_account
+            .tag_balances(&[bank.key], Some(OrderTagType::Borrow));
+        self.user.set_account(&account).await
     }
 
     /// Tag `bank` and charge `rate` on debt tagged `TAG_SOL` against what sits in it.
@@ -1297,6 +1286,13 @@ impl MultiVenueFixture {
     /// `bank`, one of this fixture's venue banks, with its current yield index: its share value
     /// times the venue multiplier the program reads from the bank's oracle slice.
     pub async fn yield_index(&self, bank: Pubkey) -> (&BankFixture, I80F48) {
+        let (bank_f, multiplier) = self.multiplier(bank).await;
+        let state = bank_f.load().await;
+        (bank_f, yield_index_of(&state, multiplier).unwrap())
+    }
+
+    /// `bank`, one of this fixture's venue banks, with its oracle slice as the program is given it.
+    async fn oracle_ais(&self, bank: Pubkey) -> (&BankFixture, &'static [AccountInfo<'static>]) {
         let (bank_f, slice) = if bank == self.kamino_bank.key {
             (&self.kamino_bank, self.kamino_slice().await)
         } else if bank == self.drift_bank.key {
@@ -1304,22 +1300,44 @@ impl MultiVenueFixture {
         } else {
             (&self.juplend_bank, self.juplend_slice().await)
         };
-        let state = bank_f.load().await;
-        let clock = self.test_f.get_clock().await;
         let mut accounts = Vec::with_capacity(slice.len());
         for meta in slice {
             let account = self.test_f.try_load(&meta.pubkey).await.unwrap().unwrap();
             accounts.push((meta.pubkey, account));
         }
-        // `venue_multiplier` ties the slice's lifetime to its accounts', so they are leaked.
+        // The oracle readers tie the slice's lifetime to its accounts', so they are leaked.
         let ais: &'static [AccountInfo<'static>] = Box::leak(
             Box::leak(Box::new(accounts))
                 .iter_mut()
                 .map(|(key, account)| (&*key, account).into_account_info())
                 .collect(),
         );
-        let multiplier = venue_multiplier(&state, ais, &clock).unwrap();
-        (bank_f, yield_index_of(&state, multiplier).unwrap())
+        (bank_f, ais)
+    }
+
+    /// `bank`, one of this fixture's venue banks, with the venue multiplier the program reads from
+    /// its oracle slice: what one of its accounting tokens is worth in the mint.
+    pub async fn multiplier(&self, bank: Pubkey) -> (&BankFixture, I80F48) {
+        let (bank_f, ais) = self.oracle_ais(bank).await;
+        let state = bank_f.load().await;
+        let clock = self.test_f.get_clock().await;
+        (bank_f, venue_multiplier(&state, ais, &clock).unwrap())
+    }
+
+    /// The real-time price the program reads for one accounting token of `bank`, one of this
+    /// fixture's venue banks, at the `bias` end of its confidence band.
+    pub async fn price(&self, bank: Pubkey, bias: PriceBias) -> I80F48 {
+        let (bank_f, ais) = self.oracle_ais(bank).await;
+        let state = bank_f.load().await;
+        let clock = self.test_f.get_clock().await;
+        OraclePriceFeedAdapter::try_from_bank(&state, ais, &clock, false)
+            .unwrap()
+            .get_price_of_type(
+                OraclePriceType::RealTime,
+                Some(bias),
+                state.config.oracle_max_confidence,
+            )
+            .unwrap()
     }
 
     /// Reads the user's asset shares in `bank` (zero if no active balance).

@@ -24,6 +24,7 @@
 
 use crate::state::bank::BankImpl;
 use crate::state::interest_rate::{InterestRateConfigImpl, LendingCurve};
+use crate::state::marginfi_account::calc_value;
 use crate::state::price::{
     load_drift_spot_market, load_juplend_lending, load_kamino_reserve, load_solend_reserve,
     OraclePriceFeedAdapter,
@@ -34,12 +35,13 @@ use anchor_spl::token_interface::Mint;
 use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
 use juplend_mocks::state::{
-    LendingRewardsRateModel, RateModel, TokenReserve, EXCHANGE_PRICES_PRECISION,
+    Lending as JuplendLending, LendingRewardsRateModel, RateModel, TokenReserve,
+    EXCHANGE_PRICES_PRECISION,
 };
 use kamino_mocks::state::{MinimalLendingMarket, KLEND_SLOTS_PER_SECOND};
 use marginfi_type_crate::constants::{
     ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
-    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, SECONDS_PER_YEAR,
+    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, EXP_10_I80F48, SECONDS_PER_YEAR,
 };
 use marginfi_type_crate::pdas::JUPLEND_LIQUIDITY_PROGRAM_ID;
 use marginfi_type_crate::types::{Bank, BankConfig, MarginfiGroup, OraclePriceType, RateReading};
@@ -138,17 +140,17 @@ fn check_drift_market_fresh(market: &MinimalSpotMarket, clock: &Clock) -> Margin
     Ok(())
 }
 
-/// The bank's rate-bearing venue account within `oracle_ais`: the LAST one, since the price oracle,
-/// if any, precedes it. Works for fixed and live-oracle variants alike; native banks have none.
+/// The bank's venue account within `oracle_ais`: the one at its second oracle key, wherever the
+/// setup's price feed, stake pool or Marinade state sit around it. Native banks have none.
 fn venue_ai<'info>(
     bank: &Bank,
     oracle_ais: &'info [AccountInfo<'info>],
 ) -> Option<&'info AccountInfo<'info>> {
-    if is_integration_asset_tag(bank.config.asset_tag) {
-        oracle_ais.last()
-    } else {
-        None
+    if !is_integration_asset_tag(bank.config.asset_tag) {
+        return None;
     }
+    let venue_key = &bank.config.oracle_keys[1];
+    oracle_ais.iter().find(|ai| ai.key == venue_key)
 }
 
 /// Supply APR for `bank` as it would read after `extra_native` NATIVE tokens are supplied to it,
@@ -209,6 +211,24 @@ pub fn venue_multiplier<'info>(
     Ok(priced.price_multiplier)
 }
 
+/// Accrue a native bank to `now` and take a rate reading, so every index and utilization read
+/// after is current.
+pub fn accrue_and_take_reading(
+    bank_loader: &AccountLoader<Bank>,
+    group: &MarginfiGroup,
+    now: i64,
+) -> MarginfiResult {
+    let mut bank = bank_loader.load_mut()?;
+    bank.accrue_interest(
+        now,
+        group,
+        #[cfg(not(feature = "client"))]
+        bank_loader.key(),
+    )?;
+    bank.update_bank_cache(group)?;
+    bank.take_rate_reading(I80F48::ONE, now)
+}
+
 /// Monotonic per-share supply index for `bank`: `asset_share_value` times the venue exchange-rate
 /// multiplier, excluding the oracle spot price. Its growth over a window is the realized yield.
 pub fn yield_index_of(bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
@@ -242,14 +262,19 @@ pub fn realized_apr(anchor: I80F48, current: I80F48, elapsed: i64) -> MarginfiRe
 }
 
 /// The reading a rate window of `window` seconds starts at, and the seconds elapsed since it.
-fn rate_window_start(bank: &Bank, window: u32, now: i64) -> MarginfiResult<(&RateReading, i64)> {
-    let reading = bank
-        .rate_reading_at_least(i64::from(window), now)
-        .ok_or(MarginfiError::RateHistoryTooShort)?;
+/// `None` while the bank has no reading that old.
+fn rate_window_start(
+    bank: &Bank,
+    window: u32,
+    now: i64,
+) -> MarginfiResult<Option<(&RateReading, i64)>> {
+    let Some(reading) = bank.rate_reading_at_least(i64::from(window), now) else {
+        return Ok(None);
+    };
     let elapsed = now
         .checked_sub(reading.timestamp)
         .ok_or_else(math_error!())?;
-    Ok((reading, elapsed))
+    Ok(Some((reading, elapsed)))
 }
 
 /// The supply APR `bank` has realized since its youngest reading at least `window` seconds old,
@@ -260,8 +285,22 @@ pub fn realized_supply_apr(
     yield_index_now: I80F48,
     now: i64,
 ) -> MarginfiResult<I80F48> {
-    let (reading, elapsed) = rate_window_start(bank, window, now)?;
-    realized_apr(reading.asset_index(), yield_index_now, elapsed)
+    Ok(
+        maybe_realized_supply_apr(bank, window, yield_index_now, now)?
+            .ok_or(MarginfiError::RateHistoryTooShort)?,
+    )
+}
+
+/// [`realized_supply_apr`], or `None` while `bank` has no reading at least `window` seconds old.
+pub fn maybe_realized_supply_apr(
+    bank: &Bank,
+    window: u32,
+    yield_index_now: I80F48,
+    now: i64,
+) -> MarginfiResult<Option<I80F48>> {
+    rate_window_start(bank, window, now)?
+        .map(|(reading, elapsed)| realized_apr(reading.asset_index(), yield_index_now, elapsed))
+        .transpose()
 }
 
 /// The borrow APR `bank` has realized since its youngest reading at least `window` seconds old,
@@ -272,7 +311,8 @@ pub fn realized_borrow_apr(
     debt_index_now: I80F48,
     now: i64,
 ) -> MarginfiResult<I80F48> {
-    let (reading, elapsed) = rate_window_start(bank, window, now)?;
+    let (reading, elapsed) =
+        rate_window_start(bank, window, now)?.ok_or(MarginfiError::RateHistoryTooShort)?;
     realized_apr(reading.debt_index(), debt_index_now, elapsed)
 }
 
@@ -337,6 +377,92 @@ pub fn venue_remaining_capacity<'info>(
         ASSET_TAG_JUPLEND => Ok(None),
         _ => err!(MarginfiError::InvalidOracleSetup),
     }
+}
+
+/// Underlying-token amount (whole-token UI units) of a raw native token amount in `bank`:
+/// `native × venue_multiplier`, EXCLUDING the oracle price. Every referenced bank holds the SAME mint,
+/// so conservation is proven on token principal, not USD value. This is immune to per-bank oracle
+/// divergence: a keeper cannot skim tokens by moving them between same-mint banks whose oracles
+/// disagree, because price never enters the count. The oracle price is used only by the health check.
+pub fn underlying_of(
+    amount_native: I80F48,
+    bank: &Bank,
+    multiplier: I80F48,
+) -> MarginfiResult<I80F48> {
+    calc_value(amount_native, multiplier, bank.get_balance_decimals(), None)
+}
+
+/// Tokens a keeper may still deliver into `bank`, in whole-token UI units (the units of
+/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
+pub fn deposit_capacity_of<'info>(
+    bank: &Bank,
+    multiplier: I80F48,
+    oracle_ais: &'info [AccountInfo<'info>],
+    clock: &Clock,
+) -> MarginfiResult<I80F48> {
+    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
+    // converts through the venue multiplier; the venue's is already in native units of the mint.
+    let own = match bank.get_remaining_deposit_capacity()? {
+        u64::MAX => I80F48::MAX,
+        native => underlying_of(I80F48::from_num(native), bank, multiplier)?,
+    };
+    let venue = match venue_remaining_capacity(bank, oracle_ais, clock)? {
+        Some(u64::MAX) | None => I80F48::MAX,
+        Some(native) => calc_value(
+            I80F48::from_num(native),
+            I80F48::ONE,
+            bank.mint_decimals,
+            None,
+        )?,
+    };
+    Ok(own.min(venue))
+}
+
+/// Native tokens the bank's venue can pay out as it stands: its supply less its borrows, without
+/// the venue's own withdrawal caps. `None` for a native bank, which pays out of its own liquidity.
+pub fn venue_available_liquidity<'info>(
+    bank: &Bank,
+    oracle_ais: &'info [AccountInfo<'info>],
+    token_reserve: Option<&AccountInfo>,
+    clock: &Clock,
+) -> MarginfiResult<Option<u64>> {
+    let tag = bank.config.asset_tag;
+    if !is_integration_asset_tag(tag) {
+        return Ok(None);
+    }
+    let venue = venue_ai(bank, oracle_ais).ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    match tag {
+        ASSET_TAG_KAMINO => {
+            let loader = load_kamino_reserve(&bank.config, venue)?;
+            let r = loader.load()?;
+            check!(!r.is_stale(clock.slot), MarginfiError::ReserveStale);
+            Ok(Some(r.available_amount))
+        }
+        ASSET_TAG_DRIFT => {
+            let loader = load_drift_spot_market(&bank.config, venue)?;
+            let m = loader.load()?;
+            check_drift_market_fresh(&m, clock)?;
+            Ok(Some(m.available_liquidity().ok_or_else(math_error!())?))
+        }
+        ASSET_TAG_JUPLEND => {
+            let (_, reserve) = load_juplend_reserve(&bank.config, venue, token_reserve, clock)?;
+            Ok(Some(
+                reserve.available_liquidity().ok_or_else(math_error!())?,
+            ))
+        }
+        _ => err!(MarginfiError::InvalidOracleSetup),
+    }
+}
+
+/// A whole-token UI amount as raw native units of the mint, the form venue rate models take. Inverse
+/// of the scaling `underlying_of` applies.
+pub fn to_native(mint_decimals: u8, amount: I80F48) -> MarginfiResult<u64> {
+    amount
+        .checked_mul(EXP_10_I80F48[mint_decimals as usize])
+        .ok_or_else(math_error!())?
+        .checked_to_num::<u64>()
+        .ok_or_else(math_error!())
+        .map_err(Into::into)
 }
 
 /// Shortest elapsed slice of an epoch that yields a usable pacing sample.
@@ -454,21 +580,7 @@ fn juplend_supply_apr<'info>(
     extra_native: u64,
     clock: &Clock,
 ) -> MarginfiResult<I80F48> {
-    let tr = token_reserve.ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
-    let loader = load_juplend_lending(bank_config, lending_ai)?;
-    let lending = *loader.load()?;
-    require_keys_eq!(
-        *tr.key,
-        lending.token_reserves_liquidity,
-        MarginfiError::JuplendLendingValidationFailed
-    );
-
-    let reserve = TokenReserve::from_account_data(&tr.try_borrow_data()?)
-        .ok_or(error!(MarginfiError::JuplendLendingValidationFailed))?;
-    check!(
-        !reserve.is_stale(clock.unix_timestamp),
-        MarginfiError::JuplendLendingStale
-    );
+    let (lending, reserve) = load_juplend_reserve(bank_config, lending_ai, token_reserve, clock)?;
     let rate_model = match rewards.rate_model {
         Some(ai) => Some(load_juplend_rate_model(ai)?),
         None => None,
@@ -517,6 +629,31 @@ fn juplend_supply_apr<'info>(
         )
         .ok_or_else(math_error!())?;
     Ok(base.checked_add(rewards_apr).ok_or_else(math_error!())?)
+}
+
+/// The bank's JupLend `Lending` and the fresh `TokenReserve` it references, each bound to the bank.
+fn load_juplend_reserve<'info>(
+    bank_config: &BankConfig,
+    lending_ai: &'info AccountInfo<'info>,
+    token_reserve: Option<&AccountInfo>,
+    clock: &Clock,
+) -> MarginfiResult<(JuplendLending, TokenReserve)> {
+    let tr = token_reserve.ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    let loader = load_juplend_lending(bank_config, lending_ai)?;
+    let lending = *loader.load()?;
+    require_keys_eq!(
+        *tr.key,
+        lending.token_reserves_liquidity,
+        MarginfiError::JuplendLendingValidationFailed
+    );
+
+    let reserve = TokenReserve::from_account_data(&tr.try_borrow_data()?)
+        .ok_or(error!(MarginfiError::JuplendLendingValidationFailed))?;
+    check!(
+        !reserve.is_stale(clock.unix_timestamp),
+        MarginfiError::JuplendLendingStale
+    );
+    Ok((lending, reserve))
 }
 
 /// JupLend's `RateModel` from `ai`, whose address the caller has already bound to the bank's mint.
@@ -697,6 +834,55 @@ mod native_dilution {
     }
 }
 
+/// The venue account is found by the bank's own key for it, in every oracle setup's account order.
+#[cfg(test)]
+mod venue_account {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    /// Accounts with `keys`, as a keeper passes a bank's oracle slice.
+    fn slice(keys: &[Pubkey]) -> &'static [AccountInfo<'static>] {
+        let infos = keys
+            .iter()
+            .map(|key| {
+                let key: &'static Pubkey = Box::leak(Box::new(*key));
+                let lamports: &'static mut u64 = Box::leak(Box::new(0));
+                AccountInfo::new(key, false, false, lamports, &mut [], key, false)
+            })
+            .collect::<Vec<_>>();
+        Box::leak(infos.into_boxed_slice())
+    }
+
+    fn venue_bank(asset_tag: u8, oracle_keys: &[Pubkey]) -> Bank {
+        let mut bank = Bank::zeroed();
+        bank.config.asset_tag = asset_tag;
+        bank.config.oracle_keys[..oracle_keys.len()].copy_from_slice(oracle_keys);
+        bank
+    }
+
+    #[test]
+    fn the_venue_account_is_the_banks_second_oracle_key_wherever_it_sits() {
+        let [feed, venue, pool] = [1u8, 2, 3].map(|n| Pubkey::new_from_array([n; 32]));
+        // Feed then venue: the push, pull and Scope setups.
+        let bank = venue_bank(ASSET_TAG_KAMINO, &[feed, venue]);
+        assert_eq!(venue_ai(&bank, slice(&[feed, venue])).unwrap().key, &venue);
+        // A stake pool or Marinade state after the venue: the LST and mSOL setups.
+        for tag in [ASSET_TAG_KAMINO, ASSET_TAG_JUPLEND] {
+            let bank = venue_bank(tag, &[feed, venue, pool]);
+            let found = venue_ai(&bank, slice(&[feed, venue, pool])).unwrap();
+            assert_eq!(found.key, &venue);
+        }
+        // The venue alone: the fixed-price setups, whose first key is unset.
+        let bank = venue_bank(ASSET_TAG_DRIFT, &[Pubkey::default(), venue]);
+        assert_eq!(venue_ai(&bank, slice(&[venue])).unwrap().key, &venue);
+
+        // A slice without the venue has none, and a native bank never has one.
+        assert!(venue_ai(&bank, slice(&[feed, pool])).is_none());
+        let native = venue_bank(ASSET_TAG_DEFAULT, &[feed]);
+        assert!(venue_ai(&native, slice(&[feed])).is_none());
+    }
+}
+
 /// Pacing samples accepted for converting slot-denominated rates.
 #[cfg(test)]
 mod slot_pacing {
@@ -783,7 +969,31 @@ mod realized_rates {
                 realized_supply_apr(&bank, WINDOW, I80F48::ONE, now).unwrap_err(),
                 MarginfiError::RateHistoryTooShort.into()
             );
+            assert_eq!(
+                realized_borrow_apr(&bank, WINDOW, I80F48::ONE, now).unwrap_err(),
+                MarginfiError::RateHistoryTooShort.into()
+            );
+            assert_eq!(
+                maybe_realized_supply_apr(&bank, WINDOW, I80F48::ONE, now).unwrap(),
+                None
+            );
         }
+    }
+
+    /// A reading old enough whose rate cannot be computed is an error, not a missing measurement.
+    #[test]
+    fn a_reading_that_cannot_be_annualized_errors_and_does_not_read_as_no_history() {
+        let now = 1_700_000_000;
+        let bank = bank_with_reading(i64::from(WINDOW), now);
+        assert_eq!(
+            maybe_realized_supply_apr(&bank, WINDOW, I80F48::from_num(1.0625), now).unwrap(),
+            Some(realized_supply_apr(&bank, WINDOW, I80F48::from_num(1.0625), now).unwrap())
+        );
+        // Growth past what the fixed-point type holds once annualized.
+        assert_eq!(
+            maybe_realized_supply_apr(&bank, WINDOW, I80F48::MAX, now).unwrap_err(),
+            MarginfiError::MathError.into()
+        );
     }
 
     #[test]

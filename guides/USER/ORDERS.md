@@ -129,33 +129,56 @@ A **Borrow Order** borrows on your behalf while a bank's rate has been cheap. It
 borrow once the rate turns expensive. You name the bank, how much you want in total, and the rate
 you are willing to pay. A Keeper fills the order whenever the rate the bank has actually charged
 over your window sits under that level. The order is persistent. It fills a piece at a time, keeps
-count of what is left, and stays open until it has borrowed everything you asked for or you cancel
+count of what is left, and stays open until it has borrowed everything you asked for or you remove
 it. Give it a second, higher level and the same order closes the position once the rate has risen
-over it. The repayment comes from the bank the borrow was parked in.
+over it. The repayment comes from the bank the borrowed funds were deposited into, or from
+collateral the order sells when the funds went to your wallet. An order that deposits what it
+borrows can also open and close on the spread between what the deposit earns and what the borrow
+costs (see "Opening and Closing on a Spread").
+
+Both levels are optional, and an order needs at least one:
+
+- **An open level only.** The order borrows while the rate is low and leaves the borrow open for as
+  long as you like.
+- **Both levels.** The order borrows while the rate is low and repays once it is high, again and
+  again.
+- **A close level only.** The order never borrows. It takes over a borrow your account already has
+  and repays it once the rate is high (see "An Order That Only Closes").
 
 ```
 A user wants to short SOL, but only if the borrow costs under 4% a year.
- * They place a Borrow Order on the SOL bank for 100 SOL, open-below 4%.
+ * They place a wallet borrow order on the SOL bank for 100 SOL, open-below 4%, and will sell
+   the SOL as it arrives.
  * The SOL bank's rate has sat at 6% for days. Nothing happens.
  * Utilization drops and the rate holds at 3% for the user's window. A Keeper fills what fits.
  * If only 40 SOL fits under 4% before the rate would climb back over it, the Keeper fills 40 and
    the order stays open for the other 60.
 
 A looper wants USDC leverage only while it is cheap.
- * They place an order on the USDC bank for 50,000 USDC, open-below 5%, close-above 12%, redeploying
-   into a second USDC bank.
- * The rate holds at 4% for a day: a Keeper borrows, and the USDC lands in the second bank earning.
- * Weeks later the rate spikes and holds at 15%: a Keeper pulls the USDC back out of the second bank
-   and repays the borrow. The order stays, ready to open again when the rate falls.
+ * They place an order on the USDC bank for 50,000 USDC, open-below 5%, close-above 12%, listing two
+   other USDC banks (a reverse order).
+ * The rate holds at 4% for a day: a Keeper borrows, and the USDC lands in whichever of the two
+   pays more, earning.
+ * A week later the other bank has been paying more: a Keeper moves the USDC there.
+ * Weeks later the rate spikes and holds at 15%: a Keeper pulls the USDC back out of the bank it
+   sits in and repays the borrow. The order stays, ready to open again when the rate falls.
+
+A trader borrowed 5,000 USDC by hand against SOL, and wants out if the borrow gets expensive.
+ * They place a wallet borrow order on the USDC bank with close-above 12% and no open level,
+   naming their SOL bank as the collateral to sell and a max slippage of 1%.
+ * The order takes over the 5,000 USDC borrow. No Keeper borrows more for it.
+ * The rate spikes and holds at 15%: a Keeper sells SOL worth what it repays, plus at most 1%,
+   and the borrow is gone. The rest of the SOL stays on the account.
 ```
 
 This is aimed at strict shorts and basis trades that are sensitive to the borrow rate, and at
 loopers who want to hold leverage only while it is cheap enough to be worth it.
 
-Borrow orders work only on banks that charge no origination fee, the one-off fee some banks add to
+Borrow orders open only on banks that charge no origination fee, the one-off fee some banks add to
 your debt on every borrow. An order that opens and closes many times would pay it each time. You
-cannot place an order on a bank that charges one. If a bank turns the fee on after you placed your
-order, the order stops opening until the fee is back to zero. Closing still works.
+cannot place an order with an open level on a bank that charges one. If a bank turns the fee on
+after you placed your order, the order stops opening until the fee is back to zero. Closing still
+works, and an order that only closes can be placed on such a bank.
 
 ### What Counts as the Rate
 
@@ -165,7 +188,8 @@ variable borrow premium on that debt, when the bank charges one. The premium dep
 The bank's rate is measured over your window. The premium is not averaged. It is read as it stands
 at the fill:
 
-- An open counts the premium the finished position will pay. A redeploying fill's deposit is part of your collateral, so it is part of that premium.
+- An open counts the premium the finished position will pay. A fill's deposit is part of your
+  collateral, so it is part of that premium.
 - A close counts the premium your debt is being charged when the close starts.
 
 ```
@@ -174,9 +198,9 @@ The SOL bank has charged 3% over your window, and your collateral carries a 2% p
  * An order with open-below 6% fills, as far as the bank's rate plus 2% stays under 6%.
 ```
 
-A level prices the order's own debt. If you hold other debt that pays a premium, a redeploying
-fill's deposit joins the collateral behind that debt too. A fill whose deposit would raise the
-premium on another debt is refused, whatever its size. A close takes the deposit back out, so those
+A level prices the order's own debt. If you hold other debt that pays a premium, a fill's deposit
+joins the collateral behind that debt too. A fill whose deposit would raise the premium on another
+debt is refused, whatever its size. A close takes the deposit back out, so those
 premiums move back toward what the rest of your collateral pays.
 
 ### Partial Fills
@@ -190,10 +214,10 @@ fill takes everything. If it has a little, the order fills in pieces as room app
 borrow limit, its liquidity, and the destination's deposit limit each count as "nothing more to
 give". A fill they cap is still the full one.
 
-A redeploying fill moves its own premium, because its deposit joins your collateral. The room under
-your level is measured with that counted: the next granule is priced at the premium it would bring.
-When the deposit carries a lower premium than the rest of your collateral, a larger fill costs less
-per token, so a fill may only fit from some size up. It still has to take all that fits.
+A fill that deposits moves its own premium, because its deposit joins your collateral. The room
+under your level is measured with that counted: the next granule is priced at the premium it would
+bring. When the deposit carries a lower premium than the rest of your collateral, a larger fill
+costs less per token, so a fill may only fit from some size up. It still has to take all that fits.
 
 One thing the fill rule does not see is your collateral. A fill your account cannot carry is refused
 by the health check. A smaller fill is not accepted in its place. Size `amount` to what your
@@ -207,40 +231,217 @@ token-sized fill.
 
 ### Where the Money Goes
 
-You choose one of two destinations when you place the order:
+You choose one of three kinds of order when you place it:
 
-- **A bank of your choosing** holding the same asset. The borrowed funds are deposited there in the
-  same transaction, so they earn from the moment they arrive. Borrow USDC from one bank and lend it
-  to another whose rate is higher, or use it as collateral for the next leg of a loop. The
-  destination cannot be the bank you borrowed from, since one balance cannot hold both sides of the
-  same bank. Both banks must be native marginfi banks.
-- **Your wallet.** The funds land in your own token account for the asset (your associated token
-  account, created for you if it does not exist yet). The order has nothing further to do with them.
-  A Keeper cannot direct them anywhere else: a fill that tries is refused before it borrows.
+- **A borrow order** (`PlaceBorrowOrder`) deposits the funds into one bank you name, holding the
+  same asset, and leaves them there. They are deposited in the same transaction, so they earn from
+  the moment they arrive. Borrow USDC from one bank and lend it to another whose rate is higher,
+  or use it as collateral for the next leg of a loop.
+- **A wallet borrow order** (`PlaceWalletBorrowOrder`) sends the funds to your wallet. They land in
+  your own token account for the asset (your associated token account, created for you if it does
+  not exist yet). A Keeper cannot direct them anywhere else: a fill that tries is refused before it
+  borrows. The order never reaches into your wallet again. If you give it a close level, it repays
+  by selling collateral you name (see "Closing a Wallet Order").
+- **A reverse borrow order** (`PlaceReverseBorrowOrder`) lists two to eight banks to deposit
+  into. The first fill must deposit into the one that pays the most. Each bank is priced with the
+  fill already in it, because a deposit lowers the rate a bank pays. A listed bank is left out of
+  that comparison if it cannot take deposits, has no room for the whole fill, is a bank you owe,
+  or would cost you a higher borrow premium than the bank the Keeper picked. Later fills join the
+  same deposit, so the order keeps one balance however many times it fills. While the order holds
+  a deposit, a Keeper moves it to whichever listed bank has come to pay more (see "A Reverse Order
+  Moves Its Deposit"). Once a close has repaid everything the order borrowed, the next open picks
+  again. It also picks again once your account holds nothing in that bank: you withdrew the
+  deposit yourself, or a liquidation seized it.
+
+The bank an order deposits into is its destination bank. It cannot be the bank you
+borrowed from, since one balance cannot hold both sides of the same bank. A destination bank is a
+native marginfi bank, or a Kamino, Drift or JupLend bank. The bank you borrow from is always a
+native one.
+
+### A Reverse Order Moves Its Deposit
+
+Placing a reverse order also places an auto-rebalance order for the same asset, over the same
+banks. An auto-rebalance order lets a Keeper move a deposit to whichever of the banks it lists pays
+the most. The two orders belong together:
+
+- The rebalance order moves only the reverse order's deposit, and only whole. It does nothing
+  before the first fill, and nothing after a close has repaid the whole borrow, until the order
+  opens again. Funds of your own in a listed bank stay where they are.
+- A move follows the auto-rebalance rules. The bank it moves into must pay more than the bank it
+  leaves by `min_improvement` (5% by default), now and over the rebalance window, and moves are
+  spaced by `rebalance_cooldown_seconds` (24 hours by default). You set both when you place the
+  reverse order and can change them later with `UpdateRebalanceOrder`.
+- After a move the reverse order deposits into, and repays from, the bank the deposit moved to.
+- You hold one rebalance order per asset. So you can place one reverse order per asset, and none
+  while you already hold a rebalance order for that asset.
+- The banks are the reverse order's to choose. `UpdateBorrowOrder` takes a new list of two to
+  eight banks, which must keep the bank holding the deposit. Both lists change together.
+- Cancelling or closing the reverse order closes the rebalance order with it. It cannot be closed
+  on its own. Its `min_improvement` and cooldown stay yours to change.
+
+```
+A reverse order borrowed 50,000 USDC and deposited it into bank A, which paid 6%.
+ * Bank B, also listed, has paid 13% over the last day and still pays over 11% with 50,000 more in.
+ * 13% is more than 6% + 5%, so a Keeper moves the whole 50,000 from A to B.
+ * The order now holds its deposit in B. Its next fill deposits into B. Its close repays from B.
+```
 
 ### Closing Again
 
 Give the order a `close_above_apr` higher than its open level and it gains a close side. A Keeper
 may close once the rate the bank has realized over your window has risen over that level, and the
-rate right now is still over it. The close withdraws from the destination bank and repays the borrow
-with it, in one transaction. A close must repay all the destination can cover. That is the whole
-debt when the deposit covers it. Otherwise it is everything the deposit holds or the destination
-bank can pay out at the time, to within a granule (all of it once less than a granule is left). A
-close can only repay what the order itself borrowed, interest included, never debt you took on the
-same bank yourself. A Keeper can never take more out of the destination bank than it pays. Whatever
-is repaid comes off the order's count in proportion. A fully closed order is back to its original
-amount and opens again when the rate falls. If you repay some of the borrow yourself, a close still
-clears the rest and leaves the order empty.
+rate right now is still over it. The close of an order that deposits withdraws from the destination
+bank and repays the borrow with it, in one transaction. A close must repay all the destination can
+cover. That is the whole debt when the deposit covers it. Otherwise it is everything the deposit
+holds or the destination bank can pay out at the time, to within a granule (all of it once less
+than a granule is left). A close can only repay what the order holds, interest included: what its
+own fills borrowed, or the borrow it took over. A Keeper can never take more out of the destination
+bank than it pays. Whatever is repaid comes off the order's count in proportion. A fully closed
+order is back to its original amount and opens again when the rate falls, if it has an open level.
+If you repay some of the borrow yourself, a close still clears the rest and leaves the order empty.
+A Kamino, Drift or JupLend bank pays out of the venue's own liquidity: what the venue holds less
+what it has lent out. A close repays what that can cover. A venue also has withdrawal limits of its
+own, which the close does not read. While one of those stops the withdrawal, the close does not go
+through.
 
-The close side needs somewhere to repay from, so it requires a destination bank. A wallet order has
-handed its funds over and cannot be closed by a Keeper. Setting the close level to zero removes the
-close side. The order counts what its own fills borrowed. Repaying some of that yourself does not
-shrink the count. Update or cancel the order if you no longer want a Keeper closing the rest.
+Setting the close level and the close spread to zero removes the close side. The order counts the
+borrow it holds. Repaying some of that yourself does not shrink the count. Update or close the
+order if you no longer want a Keeper closing the rest.
 
-An auto-rebalance does not move a balance a borrow order uses. A close therefore finds the deposit
-in the destination bank you chose. An order tags the balances it finds when it is placed, and again
-at every fill that opens. They stay held until their Order tag is cleared, with
-`SetKeeperCloseFlags` or by emptying the balance, including after the order is cancelled.
+An auto-rebalance does not move the deposit of an order with one destination bank. A close
+therefore finds it there. Once an order holds a borrow, its balance in the borrow bank is tagged,
+and with it that deposit, or the collateral a wallet order sells. A tagged balance stays held
+until its Order tag is cleared, with `SetKeeperCloseFlags` or by emptying the balance, including
+after the order is gone. A reverse order's deposit carries no such tag: its own rebalance order
+moves it, and the order follows.
+
+### Closing a Wallet Order
+
+A wallet order has no deposit to repay from, and it never takes funds back out of your wallet. Its
+close sells collateral instead. With the close level you name one bank you hold a deposit in, the
+collateral bank, and a `max_slippage`. A close then runs like this:
+
+1. The Keeper withdraws some of that deposit.
+2. The Keeper swaps it, in the same transaction or with funds of its own, and repays the borrow.
+3. The program checks what the Keeper took against what it paid, at oracle prices:
+
+```
+worth of the collateral taken <= worth of the debt repaid * (1 + max_slippage)
+```
+
+The collateral is valued at the high end of its oracle price band and the debt at the low end, so
+a doubtful price counts against the Keeper, never against you. The collateral bank is a native
+marginfi bank, a staked collateral bank, or a Kamino, Drift or JupLend bank.
+
+```
+You hold 100 SOL, an order borrowed 5,000 USDC to your wallet, and max_slippage is 1%.
+SOL is $150 and USDC is $1.
+ * The rate holds over your close level. A Keeper repays the 5,000 USDC.
+ * It may take SOL worth at most 5,000 * 1.01 = $5,050, which is 33.67 SOL.
+ * One lamport more and the close is refused. You keep at least 66.33 SOL.
+```
+
+A close must repay all the collateral can cover, to within a granule, the same as any close. When
+the deposit is worth less than the debt, that is the whole deposit sold at your max slippage:
+
+```
+Your collateral bank holds $1,000 and the order owes 1,200 USDC, with max_slippage 1%.
+ * The whole deposit covers 1,000 / 1.01 = 990.09 USDC. A close repays at least that, less a
+   granule, and the order keeps the rest of the debt with nothing left to sell.
+```
+
+A sale trades at oracle prices, so it is refused while either bank's price sits past its circuit
+breaker. The collateral leaves the protocol, so the withdrawal counts against the collateral bank's
+outflow limits like any withdrawal. A sale that would leave your account under its maintenance
+health is refused.
+
+Set `max_slippage` to what a swap of your size really costs, and pay the Keeper with the tip. Too
+tight and no Keeper can close. Too loose and you give the difference away on every close. It also
+invites a Keeper to bring a close about: someone who borrows enough from the bank to hold its rate
+over your close level for your whole window makes the close due, and collects the slippage. That
+costs them a window of interest, so it only pays when your order is large and its slippage loose.
+
+```
+A 1,000,000 USDC order with max_slippage 1%, on a swap that really costs 0.2%.
+ * A close leaves the Keeper 0.8%, or $8,000.
+ * Holding a $20M bank over a 12% close level for a day costs about $2,600 in interest.
+ * With max_slippage 0.25% the same close leaves $500, and nobody pays $2,600 for it.
+```
+
+### An Order That Only Closes
+
+An order with no open level and no open spread never borrows. When you place it, it takes over the
+borrow your account already has in that bank, up to the `amount` you give, and that becomes what
+it holds. From then on a Keeper only watches its close triggers.
+
+- **A borrow order** takes over the debt and repays from a deposit you already hold in its bank.
+- **A wallet order** takes over the debt and sells the collateral bank's deposit to repay it.
+- **A reverse order** takes over the debt and the deposit in the first bank it lists that you hold
+  one in. Its rebalance order moves that deposit from the start.
+
+```
+You owe 5,000 USDC and place an order on that bank with amount 3,000 and only a close level.
+ * The order holds 3,000 of the debt. A close repays up to that, interest included.
+ * The other 2,000 stays yours to manage.
+Give an amount of 5,000 or more and it takes over all of it.
+```
+
+There has to be something to take over: a borrow in the bank, and for an order that deposits, a
+deposit to repay from. Once a close has repaid everything, the order holds nothing and does nothing
+more. Cancel it to get your rent back. A borrow you take after placing the order is not added to
+it.
+
+### Opening and Closing on a Spread
+
+An order that deposits can also act on what the position earns. The spread is what the deposit
+is paid, less what the borrow costs:
+
+```
+spread = supply rate of the bank the borrowed funds are deposited into
+         - (borrow rate of the bank borrowed from + your variable borrow premium)
+```
+
+- `open_above_spread` opens the order while the spread is over it.
+- `close_below_spread` closes the position once the spread has fallen under it.
+
+Each is one more trigger beside the level on its side. The order opens when the borrow costs less
+than `open_below_apr` or when the spread is over `open_above_spread`, whichever happens first. It
+closes when the borrow costs more than `close_above_apr` or when the spread is under
+`close_below_spread`, whichever happens first. Set a level, a spread, or both, on either side. An
+order needs at least one trigger. Zero means "not set", and `close_below_spread` has to be under
+`open_above_spread`. A wallet order makes no deposit, so it has no spread.
+
+Like a level, a spread is judged twice. The rates both banks realized over your window have to
+clear it, and so do the rates the fill leaves behind: borrowing raises the rate you pay and the
+deposit lowers the rate you are paid, so a fill narrows its own spread. A fill takes all that fits
+and no more, as with a level. A destination bank whose history does not yet reach back a window
+has no realized rate, and the spread does not act until it does.
+
+```
+You borrow USDC from bank A and park it in bank B, with open_above_spread 2% and
+close_below_spread 0.5%. Your premium on USDC debt is 1%.
+ * A has charged 3% and B has paid 5%. The spread is 5% - (3% + 1%) = 1%. Nothing happens.
+ * B comes to pay 8% and holds it for your window. The spread is 8% - 4% = 4%, over 2%.
+   A Keeper fills as much as keeps the spread over 2% once the fill is in both banks.
+ * Later A charges 7%. The spread is 8% - (7% + 1%) = 0%, under 0.5%. A Keeper closes.
+```
+
+An order can open on one kind of trigger and close on the other: a level to open and a spread to
+close, or the other way round. Both could then be met at the same moment. An order never opens
+while one of its close triggers is met. Both readings count, the rates realized over your window
+and the rates the fill leaves behind. If either one is over `close_above_apr`, or leaves a spread
+under `close_below_spread`, the open is refused. A fill that would push the rates into a close
+trigger takes less instead: all that still fits, and no more.
+
+```
+You park USDC from bank A in bank B, with open_below_apr 5% and close_below_spread 1%. You pay
+no premium.
+ * A charges 3% and B pays 3.5%. The borrow costs less than 5%, but the spread is
+   3.5% - 3% = 0.5%, under 1%. The order stays shut: a position opened here would meet its own
+   close at once.
+ * B comes to pay 6% and holds it for your window. The spread is 6% - 3% = 3%.
+   A Keeper fills as much as leaves the spread at 1% or more once the fill is in both banks.
+```
 
 ### What a Keeper Can and Cannot Do
 
@@ -248,25 +449,33 @@ While a fill is running, the Keeper holds borrow authority on your account (with
 authority for a close). That authority is fenced in on every side:
 
 - The only instructions allowed in the transaction are the fill's start and end and its two legs. An
-  open's legs are a borrow from the order's bank and, for a redeploying order, a deposit into the
-  destination bank. A close's legs are a withdraw from the destination bank and a repay on the
-  order's bank.
+  open's legs are a borrow from the order's bank and, for an order that deposits, a deposit into
+  the destination bank. A close's legs are a withdraw from the destination bank, or from a wallet
+  order's collateral bank, and a repay on the order's bank. A bank on Kamino, Drift or JupLend
+  uses that venue's own deposit or withdraw instruction, and the venue's refresh instructions may
+  run beside it. A close that sells collateral may also carry a swap on Jupiter, Titan or DFlow.
+  Nothing else may.
 - Every other balance on your account is proven untouched before the fill is accepted.
-- An open is proven to have left the rate under your level with no more than a granule to spare. A
-  redeploying fill is proven to have deposited all it borrowed.
-- A close's repayment is proven to cover what the destination could pay and to stay within what the
-  order owes. Its withdrawal is proven to stay within what it paid.
+- An open is proven to have left the rate under your level, or the spread over yours, with no more
+  than a granule to spare, and to have left neither close trigger met. A fill that deposits is
+  proven to have deposited all it borrowed, counted in the asset's own units whatever units the
+  venue keeps.
+- A close's repayment is proven to cover what the destination or the collateral could pay and to
+  stay within what the order owes. A withdrawal from the destination is proven to stay within what
+  the Keeper paid. A sale of collateral is proven to stay within the worth of what the Keeper
+  paid plus your `max_slippage`.
 
 On a bank charging a variable borrow premium, the premium a repayment settles counts as paid.
 
-Your account's health is checked once, over the finished position. For a redeploying order, the
+Your account's health is checked once, over the finished position. For an order that deposits, the
 deposit counts as collateral for the borrow that funded it. That is what lets a loop lever up in a
 single fill. A close only shrinks the position, so it is held to the maintenance requirement rather
 than the initial one.
 
-A fill that moves funds from one marginfi bank to another (a redeploying open, any close) does not
-count against either bank's outflow limits. Nothing leaves the protocol, the same as with an
-auto-rebalance. A wallet open is a real outflow and counts like any borrow.
+A fill that moves funds from one marginfi bank to another of the same asset (an open that
+deposits, and its close) does not count against either bank's outflow limits. Nothing leaves the
+protocol, the same as with an auto-rebalance. A wallet open is a real outflow and counts like any
+borrow, and so does the collateral a wallet order's close sells.
 
 ### Paying the Keeper
 
@@ -275,7 +484,9 @@ also pays the Keeper the order's `keeper_tip`, in lamports, from your account's 
 the pool auto-rebalance orders use; top it up with `TopUpRebalanceFeePool`. The tip scales with how
 much of the order's amount the fill moved: a fill of half the order earns half the tip. A pool that
 runs short pays what it has. A tip of zero is allowed, but an order that pays nothing depends on
-someone running a Keeper for free.
+someone running a Keeper for free. A reverse order's tip is also what a Keeper earns for moving its
+whole deposit. That tip is held back and paid only if the move turns out to have earned more, as
+for any auto-rebalance.
 
 One residual risk is accepted, the same one auto-rebalance accepts. A Keeper who is also a lender in
 the bank can lower its rate with a deposit just before the fill and withdraw it just after. The
@@ -292,25 +503,43 @@ exactly what the order sees. Nobody can reset or shorten that measurement, and t
 keep alive. Placing the order takes a reading of its own. The order can therefore fire one window
 after placement at the latest, sooner on a bank that already has the history.
 
-### Modifying and Cancelling
+### Modifying, Cancelling and Closing
 
 Because the order persists, it can be changed in place. `UpdateBorrowOrder` adjusts the amount,
-either level, the window, the cooldown, or the tip. Two rules apply: the new amount cannot be below
-what has already been borrowed, and every value has to stay inside the ranges above.
-`CancelBorrowOrder` removes it and returns your rent. Neither touches anything already borrowed.
+either level, either spread, the window, the cooldown, the tip, or a wallet order's max slippage.
+It also replaces the banks the order names: pass the new ones with the update.
+
+- A borrow order names one bank. It can take another while it holds no deposit there, for example
+  when its bank stops taking deposits before the order has filled.
+- A reverse order names two to eight. The new list must keep the bank holding the deposit.
+- A wallet order names its collateral bank, which must be a bank you hold a deposit in.
+
+Two rules apply to any update: the new amount cannot be below what the order already holds, and
+every value has to stay inside the ranges above.
+
+There are two ways to remove an order, and both return your rent:
+
+- `CancelBorrowOrder` removes an order that holds no borrow: one that has not filled yet, or whose
+  borrow has been repaid in full.
+- `CloseBorrowOrder` removes an order whatever it holds. Your account keeps everything as it is:
+  the borrow, your collateral, and the deposit in the bank it sits in. Nothing repays the borrow
+  for you afterwards, and nothing moves a reverse order's deposit any more.
+
+Both remove a reverse order's rebalance order with it. The Order tags on the balances stay until
+you clear them (see "Closing Again"). To stop new borrows but keep the close side working, do not
+remove the order: update its amount down to what it already holds.
 
 ### Knowing When a Keeper Acted
 
 Every open emits an event carrying how much was borrowed, how much remains, the rate that justified
 the fill, the rate it left behind, and the premium counted on top of both. Every close emits how
-much was repaid, what the order still holds, the rate that justified it, and the premium counted on
-top. Front ends read these to tell you a Keeper opened or closed part of your position, the same way
-a Trigger notifies you of an exit.
+much was repaid, the bank it was repaid from, what the order still holds, the rate that justified
+it, and the premium counted on top. Front ends read these to tell you a Keeper opened or closed
+part of your position, the same way a Trigger notifies you of an exit.
 
 ### What Is Not Here Yet
 
-Redeploying into Kamino, Drift or JupLend banks, and turning a filled borrow into a Stop Loss or
-Take Profit, are to come.
+Turning a filled borrow into a Stop Loss or Take Profit is to come.
 
 ## Using Orders With Multiple Positions
 
@@ -375,8 +604,10 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   in production. Note that the Keeper must have enough SOL to pay rent to open this account, even
   though it's returned at the end of the tx.
 - `BorrowOrder` - a persistent borrow order for one (account, bank) pair: the amount, what
-  has filled so far and the debt shares it holds, the open and close levels, the window, the
-  cooldown, the keeper tip and the destination.
+  has filled so far and the debt shares it holds, the open and close levels and spreads, the
+  window, the cooldown, the keeper tip, the banks it may deposit into, the one holding its
+  deposit, a reverse order's rebalance order, and a wallet order's collateral bank and max
+  slippage.
 - `BorrowOrderRecord` - the borrow-order fill's ephemeral counterpart to `ExecuteOrderRecord`: opened
   at `StartBorrowOrderOpen` / `StartBorrowOrderClose`, closed at the matching end, never present
   between transactions.
@@ -397,28 +628,57 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   typically use `CloseOrder` instead.
 - `KeeperCloseOrder` (Keeper) - Close an Order when either original balance no longer has its order
   tag, including when its balance was closed or its tag was cleared.
-- `PlaceBorrowOrder` (user) - Place a borrow order on a bank, with an optional same-mint
-  destination bank, an optional close level (which requires the destination) and a keeper tip.
-  Charges the flat order-init fee and takes a rate reading of the bank. Refuses a bank that charges
-  an origination fee.
-- `UpdateBorrowOrder` (user) - Change a live order's amount, levels, window, cooldown or tip.
-- `CancelBorrowOrder` (user) - Cancel a borrow order and reclaim rent.
-- `StartBorrowOrderOpen` (Keeper) - Begin an open. Refuses a bank that charges an origination fee.
-  Checks the bank's realized rate against the open level (`EndBorrowOrderOpen` adds the premium),
-  then grants the Keeper borrow authority for the transaction. Must be followed by the ordinary
-  `LendingAccountBorrow` (and `LendingAccountDeposit` when redeploying).
-- `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the bank's realized rate plus the premium
-  the finished position pays sits under the level. Proves the borrow was at least a granule and left
-  the rate, premium included, under the level with no more than a granule to spare, or exhausted the
-  order, the bank's liquidity or a bank limit. The spare granule is priced at the premium it would
-  bring. Also proves that a redeploying order deposited what was borrowed, that the deposit raised
-  the premium on no other debt, that no other balance changed, and that the account is healthy over
-  the finished position. Records the fill and pays the tip.
+- `PlaceBorrowOrder` (user) - Place a borrow order on a bank that deposits what it borrows into
+  the one same-mint bank passed as a remaining account, with a keeper tip. Charges the flat
+  order-init fee and takes a rate reading of the bank. The open and close levels and the open and
+  close spreads are all optional, and one trigger is required. With no open trigger it takes over
+  the account's borrow in the bank, and the account must already hold a deposit in the bank it
+  names. An order with an open trigger refuses a bank that charges an origination fee.
+- `PlaceWalletBorrowOrder` (user) - The same, for an order that pays what it borrows to the
+  wallet. It has no spreads. With a close level it takes the collateral bank as its one remaining
+  account, and a max slippage.
+- `PlaceReverseBorrowOrder` (user) - The same, for an order that lists two to eight same-mint banks,
+  passed as remaining accounts, and deposits into the best paying one. Also places the account's
+  rebalance order for the asset over those banks, with its `min_improvement` and cooldown.
+- `UpdateBorrowOrder` (user) - Change a live order's amount, levels, spreads, window, cooldown, tip
+  or max slippage. Remaining accounts, when passed, replace the banks the order names: its
+  destination banks, or a wallet order's collateral bank. A reverse order passes its rebalance
+  order, which takes the new tip and banks.
+- `CancelBorrowOrder` (user) - Remove a borrow order that holds no borrow and reclaim rent. A
+  reverse order passes its rebalance order, which closes with it.
+- `CloseBorrowOrder` (user) - Remove a borrow order whatever it holds and reclaim rent. The
+  account's balances stay as they are. Takes the same accounts as `CancelBorrowOrder`.
+- `StartBorrowOrderOpen` (Keeper) - Begin an open. Refuses an order with no open trigger, and a
+  bank that charges an origination fee. Checks the bank's realized rate against the open level
+  unless the order has an open spread (`EndBorrowOrderOpen` adds the premium and judges the
+  spread), then grants the Keeper borrow authority for the transaction. A fill that deposits
+  names the bank it deposits into as `asset_bank`: the bank holding the order's deposit, or any
+  listed bank while the account holds nothing there. Must be followed by the ordinary
+  `LendingAccountBorrow`, and when it deposits by the destination's own deposit instruction
+  (`LendingAccountDeposit`, `KaminoDeposit`, `DriftDeposit` or `JuplendDeposit`).
+- `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the rates the banks realized over the window
+  clear the open level or the open spread, premium included, and meet no close trigger. Proves the
+  borrow was at least a granule and left the rates clearing the same open trigger and no close
+  trigger, with no more than a granule to spare, or exhausted the order, the bank's liquidity or a
+  bank limit. The spare granule is priced at the premium it would bring. Also proves that an order
+  with a destination bank deposited what was borrowed, that the deposit raised the premium on no
+  other debt, that no other balance changed, and that the account is healthy over the finished
+  position. A reverse order's fill that picks the destination bank also proves no other listed
+  bank would pay the deposit more. The banks it prices lead the remaining accounts, ahead of the
+  health accounts. Records the fill and pays the tip.
 - `StartBorrowOrderClose` (Keeper) - Begin a close. Checks the bank's realized and current rates,
-  each plus the premium the debt pays, against the close level and that the order holds debt, then
-  grants the Keeper withdraw and repay authority for the transaction. Must be followed by
-  `LendingAccountWithdraw` from the destination bank and `LendingAccountRepay` on the order's bank.
+  each plus the premium the debt pays, against the close level, or the spread both leave against
+  the close spread, and that the order holds debt. Then grants the Keeper withdraw and repay
+  authority for the transaction. `asset_bank` is the bank the close withdraws from: the one
+  holding the order's deposit, or a wallet order's collateral bank. Must be followed by that
+  bank's own withdraw instruction and `LendingAccountRepay` on the order's bank. A wallet order's
+  close passes the account's health accounts, which the price breaker reads, and may carry a
+  Jupiter, Titan or DFlow swap.
 - `EndBorrowOrderClose` (Keeper) - Must be last. Proves the repayment covered what the destination
-  held and could pay out (less a granule) and stayed within what the order owes. Also proves that
-  the withdrawal stayed within what was paid (premium settled included), that no other balance
-  changed, and that the account meets maintenance health. Records the repayment and pays the tip.
+  or the collateral held and could pay out (less a granule) and stayed within what the order
+  owes. Proves that a withdrawal from the destination stayed within what was paid (premium settled
+  included), or that a sale of collateral took no more than the worth of what was paid plus the
+  order's max slippage, pricing the collateral high and the debt low. Also proves that no other
+  balance changed and that the account meets maintenance health. A wallet order's close prices the
+  collateral bank and then the borrow bank, ahead of the health accounts. Records the repayment
+  and pays the tip.

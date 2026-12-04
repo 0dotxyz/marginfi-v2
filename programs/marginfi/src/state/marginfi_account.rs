@@ -2189,29 +2189,25 @@ impl LendingAccountImpl for LendingAccount {
     /// Gives the active balance in each of `banks` a tag if it has none, reserving them in the
     /// order of `banks`, and sets `tag_type` on each when one is given.
     fn tag_balances(&mut self, banks: &[Pubkey], tag_type: Option<OrderTagType>) {
-        let index_of = |balances: &[Balance], bank: &Pubkey| {
-            balances
-                .iter()
-                .position(|b| b.is_active() && b.bank_pk == *bank)
-        };
-        let untagged = |balances: &[Balance], bank: &Pubkey| {
-            index_of(balances, bank).filter(|&index| balances[index].tag == 0)
+        let untagged = |account: &LendingAccount, bank: &Pubkey| {
+            let index = account.position_of(bank);
+            index.filter(|&index| account.balances[index].tag == 0)
         };
         let count = banks
             .iter()
-            .filter(|bank| untagged(&self.balances, bank).is_some())
+            .filter(|bank| untagged(self, bank).is_some())
             .count();
         if count > 0 {
             let mut tags = self.reserve_n_tags(count).into_iter();
             for bank in banks {
-                if let Some(index) = untagged(&self.balances, bank) {
+                if let Some(index) = untagged(self, bank) {
                     self.balances[index].tag = tags.next().unwrap_or_default();
                 }
             }
         }
         if let Some(tag_type) = tag_type {
             for bank in banks {
-                if let Some(index) = index_of(&self.balances, bank) {
+                if let Some(index) = self.position_of(bank) {
                     self.balances[index].tag_type = tag_type as u8;
                 }
             }

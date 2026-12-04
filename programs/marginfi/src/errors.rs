@@ -543,6 +543,10 @@ pub enum MarginfiError {
     RebalanceRaisesPremium, // 6723
     #[msg("Rebalance across premium tags needs every bank the account owes")]
     RebalanceLiabilityBankMissing, // 6724
+    #[msg("Rebalance order is held by a reverse borrow order, which edits and closes it")]
+    RebalanceHeldByReverseOrder, // 6725
+    #[msg("Rebalance for a reverse borrow order moves only that order's deposit, whole")]
+    RebalanceNotReverseDeposit, // 6726
     // ************** END AUTO-REBALANCE ERRORS
     // ************** BEGIN SCOPE ERRORS (starting at 6800)
     #[msg("Scope oracle account is not owned by the Scope program or is malformed")]
@@ -569,13 +573,13 @@ pub enum MarginfiError {
     BorrowOrderInvalidConfig = 1000, // 7000
     #[msg("Fill exceeds what the order has left to borrow, or a close what it owes")]
     BorrowOrderExceedsRemaining, // 7001
-    #[msg("Realized borrow rate is not under the order's open level")]
+    #[msg("Realized rates clear no open trigger of the order, or meet one of its close triggers")]
     BorrowOrderRateNotLowEnough, // 7002
-    #[msg("Fill would push the borrow rate past the order's open level")]
+    #[msg("Fill would leave rates that clear no open trigger, or meet a close trigger")]
     BorrowOrderFillOvershoots, // 7003
     #[msg("Borrow order cooldown has not elapsed")]
     BorrowOrderCooldown, // 7004
-    #[msg("Borrow order has no close side: it needs a close level and a destination bank")]
+    #[msg("Borrow order close side needs a close trigger, and a destination or collateral bank")]
     BorrowOrderNoCloseSide, // 7005
     #[msg("Borrow order sandwich must contain exactly one start and one end instruction")]
     BorrowOrderMalformedSandwich, // 7006
@@ -583,21 +587,21 @@ pub enum MarginfiError {
     BorrowOrderForeignAccountLeg, // 7007
     #[msg("Borrow order fill did not move the amount it was authorized to")]
     BorrowOrderFillMismatch, // 7008
-    #[msg("Borrow orders support native banks only, as borrow and destination")]
+    #[msg("Borrow orders borrow from native banks, deposit into native, Kamino, Drift or JupLend banks, and sell from those or staked banks")]
     BorrowOrderUnsupportedBank, // 7009
-    #[msg("Borrow order legs may only act on the order's borrow and destination banks")]
+    #[msg("Borrow order legs may only act on the order's borrow bank, and its destination or collateral bank")]
     BorrowOrderLegBankMismatch, // 7010
     #[msg("Borrow order wallet fills must deliver to the authority's token account")]
     BorrowOrderWrongDestination, // 7011
     #[msg("Borrow order fill touched a balance outside the order's banks")]
     BorrowOrderUntrackedBalance, // 7012
-    #[msg("Realized borrow rate has not risen over the order's close level")]
+    #[msg("Rates are neither over the order's close level nor under its close spread")]
     BorrowOrderRateNotHighEnough, // 7013
     #[msg("Borrow order holds no debt to close")]
     BorrowOrderNothingToClose, // 7014
-    #[msg("Fill leaves more than a granule of room under the order's level")]
+    #[msg("Fill leaves room for another granule within the order's triggers")]
     BorrowOrderFillNotMaximal, // 7015
-    #[msg("Close repaid less than the destination bank could cover")]
+    #[msg("Close repaid less than the order's deposit or collateral could cover")]
     BorrowOrderCloseIncomplete, // 7016
     #[msg("Fill moved less than a granule of the order")]
     BorrowOrderFillBelowGranule, // 7017
@@ -605,7 +609,21 @@ pub enum MarginfiError {
     BorrowOrderRaisesPremium, // 7018
     #[msg("Borrow orders do not open on a bank that charges an origination fee")]
     BorrowOrderOriginationFee, // 7019
-                               // ************** END BORROW ORDER ERRORS
+    #[msg("Fill deposits into a bank that another listed bank would out-pay")]
+    BorrowOrderNotBestDestination, // 7020
+    #[msg("Fill that picks a destination needs every bank the order lists")]
+    BorrowOrderDestinationBankMissing, // 7021
+    #[msg("A reverse order, and no other, takes the rebalance order it was placed with")]
+    BorrowOrderRebalanceOrderMismatch, // 7022
+    #[msg("Borrow order has no open trigger, so it never borrows")]
+    BorrowOrderNoOpenSide, // 7023
+    #[msg("Borrow order holds a borrow: close it, a cancel takes an unfilled order")]
+    BorrowOrderHoldsBorrow, // 7024
+    #[msg("Account holds no deposit in the order's collateral bank")]
+    BorrowOrderNoCollateral, // 7025
+    #[msg("Close sold more collateral than its payment allows at the order's max slippage")]
+    BorrowOrderExcessCollateral, // 7026
+                                 // ************** END BORROW ORDER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -888,6 +906,8 @@ impl From<u32> for MarginfiError {
             6722 => MarginfiError::RebalanceBorrowTaggedBalance,
             6723 => MarginfiError::RebalanceRaisesPremium,
             6724 => MarginfiError::RebalanceLiabilityBankMissing,
+            6725 => MarginfiError::RebalanceHeldByReverseOrder,
+            6726 => MarginfiError::RebalanceNotReverseDeposit,
 
             // Premium-specific errors (starting at 6610)
             6610 => MarginfiError::PremiumEntryInvalid,
@@ -930,6 +950,13 @@ impl From<u32> for MarginfiError {
             7017 => MarginfiError::BorrowOrderFillBelowGranule,
             7018 => MarginfiError::BorrowOrderRaisesPremium,
             7019 => MarginfiError::BorrowOrderOriginationFee,
+            7020 => MarginfiError::BorrowOrderNotBestDestination,
+            7021 => MarginfiError::BorrowOrderDestinationBankMissing,
+            7022 => MarginfiError::BorrowOrderRebalanceOrderMismatch,
+            7023 => MarginfiError::BorrowOrderNoOpenSide,
+            7024 => MarginfiError::BorrowOrderHoldsBorrow,
+            7025 => MarginfiError::BorrowOrderNoCollateral,
+            7026 => MarginfiError::BorrowOrderExcessCollateral,
 
             _ => MarginfiError::InternalLogicError,
         }

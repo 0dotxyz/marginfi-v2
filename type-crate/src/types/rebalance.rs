@@ -62,7 +62,10 @@ pub struct RebalanceOrder {
     pub bump: u8,
     /// Number of populated entries in `allowed_banks` (2..=MAX_ALLOWED_BANKS).
     pub allowed_bank_count: u8,
-    pub _pad0: [u8; 6],
+    /// Bit 0 (`REVERSE`) - a reverse borrow order holds this order: it moves only that order's
+    /// deposit, and the borrow order edits its banks and tip and closes it.
+    pub flags: u8,
+    pub _pad0: [u8; 5],
     /// Lamport tip a keeper earns for relocating the order's full target, paid proportionally to the
     /// tokens actually moved and drawn from the account's rebalance fee pool. 0 = no tip.
     pub keeper_tip: u64,
@@ -71,6 +74,12 @@ pub struct RebalanceOrder {
 impl RebalanceOrder {
     pub const LEN: usize = core::mem::size_of::<RebalanceOrder>();
     pub const DISCRIMINATOR: [u8; 8] = discriminators::REBALANCE_ORDER;
+    /// `flags`: a reverse borrow order holds this order.
+    pub const REVERSE: u8 = 1 << 0;
+
+    pub fn is_reverse(&self) -> bool {
+        self.flags & Self::REVERSE != 0
+    }
 }
 
 // A bank referenced by a rebalance execution, with the user's underlying-token amount and order

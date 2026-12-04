@@ -74,7 +74,7 @@ impl RebalanceBankMeta {
         }
     }
 
-    fn append_to(&self, accounts: &mut Vec<AccountMeta>) {
+    pub fn append_to(&self, accounts: &mut Vec<AccountMeta>) {
         accounts.push(AccountMeta::new(self.bank, false));
         if let Some(tr) = self.token_reserve {
             accounts.push(AccountMeta::new_readonly(tr, false));
@@ -1327,6 +1327,7 @@ impl MarginfiAccountFixture {
             emptied,
             vec![],
             rebalance_order,
+            None,
             rebalance_record,
             executor,
         )
@@ -1334,13 +1335,15 @@ impl MarginfiAccountFixture {
     }
 
     /// [`Self::make_rebalance_end_ix`], plus `extra_observed` banks forced into the health
-    /// observation set, which is otherwise derived from the account's state at build time.
+    /// observation set and the reverse `borrow_order` holding the rebalance order, if one does.
+    #[allow(clippy::too_many_arguments)]
     pub async fn make_rebalance_end_ix_observing(
         &self,
         ref_banks: Vec<RebalanceBankMeta>,
         emptied: Vec<Pubkey>,
         extra_observed: Vec<Pubkey>,
         rebalance_order: Pubkey,
+        borrow_order: Option<Pubkey>,
         rebalance_record: Pubkey,
         executor: Pubkey,
     ) -> Instruction {
@@ -1349,6 +1352,7 @@ impl MarginfiAccountFixture {
             group,
             marginfi_account: self.key,
             rebalance_order,
+            borrow_order,
             rebalance_record,
             executor,
             fee_pool: self.rebalance_fee_pool_pda(),
@@ -2648,32 +2652,261 @@ impl MarginfiAccountFixture {
         .0
     }
 
-    /// The authority-signed `place_borrow_order` ix on `bank`. `destination_bank` is `None` for an
-    /// order that pays the wallet.
+    /// This account's rebalance order PDA for `mint`.
+    pub fn rebalance_order_pda(&self, mint: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[
+                marginfi_type_crate::constants::REBALANCE_ORDER_SEED.as_bytes(),
+                self.key.as_ref(),
+                mint.as_ref(),
+            ],
+            &marginfi::ID,
+        )
+        .0
+    }
+
+    fn place_borrow_order_metas(
+        &self,
+        group_f: &MarginfiGroupFixture,
+        bank: Pubkey,
+    ) -> Vec<AccountMeta> {
+        let payer = self.ctx.borrow().payer.pubkey();
+        marginfi::accounts::PlaceBorrowOrder {
+            group: group_f.key,
+            marginfi_account: self.key,
+            authority: payer,
+            bank,
+            borrow_order: self.borrow_order_pda(bank),
+            fee_state: group_f.fee_state,
+            global_fee_wallet: group_f.fee_wallet,
+            fee_payer: payer,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(Some(true))
+    }
+
+    /// The authority-signed `place_borrow_order` ix on `bank`, which deposits into
+    /// `destination`.
     pub fn make_place_borrow_order_ix(
         &self,
         group_f: &MarginfiGroupFixture,
         bank: Pubkey,
-        destination_bank: Option<Pubkey>,
+        destination: Pubkey,
         args: marginfi::instruction::MarginfiAccountPlaceBorrowOrder,
     ) -> Instruction {
-        let payer = self.ctx.borrow().payer.pubkey();
+        let mut accounts = self.place_borrow_order_metas(group_f, bank);
+        accounts.push(AccountMeta::new_readonly(destination, false));
         Instruction {
             program_id: marginfi::ID,
-            accounts: marginfi::accounts::PlaceBorrowOrder {
-                group: group_f.key,
-                marginfi_account: self.key,
-                authority: payer,
-                bank,
-                destination_bank,
-                borrow_order: self.borrow_order_pda(bank),
-                fee_state: group_f.fee_state,
-                global_fee_wallet: group_f.fee_wallet,
-                fee_payer: payer,
-                system_program: system_program::ID,
-            }
-            .to_account_metas(Some(true)),
+            accounts,
             data: args.data(),
+        }
+    }
+
+    /// The authority-signed `place_wallet_borrow_order` ix on `bank`: the order pays the wallet, and a
+    /// close sells the deposit in `collateral`.
+    pub fn make_place_wallet_borrow_order_ix(
+        &self,
+        group_f: &MarginfiGroupFixture,
+        bank: Pubkey,
+        collateral: Option<Pubkey>,
+        args: marginfi::instruction::MarginfiAccountPlaceWalletBorrowOrder,
+    ) -> Instruction {
+        let mut accounts = self.place_borrow_order_metas(group_f, bank);
+        accounts.extend(collateral.map(|bank| AccountMeta::new_readonly(bank, false)));
+        Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data: args.data(),
+        }
+    }
+
+    /// The authority-signed `place_reverse_borrow_order` ix on `bank`, a bank of `mint`, listing
+    /// `destinations` to deposit into.
+    pub fn make_place_reverse_borrow_order_ix(
+        &self,
+        group_f: &MarginfiGroupFixture,
+        bank: Pubkey,
+        mint: Pubkey,
+        destinations: &[Pubkey],
+        args: marginfi::instruction::MarginfiAccountPlaceReverseBorrowOrder,
+    ) -> Instruction {
+        let payer = self.ctx.borrow().payer.pubkey();
+        let mut accounts = marginfi::accounts::PlaceReverseBorrowOrder {
+            group: group_f.key,
+            marginfi_account: self.key,
+            authority: payer,
+            bank,
+            mint,
+            borrow_order: self.borrow_order_pda(bank),
+            rebalance_order: self.rebalance_order_pda(mint),
+            fee_state: group_f.fee_state,
+            global_fee_wallet: group_f.fee_wallet,
+            fee_payer: payer,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(Some(true));
+        accounts.extend(
+            destinations
+                .iter()
+                .map(|destination| AccountMeta::new_readonly(*destination, false)),
+        );
+        Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data: args.data(),
+        }
+    }
+
+    /// The authority-signed `update_borrow_order` ix on `borrow_order`, an order on `bank`. Any
+    /// `banks` replace the ones the order names.
+    pub fn make_update_borrow_order_ix(
+        &self,
+        borrow_order: Pubkey,
+        bank: Pubkey,
+        rebalance_order: Option<Pubkey>,
+        banks: &[Pubkey],
+        args: marginfi::instruction::MarginfiAccountUpdateBorrowOrder,
+    ) -> Instruction {
+        let mut accounts = marginfi::accounts::UpdateBorrowOrder {
+            marginfi_account: self.key,
+            authority: self.ctx.borrow().payer.pubkey(),
+            borrow_order,
+            bank,
+            rebalance_order,
+        }
+        .to_account_metas(Some(true));
+        accounts.extend(
+            banks
+                .iter()
+                .map(|bank| AccountMeta::new_readonly(*bank, false)),
+        );
+        Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data: args.data(),
+        }
+    }
+
+    /// The authority-signed `cancel_borrow_order` ix on `borrow_order`, or with `cancel` unset
+    /// `close_borrow_order`. Rent goes to `fee_recipient`.
+    pub fn make_close_borrow_order_ix(
+        &self,
+        borrow_order: Pubkey,
+        rebalance_order: Option<Pubkey>,
+        fee_recipient: Pubkey,
+        cancel: bool,
+    ) -> Instruction {
+        let accounts = marginfi::accounts::CloseBorrowOrder {
+            marginfi_account: self.key,
+            authority: self.ctx.borrow().payer.pubkey(),
+            borrow_order,
+            rebalance_order,
+            fee_recipient,
+        };
+        let data = if cancel {
+            marginfi::instruction::MarginfiAccountCancelBorrowOrder {}.data()
+        } else {
+            marginfi::instruction::MarginfiAccountCloseBorrowOrder {}.data()
+        };
+        Instruction {
+            program_id: marginfi::ID,
+            accounts: accounts.to_account_metas(Some(true)),
+            data,
+        }
+    }
+
+    /// The record PDA a fill of `order` runs under.
+    pub fn borrow_order_record_pda(order: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[
+                marginfi_type_crate::constants::BORROW_ORDER_RECORD_SEED.as_bytes(),
+                order.as_ref(),
+            ],
+            &marginfi::ID,
+        )
+        .0
+    }
+
+    /// The keeper's `start_borrow_order_open`, or with `open` unset `start_borrow_order_close`, on
+    /// `order`. `asset_bank` is the bank the fill deposits into or withdraws from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_start_borrow_order_fill_ix(
+        &self,
+        group: Pubkey,
+        order: Pubkey,
+        bank: Pubkey,
+        asset_bank: Option<Pubkey>,
+        executor: Pubkey,
+        open: bool,
+        remaining: Vec<AccountMeta>,
+    ) -> Instruction {
+        let accounts = marginfi::accounts::StartBorrowOrderFill {
+            group,
+            marginfi_account: self.key,
+            borrow_order: order,
+            bank,
+            asset_bank,
+            executor,
+            borrow_order_record: Self::borrow_order_record_pda(order),
+            fee_payer: executor,
+            instruction_sysvar: solana_instructions_sysvar::id(),
+            system_program: system_program::ID,
+        };
+        let data = if open {
+            marginfi::instruction::MarginfiAccountStartBorrowOrderOpen {}.data()
+        } else {
+            marginfi::instruction::MarginfiAccountStartBorrowOrderClose {}.data()
+        };
+        let mut accounts = accounts.to_account_metas(Some(true));
+        accounts.extend(remaining);
+        Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data,
+        }
+    }
+
+    /// The keeper's matching `end`: the blocks of the `priced` banks, then the health set, which
+    /// holds the `opened` balances and leaves out the `closed` ones.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn make_end_borrow_order_fill_ix(
+        &self,
+        group: Pubkey,
+        order: Pubkey,
+        bank: Pubkey,
+        asset_bank: Option<Pubkey>,
+        executor: Pubkey,
+        open: bool,
+        priced: &[RebalanceBankMeta],
+        opened: Vec<Pubkey>,
+        closed: Vec<Pubkey>,
+    ) -> Instruction {
+        let mut accounts = marginfi::accounts::EndBorrowOrderFill {
+            group,
+            marginfi_account: self.key,
+            borrow_order: order,
+            bank,
+            asset_bank,
+            executor,
+            borrow_order_record: Self::borrow_order_record_pda(order),
+            fee_pool: self.rebalance_fee_pool_pda(),
+            system_program: system_program::ID,
+        }
+        .to_account_metas(Some(true));
+        for block in priced {
+            block.append_to(&mut accounts);
+        }
+        accounts.extend(self.load_observation_account_metas(opened, closed).await);
+        let data = if open {
+            marginfi::instruction::MarginfiAccountEndBorrowOrderOpen {}.data()
+        } else {
+            marginfi::instruction::MarginfiAccountEndBorrowOrderClose {}.data()
+        };
+        Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data,
         }
     }
 

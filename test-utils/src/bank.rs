@@ -17,7 +17,7 @@ use marginfi_type_crate::constants::{
 };
 use marginfi_type_crate::pdas::{derive_bank_vault, derive_bank_vault_authority};
 use marginfi_type_crate::types::{
-    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup, RateReading,
+    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup, PriceBias, RateReading,
 };
 use solana_commitment_config::CommitmentLevel;
 use solana_program_test::BanksClientError;
@@ -61,6 +61,11 @@ impl BankFixture {
     }
 
     pub async fn get_price(&self) -> f64 {
+        self.get_price_biased(None).await.to_num()
+    }
+
+    /// The bank's real-time oracle price, taken at the `bias` end of its confidence band.
+    pub async fn get_price_biased(&self, bias: Option<PriceBias>) -> I80F48 {
         let bank = self.load().await;
         let oracle_adapter = match bank.config.oracle_setup {
             OracleSetup::Fixed => {
@@ -86,11 +91,10 @@ impl BankFixture {
         oracle_adapter
             .get_price_of_type(
                 OraclePriceType::RealTime,
-                None,
+                bias,
                 bank.config.oracle_max_confidence,
             )
             .unwrap()
-            .to_num()
     }
 
     pub async fn load(&self) -> Bank {
@@ -542,6 +546,32 @@ impl BankFixture {
             .unwrap()
             .unwrap();
         let bank = bytemuck::from_bytes_mut::<Bank>(&mut bank_ai.data.as_mut_slice()[8..]);
+        bank.rate_readings = [RateReading::default(); BANK_RATE_READINGS];
+        bank.rate_readings[0] = reading;
+        ctx.set_account(&self.key, &bank_ai.into());
+    }
+
+    /// Replace the bank's rate readings with one `age` seconds old, at the debt index that makes
+    /// its realized borrow APR since then equal `apr`.
+    pub async fn seed_debt_history(&self, apr: I80F48, age: i64) {
+        let mut ctx = self.ctx.borrow_mut();
+        let clock: Clock = ctx.banks_client.get_sysvar().await.unwrap();
+        let growth = apr * I80F48::from_num(age) / SECONDS_PER_YEAR;
+
+        let mut bank_ai = ctx
+            .banks_client
+            .get_account(self.key)
+            .await
+            .unwrap()
+            .unwrap();
+        let bank = bytemuck::from_bytes_mut::<Bank>(&mut bank_ai.data.as_mut_slice()[8..]);
+        let debt_index = I80F48::from(bank.liability_share_value) / (I80F48::ONE + growth);
+        let reading = RateReading::new(
+            bank.asset_share_value.into(),
+            debt_index,
+            clock.unix_timestamp - age,
+        )
+        .unwrap();
         bank.rate_readings = [RateReading::default(); BANK_RATE_READINGS];
         bank.rate_readings[0] = reading;
         ctx.set_account(&self.key, &bank_ai.into());

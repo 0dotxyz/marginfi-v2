@@ -63,12 +63,12 @@ pub use marginfi_type_crate::types::premium_elapsed_seconds;
 use marginfi_type_crate::{
     constants::EMPTY_BALANCE_THRESHOLD,
     types::{
-        Balance, BalanceSide, MarginfiAccount, MarginfiGroup, MAX_LENDING_ACCOUNT_BALANCES,
+        Balance, BalanceSide, Bank, MarginfiAccount, MarginfiGroup, MAX_LENDING_ACCOUNT_BALANCES,
         PREMIUM_TAG_EMPTY,
     },
 };
 
-use crate::{math_error, prelude::MarginfiResult};
+use crate::{errors::MarginfiError, math_error, prelude::MarginfiResult};
 
 /// `PremiumScratchEntry.flags`: entry is a collateral leg.
 pub const SCRATCH_ASSET: u8 = 1 << 0;
@@ -171,6 +171,15 @@ impl PremiumScratch {
             .iter()
             .filter(|e| e.is_asset())
             .map(|e| (e.value, e.premium_tag))
+    }
+
+    /// The premium tags of the debts that pay a premium.
+    pub fn premium_active_debt_tags(&self) -> Vec<u16> {
+        self.entries[..self.count]
+            .iter()
+            .filter(|e| e.is_liability() && e.is_premium_active())
+            .map(|e| e.premium_tag)
+            .collect()
     }
 
     /// The collateral leg of the balance at `balance_index`.
@@ -354,6 +363,10 @@ pub trait MarginfiAccountPremiumImpl {
         now: u64,
         ratchet_on_incomplete: bool,
     ) -> MarginfiResult;
+
+    /// The variable-borrow premium APR the account pays on its debt in `bank`. Zero with no
+    /// balance there.
+    fn premium_apr_in(&self, bank: &AccountLoader<Bank>) -> MarginfiResult<I80F48>;
 }
 
 impl MarginfiAccountPremiumImpl for MarginfiAccount {
@@ -365,6 +378,16 @@ impl MarginfiAccountPremiumImpl for MarginfiAccount {
         ratchet_on_incomplete: bool,
     ) -> MarginfiResult {
         update_premium_snapshots_internal(self, group, scratch, now, ratchet_on_incomplete)
+    }
+
+    fn premium_apr_in(&self, bank: &AccountLoader<Bank>) -> MarginfiResult<I80F48> {
+        let (key, bank) = (bank.key(), bank.load()?);
+        let Some(balance) = self.lending_account.get_balance(&key) else {
+            return Ok(I80F48::ZERO);
+        };
+        Ok(balance
+            .premium_apr(&key, &bank)
+            .ok_or(MarginfiError::InvalidBankAccount)?)
     }
 }
 

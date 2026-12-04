@@ -2,7 +2,9 @@ use crate::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
 use anchor_lang::prelude::*;
 use marginfi_type_crate::{
     constants::ORDER_ACTIVE_TAGS,
-    types::{BankConfigOpt, HealthCache, OrderTriggerType, WrappedI80F48},
+    types::{
+        BankConfigOpt, BorrowOrder, HealthCache, MarginfiAccount, OrderTriggerType, WrappedI80F48,
+    },
 };
 
 // Event headers
@@ -19,6 +21,22 @@ pub struct AccountEventHeader {
     pub marginfi_account: Pubkey,
     pub marginfi_account_authority: Pubkey,
     pub marginfi_group: Pubkey,
+}
+
+impl AccountEventHeader {
+    /// The header of an event on `account`, which lives at `marginfi_account`.
+    pub fn new(
+        signer: Option<Pubkey>,
+        marginfi_account: Pubkey,
+        account: &MarginfiAccount,
+    ) -> Self {
+        Self {
+            signer,
+            marginfi_account,
+            marginfi_account_authority: account.authority,
+            marginfi_group: account.group,
+        }
+    }
 }
 
 // marginfi group events
@@ -315,13 +333,42 @@ pub struct BorrowOrderPlacedEvent {
     pub order: Pubkey,
     pub bank: Pubkey,
     pub amount: u64,
+    /// The borrow the order took over when placed. Zero for an order with an open trigger.
+    pub filled: u64,
     pub open_below_apr: u32,
     pub close_above_apr: u32,
+    pub open_above_spread: u32,
+    pub close_below_spread: u32,
     pub window_seconds: u32,
     pub cooldown_seconds: u32,
     pub keeper_tip: u64,
-    /// Default when the funds go to the authority's wallet.
-    pub destination_bank: Pubkey,
+    /// Empty when the funds go to the authority's wallet.
+    pub destination_banks: Vec<Pubkey>,
+    /// The bank whose deposit a close sells. Default when a close repays from the destination.
+    pub collateral_bank: Pubkey,
+    pub max_slippage: u32,
+}
+
+impl BorrowOrderPlacedEvent {
+    pub fn new(header: AccountEventHeader, order_key: Pubkey, order: &BorrowOrder) -> Self {
+        Self {
+            header,
+            order: order_key,
+            bank: order.bank,
+            amount: order.amount,
+            filled: order.filled,
+            open_below_apr: order.open_below_apr,
+            close_above_apr: order.close_above_apr,
+            open_above_spread: order.open_above_spread,
+            close_below_spread: order.close_below_spread,
+            window_seconds: order.window_seconds,
+            cooldown_seconds: order.cooldown_seconds,
+            keeper_tip: order.keeper_tip,
+            destination_banks: order.destinations().to_vec(),
+            collateral_bank: order.collateral_bank,
+            max_slippage: order.max_slippage,
+        }
+    }
 }
 
 #[event]
@@ -331,9 +378,36 @@ pub struct BorrowOrderUpdatedEvent {
     pub amount: u64,
     pub open_below_apr: u32,
     pub close_above_apr: u32,
+    pub open_above_spread: u32,
+    pub close_below_spread: u32,
     pub window_seconds: u32,
     pub cooldown_seconds: u32,
     pub keeper_tip: u64,
+    /// Empty when the funds go to the authority's wallet.
+    pub destination_banks: Vec<Pubkey>,
+    /// The bank whose deposit a close sells. Default when a close repays from the destination.
+    pub collateral_bank: Pubkey,
+    pub max_slippage: u32,
+}
+
+impl BorrowOrderUpdatedEvent {
+    pub fn new(header: AccountEventHeader, order_key: Pubkey, order: &BorrowOrder) -> Self {
+        Self {
+            header,
+            order: order_key,
+            amount: order.amount,
+            open_below_apr: order.open_below_apr,
+            close_above_apr: order.close_above_apr,
+            open_above_spread: order.open_above_spread,
+            close_below_spread: order.close_below_spread,
+            window_seconds: order.window_seconds,
+            cooldown_seconds: order.cooldown_seconds,
+            keeper_tip: order.keeper_tip,
+            destination_banks: order.destinations().to_vec(),
+            collateral_bank: order.collateral_bank,
+            max_slippage: order.max_slippage,
+        }
+    }
 }
 
 #[event]
@@ -341,6 +415,8 @@ pub struct BorrowOrderFilledEvent {
     pub header: AccountEventHeader,
     pub order: Pubkey,
     pub bank: Pubkey,
+    /// The bank the fill deposited into. Default when the funds went to the wallet.
+    pub destination_bank: Pubkey,
     pub executor: Pubkey,
     /// This fill's borrowed amount, and the order's cumulative total after it.
     pub amount: u64,
@@ -355,10 +431,13 @@ pub struct BorrowOrderFilledEvent {
 }
 
 #[event]
-pub struct BorrowOrderClosedEvent {
+pub struct BorrowOrderRepaidEvent {
     pub header: AccountEventHeader,
     pub order: Pubkey,
     pub bank: Pubkey,
+    /// The bank the close withdrew from: the one holding the order's deposit, or the collateral a
+    /// wallet order sold.
+    pub source_bank: Pubkey,
     pub executor: Pubkey,
     /// What this close paid (principal repaid plus premium settled), and the principal the order
     /// still holds after it.
@@ -374,6 +453,14 @@ pub struct BorrowOrderClosedEvent {
 pub struct BorrowOrderCancelledEvent {
     pub header: AccountEventHeader,
     pub order: Pubkey,
+    pub filled: u64,
+}
+
+#[event]
+pub struct BorrowOrderClosedEvent {
+    pub header: AccountEventHeader,
+    pub order: Pubkey,
+    /// The borrow the order leaves on the account.
     pub filled: u64,
 }
 

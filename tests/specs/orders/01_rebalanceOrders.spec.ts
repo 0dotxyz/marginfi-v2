@@ -52,6 +52,8 @@ import {
   deriveBaseObligation,
   deriveLiquidityVaultAuthority,
   deriveRebalanceFeePool,
+  deriveRebalanceOrder,
+  deriveRebalanceRecord,
   deriveSpotMarketPDA,
 } from "../../utils/pdas";
 import { USER_ACCOUNT } from "../../utils/mocks";
@@ -168,37 +170,6 @@ import {
   updateJuplendUserBorrowConfigIx,
   updateJuplendUserClassIx,
 } from "../../utils/juplend/admin-instructions";
-
-const REBALANCE_ORDER_SEED = "rebalance_order";
-const REBALANCE_RECORD_SEED = "rebalance_record";
-
-const deriveRebalanceOrder = (
-  programId: PublicKey,
-  marginfiAccount: PublicKey,
-  mint: PublicKey,
-) =>
-  PublicKey.findProgramAddressSync(
-    [
-      Buffer.from(REBALANCE_ORDER_SEED),
-      marginfiAccount.toBuffer(),
-      mint.toBuffer(),
-    ],
-    programId,
-  );
-
-const deriveRebalanceRecord = (
-  programId: PublicKey,
-  marginfiAccount: PublicKey,
-  seq: bigint,
-) =>
-  PublicKey.findProgramAddressSync(
-    [
-      Buffer.from(REBALANCE_RECORD_SEED),
-      marginfiAccount.toBuffer(),
-      bigIntToBnSafe(seq).toArrayLike(Buffer, "le", 8),
-    ],
-    programId,
-  );
 
 /** The account's next execution sequence, which seeds this execution's record. */
 const nextSeqOf = async (
@@ -356,6 +327,7 @@ describe("Auto-rebalance orders (native -> native)", () => {
         group,
         marginfiAccount: ownerAcc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,
@@ -2253,6 +2225,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
         group: groupPk,
         marginfiAccount: ownerAcc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,
@@ -2793,6 +2766,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
           group: groupPk,
           marginfiAccount: ownerAcc,
           rebalanceOrder: order,
+          borrowOrder: null,
           rebalanceRecord: record,
           executor: keeper.wallet.publicKey,
           feePool,
@@ -3075,6 +3049,7 @@ describe("Auto-rebalance orders (worst-case balance sets)", () => {
         group: groupPk,
         marginfiAccount: acc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,

@@ -9,7 +9,7 @@ use {
         constants::{
             BORROW_ORDER_RECORD_SEED, BORROW_ORDER_SEED, EMISSIONS_TOKEN_ACCOUNT_SEED,
             EXECUTE_ORDER_SEED, FEE_STATE_SEED, LIQUIDATION_RECORD_SEED, ORDER_SEED,
-            REBALANCE_FEE_POOL_SEED,
+            REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED,
         },
         pdas::{
             derive_juplend_claim_account, derive_juplend_lending_admin, derive_juplend_liquidity,
@@ -288,6 +288,21 @@ pub fn find_borrow_order_pda(
             BORROW_ORDER_SEED.as_bytes(),
             marginfi_account.as_ref(),
             bank.as_ref(),
+        ],
+        program_id,
+    )
+}
+
+pub fn find_rebalance_order_pda(
+    marginfi_account: &Pubkey,
+    mint: &Pubkey,
+    program_id: &Pubkey,
+) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[
+            REBALANCE_ORDER_SEED.as_bytes(),
+            marginfi_account.as_ref(),
+            mint.as_ref(),
         ],
         program_id,
     )

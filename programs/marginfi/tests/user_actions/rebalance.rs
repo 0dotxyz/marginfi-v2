@@ -1463,6 +1463,7 @@ async fn rebalance_executes_the_maximum_moves() -> anyhow::Result<()> {
                 vec![f.src_bank_f.key],
                 observed,
                 f.order_pda,
+                None,
                 f.record_pda,
                 f.keeper.pubkey(),
             )
@@ -2602,6 +2603,7 @@ async fn rebalance_rejects_injected_unreferenced_balance() -> anyhow::Result<()>
             vec![f.src_bank_f.key],
             vec![sol_bank.key],
             f.order_pda,
+            None,
             f.record_pda,
             f.keeper.pubkey(),
         )
@@ -2699,14 +2701,13 @@ async fn rebalance_moves_an_interest_tagged_balance_only_once_its_tag_is_cleared
     assert_held_until_tag_cleared(&f, MarginfiError::RebalanceInterestTaggedBalance).await
 }
 
-/// A borrow order tags its destination deposit when it is placed, which holds the deposit in its
-/// bank until the tag is cleared.
+/// A borrow order's fill tags the balance it deposits into, which holds that deposit in its bank
+/// until the tag is cleared.
 #[tokio::test]
 async fn rebalance_moves_a_borrow_tagged_balance_only_once_its_tag_is_cleared() -> anyhow::Result<()>
 {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.place_borrow_order_into(&f.dst_bank_f, &f.src_bank_f)
-        .await?;
+    f.tag_for_borrow_order(&f.src_bank_f).await?;
     assert_held_until_tag_cleared(&f, MarginfiError::RebalanceBorrowTaggedBalance).await
 }
 

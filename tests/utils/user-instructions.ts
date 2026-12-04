@@ -15,6 +15,7 @@ import {
   deriveLiquidationRecord,
   deriveOrderPda,
   deriveRebalanceFeePool,
+  deriveRebalanceOrder,
 } from "./pdas";
 import { WrappedI80F48 } from "@mrgnlabs/mrgn-common";
 import { createHash } from "crypto";
@@ -956,29 +957,29 @@ export const placeInterestOrderIx = async (
     .instruction();
 };
 
-export type PlaceBorrowOrderArgs = {
+export type BorrowOrderPlacementArgs = {
   group: PublicKey;
   marginfiAccount: PublicKey;
   authority: PublicKey;
   feePayer: PublicKey;
   bank: PublicKey;
+  /** With no open trigger, the most of the account's existing borrow the order takes over. */
   amount: BN;
-  openBelowApr: number;
-  /** Repay from the destination bank once the realized rate rises over this. Omit to open only. */
+  /** Omit for an order that never borrows and only closes the borrow it takes over. */
+  openBelowApr?: number | null;
+  /** Repay once the realized rate rises over this. Omit to leave the borrow open. */
   closeAboveApr?: number | null;
   cooldownSeconds?: number | null;
   windowSeconds?: number | null;
   /** Lamports paid to the keeper from the account's fee pool per open and per close. */
   keeperTip?: BN | null;
-  /** A same-mint native bank the borrowed funds are deposited into. Omit for the wallet. */
-  destinationBank?: PublicKey | null;
   feeState?: PublicKey;
   globalFeeWallet?: PublicKey;
 };
 
-export const placeBorrowOrderIx = async (
+const placeBorrowOrderAccounts = async (
   program: Program<Marginfi>,
-  args: PlaceBorrowOrderArgs,
+  args: BorrowOrderPlacementArgs,
 ) => {
   const [order] = deriveBorrowOrderPda(
     program.programId,
@@ -989,26 +990,130 @@ export const placeBorrowOrderIx = async (
   const globalFeeWallet =
     args.globalFeeWallet ??
     (await program.account.feeState.fetch(feeState)).globalFeeWallet;
+  return {
+    group: args.group,
+    marginfiAccount: args.marginfiAccount,
+    authority: args.authority,
+    bank: args.bank,
+    borrowOrder: order,
+    feeState,
+    globalFeeWallet,
+    feePayer: args.feePayer,
+  };
+};
+
+const bankMetas = (banks: PublicKey[]) =>
+  banks.map(
+    (pubkey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false }),
+  );
+
+export type PlaceWalletBorrowOrderArgs = BorrowOrderPlacementArgs & {
+  /** The bank whose deposit a close sells to repay. Required with `closeAboveApr`. */
+  collateralBank?: PublicKey | null;
+  /** The most a close may sell over the worth of what it repays (`centi_to_u32` encoding). */
+  maxSlippage?: number | null;
+};
+
+/** The order pays what it borrows to the authority's wallet. */
+export const placeWalletBorrowOrderIx = async (
+  program: Program<Marginfi>,
+  args: PlaceWalletBorrowOrderArgs,
+) => {
   return program.methods
-    .marginfiAccountPlaceBorrowOrder(
+    .marginfiAccountPlaceWalletBorrowOrder(
       args.amount,
-      args.openBelowApr,
+      args.openBelowApr ?? null,
       args.closeAboveApr ?? null,
       args.cooldownSeconds ?? null,
       args.windowSeconds ?? null,
       args.keeperTip ?? null,
+      args.maxSlippage ?? null,
+    )
+    .accounts(await placeBorrowOrderAccounts(program, args))
+    .remainingAccounts(
+      bankMetas(args.collateralBank ? [args.collateralBank] : []),
+    )
+    .instruction();
+};
+
+/** What an order that deposits adds to a wallet order: the spreads. */
+type DepositingOrderArgs = {
+  /** Also open while the bank deposited into pays this much over the borrow's cost. */
+  openAboveSpread?: number | null;
+  /** Also repay once the bank deposited into pays less than this over the borrow's cost. */
+  closeBelowSpread?: number | null;
+};
+
+export type PlaceBorrowOrderArgs = BorrowOrderPlacementArgs &
+  DepositingOrderArgs & {
+    /** The same-mint bank the borrowed funds are deposited into. */
+    destinationBank: PublicKey;
+  };
+
+/** The order deposits what it borrows into `destinationBank` and leaves it there. */
+export const placeBorrowOrderIx = async (
+  program: Program<Marginfi>,
+  args: PlaceBorrowOrderArgs,
+) => {
+  return program.methods
+    .marginfiAccountPlaceBorrowOrder(
+      args.amount,
+      args.openBelowApr ?? null,
+      args.closeAboveApr ?? null,
+      args.cooldownSeconds ?? null,
+      args.windowSeconds ?? null,
+      args.keeperTip ?? null,
+      args.openAboveSpread ?? null,
+      args.closeBelowSpread ?? null,
+    )
+    .accounts(await placeBorrowOrderAccounts(program, args))
+    .remainingAccounts(bankMetas([args.destinationBank]))
+    .instruction();
+};
+
+export type PlaceReverseBorrowOrderArgs = BorrowOrderPlacementArgs &
+  DepositingOrderArgs & {
+    /** The mint of `bank`, which seeds the rebalance order the order is placed with. */
+    mint: PublicKey;
+    /** The two to eight same-mint banks the borrowed funds may be deposited into. */
+    destinationBanks: PublicKey[];
+    /** The rebalance order's margin and cooldown. Omitted, 5% and 24 hours. */
+    minImprovement?: WrappedI80F48 | null;
+    rebalanceCooldownSeconds?: BN | null;
+  };
+
+/**
+ * A reverse order deposits what it borrows into the best paying of `destinationBanks`, and is
+ * placed with the rebalance order that moves the deposit between them.
+ */
+export const placeReverseBorrowOrderIx = async (
+  program: Program<Marginfi>,
+  args: PlaceReverseBorrowOrderArgs,
+) => {
+  const [rebalanceOrder] = deriveRebalanceOrder(
+    program.programId,
+    args.marginfiAccount,
+    args.mint,
+  );
+  return program.methods
+    .marginfiAccountPlaceReverseBorrowOrder(
+      args.amount,
+      args.openBelowApr ?? null,
+      args.closeAboveApr ?? null,
+      args.cooldownSeconds ?? null,
+      args.windowSeconds ?? null,
+      args.keeperTip ?? null,
+      args.openAboveSpread ?? null,
+      args.closeBelowSpread ?? null,
+      args.minImprovement ?? null,
+      args.rebalanceCooldownSeconds ?? null,
     )
     .accounts({
-      group: args.group,
-      marginfiAccount: args.marginfiAccount,
-      authority: args.authority,
-      bank: args.bank,
-      destinationBank: args.destinationBank ?? null,
-      borrowOrder: order,
-      feeState,
-      globalFeeWallet,
-      feePayer: args.feePayer,
+      ...(await placeBorrowOrderAccounts(program, args)),
+      mint: args.mint,
+      rebalanceOrder,
     })
+    .remainingAccounts(bankMetas(args.destinationBanks))
     .instruction();
 };
 
@@ -1016,13 +1121,25 @@ export type UpdateBorrowOrderArgs = {
   marginfiAccount: PublicKey;
   authority: PublicKey;
   order: PublicKey;
+  /** The bank the order borrows from. */
+  bank: PublicKey;
+  /** A reverse order's rebalance order, which takes the order's tip and banks. */
+  rebalanceOrder?: PublicKey | null;
+  /**
+   * Banks that replace the ones the order names: a borrow order's one bank, a reverse order's
+   * whole list, or a wallet order's collateral bank.
+   */
+  banks?: PublicKey[];
   amount?: BN | null;
+  /** Zero removes a level or a spread. */
   openBelowApr?: number | null;
-  /** Zero removes the close side. */
   closeAboveApr?: number | null;
   cooldownSeconds?: number | null;
   windowSeconds?: number | null;
   keeperTip?: BN | null;
+  openAboveSpread?: number | null;
+  closeBelowSpread?: number | null;
+  maxSlippage?: number | null;
 };
 
 export const updateBorrowOrderIx = (
@@ -1037,44 +1154,90 @@ export const updateBorrowOrderIx = (
       args.cooldownSeconds ?? null,
       args.windowSeconds ?? null,
       args.keeperTip ?? null,
+      args.openAboveSpread ?? null,
+      args.closeBelowSpread ?? null,
+      args.maxSlippage ?? null,
     )
     .accounts({
       marginfiAccount: args.marginfiAccount,
       authority: args.authority,
       borrowOrder: args.order,
+      bank: args.bank,
+      rebalanceOrder: args.rebalanceOrder ?? null,
     })
+    .remainingAccounts(bankMetas(args.banks ?? []))
     .instruction();
 };
 
-export type CancelBorrowOrderArgs = {
+export type CloseBorrowOrderArgs = {
   marginfiAccount: PublicKey;
   authority: PublicKey;
   order: PublicKey;
+  /** A reverse order's rebalance order, which closes with it. */
+  rebalanceOrder?: PublicKey | null;
   feeRecipient: PublicKey;
 };
 
+const closeBorrowOrderAccounts = (args: CloseBorrowOrderArgs) => ({
+  marginfiAccount: args.marginfiAccount,
+  authority: args.authority,
+  borrowOrder: args.order,
+  rebalanceOrder: args.rebalanceOrder ?? null,
+  feeRecipient: args.feeRecipient,
+});
+
+/** Removes an order that holds no borrow. */
 export const cancelBorrowOrderIx = (
   program: Program<Marginfi>,
-  args: CancelBorrowOrderArgs,
+  args: CloseBorrowOrderArgs,
 ) => {
   return program.methods
     .marginfiAccountCancelBorrowOrder()
-    .accounts({
-      marginfiAccount: args.marginfiAccount,
-      authority: args.authority,
-      borrowOrder: args.order,
-      feeRecipient: args.feeRecipient,
-    })
+    .accounts(closeBorrowOrderAccounts(args))
     .instruction();
 };
+
+/** Removes an order whatever it holds, leaving its borrow and deposit on the account. */
+export const closeBorrowOrderIx = (
+  program: Program<Marginfi>,
+  args: CloseBorrowOrderArgs,
+) => {
+  return program.methods
+    .marginfiAccountCloseBorrowOrder()
+    .accounts(closeBorrowOrderAccounts(args))
+    .instruction();
+};
+
+/**
+ * A bank an order's instruction prices, as it leads the remaining accounts: the bank (writable),
+ * then its venue and oracle accounts in the order the program reads them.
+ */
+export type PricedBank = { bank: PublicKey; accounts: PublicKey[] };
+
+export const pricedBankMetas = (priced: PricedBank[] = []): AccountMeta[] =>
+  priced.flatMap(({ bank, accounts }) => [
+    { pubkey: bank, isSigner: false, isWritable: true },
+    ...accounts.map(
+      (pubkey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false }),
+    ),
+  ]);
 
 export type StartBorrowOrderFillArgs = {
   group: PublicKey;
   marginfiAccount: PublicKey;
   order: PublicKey;
   bank: PublicKey;
+  /**
+   * The bank whose deposit the fill changes: the destination an open deposits into or a close
+   * withdraws from, or the collateral a close sells. Null for a wallet order's open.
+   */
+  assetBank?: PublicKey | null;
   executor: PublicKey;
   feePayer: PublicKey;
+  /** For a close on the spread: the destination bank. */
+  pricedBanks?: PricedBank[];
+  /** For a close that sells collateral: the account's health observation set. */
+  remaining?: PublicKey[];
 };
 
 const startBorrowOrderFillAccounts = (
@@ -1087,6 +1250,7 @@ const startBorrowOrderFillAccounts = (
     marginfiAccount: args.marginfiAccount,
     borrowOrder: args.order,
     bank: args.bank,
+    assetBank: args.assetBank ?? null,
     executor: args.executor,
     borrowOrderRecord: record,
     feePayer: args.feePayer,
@@ -1094,8 +1258,8 @@ const startBorrowOrderFillAccounts = (
   };
 };
 
-/** The legs carry the amounts: an open borrows what fits under the level, a close repays all the
- * destination can cover, up to the order's debt. */
+/** The legs carry the amounts: an open borrows what fits under the order's triggers, a close
+ * repays all the destination can cover, up to the order's debt. */
 export const startBorrowOrderOpenIx = (
   program: Program<Marginfi>,
   args: StartBorrowOrderFillArgs,
@@ -1113,6 +1277,10 @@ export const startBorrowOrderCloseIx = (
   return program.methods
     .marginfiAccountStartBorrowOrderClose()
     .accounts(startBorrowOrderFillAccounts(program, args))
+    .remainingAccounts([
+      ...pricedBankMetas(args.pricedBanks),
+      ...bankMetas(args.remaining ?? []),
+    ])
     .instruction();
 };
 
@@ -1121,9 +1289,15 @@ export type EndBorrowOrderFillArgs = {
   marginfiAccount: PublicKey;
   order: PublicKey;
   bank: PublicKey;
-  /** The order's destination bank; null for a wallet order's open. */
-  destinationBank?: PublicKey | null;
+  /** The bank `start` bound the fill to; null for a wallet order's open. */
+  assetBank?: PublicKey | null;
   executor: PublicKey;
+  /**
+   * The banks the fill prices: every listed bank, in the order's own order, for a reverse order's
+   * open that picks the destination; otherwise the destination alone; none for a wallet order's
+   * open. A close that sells collateral prices the collateral bank, then the borrow bank.
+   */
+  pricedBanks?: PricedBank[];
   /** The post-fill health observation set: [bank, oracle...] per balance the account will hold. */
   remaining: PublicKey[];
 };
@@ -1142,17 +1316,17 @@ const endBorrowOrderFillAccounts = (
     marginfiAccount: args.marginfiAccount,
     borrowOrder: args.order,
     bank: args.bank,
-    destinationBank: args.destinationBank ?? null,
+    assetBank: args.assetBank ?? null,
     executor: args.executor,
     borrowOrderRecord: record,
     feePool,
   };
 };
 
-const endBorrowOrderFillRemaining = (args: EndBorrowOrderFillArgs) =>
-  args.remaining.map(
-    (pubkey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false }),
-  );
+const endBorrowOrderFillRemaining = (args: EndBorrowOrderFillArgs) => [
+  ...pricedBankMetas(args.pricedBanks),
+  ...bankMetas(args.remaining),
+];
 
 export const endBorrowOrderOpenIx = (
   program: Program<Marginfi>,
@@ -1167,7 +1341,7 @@ export const endBorrowOrderOpenIx = (
 
 export const endBorrowOrderCloseIx = (
   program: Program<Marginfi>,
-  args: EndBorrowOrderFillArgs & { destinationBank: PublicKey },
+  args: EndBorrowOrderFillArgs & { assetBank: PublicKey },
 ) => {
   return program.methods
     .marginfiAccountEndBorrowOrderClose()

@@ -465,7 +465,8 @@ pub mod marginfi {
     }
 
     /// (user) Update an existing auto-rebalance order's allowlist and/or policy in place; `None`
-    /// fields are left unchanged.
+    /// fields are left unchanged. On the order of a reverse borrow order only `min_improvement`
+    /// and `cooldown_seconds` change here: the borrow order sets its banks and its tip.
     pub fn marginfi_account_update_rebalance_order(
         ctx: Context<UpdateRebalanceOrder>,
         allowed_banks: Option<Vec<Pubkey>>,
@@ -502,7 +503,8 @@ pub mod marginfi {
 
     /// Close an auto-rebalance order. The authority may cancel their own order at any time; anyone
     /// may permissionlessly close a stale order once the account was closed or it no longer holds a
-    /// position in any allowed venue. Rent goes to `fee_recipient`.
+    /// position in any allowed venue. Rent goes to `fee_recipient`. The order of a reverse borrow
+    /// order closes with `cancel_borrow_order` instead.
     pub fn marginfi_account_close_rebalance_order(
         ctx: Context<CloseRebalanceOrder>,
     ) -> MarginfiResult {
@@ -526,6 +528,9 @@ pub mod marginfi {
     /// (permissionless keeper) End an auto-rebalance. Re-checks dst >= src post-move, value
     /// conservation, untouched balances, and health; the order persists. The keeper tip is escrowed
     /// into the record and paid later via `settle_rebalance_tip`.
+    /// * `borrow_order` account - the reverse borrow order holding the rebalance order, omitted
+    ///   for any other. The moves must take that order's whole deposit into one bank, which the
+    ///   order then deposits into and repays from.
     pub fn marginfi_account_end_rebalance<'info>(
         ctx: Context<'info, EndRebalance<'info>>,
     ) -> MarginfiResult {
@@ -699,23 +704,33 @@ pub mod marginfi {
         marginfi_group::lending_pool_resize_group_account(ctx)
     }
 
-    /// (user) Place a persistent order to borrow `amount` from a bank while the rate it has
-    /// realized over `window_seconds`, plus the account's variable-borrow premium, sits under
-    /// `open_below_apr`. Fills what fits under the level and stays open for the rest. Charges the
-    /// flat order-init fee. Refuses a bank that charges an origination fee.
-    /// * close_above_apr - repay from the destination bank once the realized rate plus the premium
-    ///   rises over this; omit or pass zero to open only.
+    /// (user) Place a borrow order: a persistent order on a borrow of `amount` from a bank, whose
+    /// borrowed funds are deposited into one bank and stay there. Charges the flat order-init fee.
+    /// * open_below_apr - a keeper borrows while the rate the bank realized over `window_seconds`,
+    ///   plus the account's variable-borrow premium, is under this. It fills what fits under the
+    ///   level and stays open for the rest. Omit or pass zero for an order that never borrows:
+    ///   it takes over the borrow the account already has in the bank, up to `amount`, as its
+    ///   fill. An order with an open trigger refuses a bank that charges an origination fee.
+    /// * close_above_apr - a keeper repays from the deposit once that cost is over this. Omit or
+    ///   pass zero to leave the borrow open. An order needs at least one trigger.
     /// * keeper_tip - lamports paid to the keeper from the account's fee pool per open and close.
-    /// * `destination_bank` account - a same-mint native bank the funds are deposited into; omit to
-    ///   send them to the authority's wallet.
-    pub fn marginfi_account_place_borrow_order(
-        ctx: Context<PlaceBorrowOrder>,
+    /// * open_above_spread - also open while the bank deposited into pays this much more than the
+    ///   borrow costs, premium included; either trigger opens. Omit or pass zero for none.
+    /// * close_below_spread - also repay once that spread falls under this; either trigger
+    ///   closes. Omit or pass zero for none.
+    /// * remaining accounts - the one same-mint bank the funds are deposited into: native, or on
+    ///   Kamino, Drift or JupLend. An order with no open trigger needs a deposit there already.
+    #[allow(clippy::too_many_arguments)]
+    pub fn marginfi_account_place_borrow_order<'info>(
+        ctx: Context<'info, PlaceBorrowOrder<'info>>,
         amount: u64,
-        open_below_apr: u32,
+        open_below_apr: Option<u32>,
         close_above_apr: Option<u32>,
         cooldown_seconds: Option<u32>,
         window_seconds: Option<u32>,
         keeper_tip: Option<u64>,
+        open_above_spread: Option<u32>,
+        close_below_spread: Option<u32>,
     ) -> MarginfiResult {
         marginfi_account::place_borrow_order(
             ctx,
@@ -725,18 +740,103 @@ pub mod marginfi {
             cooldown_seconds,
             window_seconds,
             keeper_tip,
+            open_above_spread,
+            close_below_spread,
         )
     }
 
-    /// (user) Modify a live borrow order in place; `None` fields are left unchanged.
-    pub fn marginfi_account_update_borrow_order(
-        ctx: Context<UpdateBorrowOrder>,
+    /// (user) Place a wallet borrow order: one whose borrowed funds go to the authority's wallet,
+    /// and whose close repays by selling a deposit the account holds. It takes no spread.
+    /// Otherwise the same as `place_borrow_order`.
+    /// * close_above_apr - a keeper repays once the cost is over this, by selling the deposit in
+    ///   the collateral bank.
+    /// * max_slippage - the most collateral a close may sell over the worth of what it repays,
+    ///   as a share of that worth at oracle prices. Encoded via `centi_to_u32`.
+    /// * remaining accounts - with a close level, the one bank whose deposit a close sells:
+    ///   native, staked, or on Kamino, Drift or JupLend. The account must hold a deposit there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn marginfi_account_place_wallet_borrow_order<'info>(
+        ctx: Context<'info, PlaceBorrowOrder<'info>>,
+        amount: u64,
+        open_below_apr: Option<u32>,
+        close_above_apr: Option<u32>,
+        cooldown_seconds: Option<u32>,
+        window_seconds: Option<u32>,
+        keeper_tip: Option<u64>,
+        max_slippage: Option<u32>,
+    ) -> MarginfiResult {
+        marginfi_account::place_wallet_borrow_order(
+            ctx,
+            amount,
+            open_below_apr,
+            close_above_apr,
+            cooldown_seconds,
+            window_seconds,
+            keeper_tip,
+            max_slippage,
+        )
+    }
+
+    /// (user) Place a reverse borrow order: one that lists several banks to deposit into. The
+    /// first open deposits into the listed bank that pays the most, later opens join that deposit,
+    /// and a close repays from it. Also places the account's rebalance order for the mint over the
+    /// same banks, which moves the deposit between them while the order holds one. Otherwise the
+    /// same as `place_borrow_order`.
+    /// * keeper_tip - also the rebalance order's tip for moving the whole deposit.
+    /// * min_improvement, rebalance_cooldown_seconds - the rebalance order's policy; omitted, a 5%
+    ///   improvement and 24 hours.
+    /// * remaining accounts - two to `MAX_BORROW_ORDER_DESTINATIONS` same-mint banks the funds
+    ///   may be deposited into: native, or on Kamino, Drift or JupLend. An order with no open
+    ///   trigger takes the first of them the account holds a deposit in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn marginfi_account_place_reverse_borrow_order<'info>(
+        ctx: Context<'info, PlaceReverseBorrowOrder<'info>>,
+        amount: u64,
+        open_below_apr: Option<u32>,
+        close_above_apr: Option<u32>,
+        cooldown_seconds: Option<u32>,
+        window_seconds: Option<u32>,
+        keeper_tip: Option<u64>,
+        open_above_spread: Option<u32>,
+        close_below_spread: Option<u32>,
+        min_improvement: Option<WrappedI80F48>,
+        rebalance_cooldown_seconds: Option<u64>,
+    ) -> MarginfiResult {
+        marginfi_account::place_reverse_borrow_order(
+            ctx,
+            amount,
+            open_below_apr,
+            close_above_apr,
+            cooldown_seconds,
+            window_seconds,
+            keeper_tip,
+            open_above_spread,
+            close_below_spread,
+            min_improvement,
+            rebalance_cooldown_seconds,
+        )
+    }
+
+    /// (user) Modify a live borrow order in place; `None` fields are left unchanged, and a zero
+    /// level or spread removes that trigger.
+    /// * `rebalance_order` account - a reverse order's rebalance order, which takes the order's
+    ///   tip and banks. Omitted for any other order.
+    /// * remaining accounts - when passed, they replace the banks the order names: the one bank
+    ///   of a borrow order, the two to `MAX_BORROW_ORDER_DESTINATIONS` banks of a reverse order,
+    ///   or the one collateral bank of a wallet order. The bank holding the order's deposit stays
+    ///   listed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn marginfi_account_update_borrow_order<'info>(
+        ctx: Context<'info, UpdateBorrowOrder<'info>>,
         amount: Option<u64>,
         open_below_apr: Option<u32>,
         close_above_apr: Option<u32>,
         cooldown_seconds: Option<u32>,
         window_seconds: Option<u32>,
         keeper_tip: Option<u64>,
+        open_above_spread: Option<u32>,
+        close_below_spread: Option<u32>,
+        max_slippage: Option<u32>,
     ) -> MarginfiResult {
         marginfi_account::update_borrow_order(
             ctx,
@@ -746,20 +846,40 @@ pub mod marginfi {
             cooldown_seconds,
             window_seconds,
             keeper_tip,
+            open_above_spread,
+            close_below_spread,
+            max_slippage,
         )
     }
 
-    /// (user) Cancel a borrow order, returning rent to `fee_recipient`. Any borrow it opened
-    /// stays on the account.
-    pub fn marginfi_account_cancel_borrow_order(ctx: Context<CancelBorrowOrder>) -> MarginfiResult {
+    /// (user) Cancel a borrow order that holds no borrow, returning rent to `fee_recipient`. An
+    /// order that holds one is closed with `close_borrow_order`.
+    /// * `rebalance_order` account - a reverse order's rebalance order, closed with it. Omitted
+    ///   for any other order.
+    pub fn marginfi_account_cancel_borrow_order(ctx: Context<CloseBorrowOrder>) -> MarginfiResult {
         marginfi_account::cancel_borrow_order(ctx)
     }
 
-    /// (permissionless keeper) Begin a borrow-order open. Refuses a bank that charges an
-    /// origination fee. Gates on the bank's realized rate, then grants the keeper borrow authority
-    /// for the rest of the transaction. The borrow leg takes what fits under the level to within a
-    /// granule. `end_borrow_order_open` adds the account's premium and must be last; CPI is
-    /// forbidden.
+    /// (user) Close a borrow order, whatever it holds, returning rent to `fee_recipient`. The
+    /// account keeps its balances as they are: the borrow the order opened or took over, its
+    /// collateral, and the deposit in the bank it sits in. Nothing repays the borrow afterwards,
+    /// and a reverse order's deposit is no longer moved. The balances keep their order tags until
+    /// `set_keeper_close_flags` clears them.
+    /// * `rebalance_order` account - a reverse order's rebalance order, closed with it. Omitted
+    ///   for any other order.
+    pub fn marginfi_account_close_borrow_order(ctx: Context<CloseBorrowOrder>) -> MarginfiResult {
+        marginfi_account::close_borrow_order(ctx)
+    }
+
+    /// (permissionless keeper) Begin a borrow-order open. Refuses an order with no open trigger,
+    /// and a bank that charges an origination fee. Gates on the bank's realized rate unless the
+    /// order has an open spread, then grants the keeper borrow authority for the rest of the
+    /// transaction. The borrow leg takes what fits under the order's triggers to within a granule,
+    /// and the deposit leg is the destination bank's own: native, Kamino, Drift or JupLend. Each
+    /// venue's refresh instructions may appear. `end_borrow_order_open` adds the account's premium
+    /// and must be last; CPI is forbidden.
+    /// * `asset_bank` account - the bank the fill deposits into: the one holding the order's
+    ///   deposit, or any listed bank while it holds none. Omitted for a wallet order.
     pub fn marginfi_account_start_borrow_order_open<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -767,10 +887,17 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) End a borrow-order open. Proves the borrow was at least a granule
-    /// and left the rate, plus the premium the finished position pays, under the level with no more
-    /// than a granule to spare (or exhausted the order, the bank's liquidity or a bank limit), that
-    /// a redeploying order deposited what was borrowed without raising the premium another debt
-    /// pays, and that the account is still healthy.
+    /// and that the window's rates and the rates it left clear the open level or the open spread
+    /// and meet no close trigger, premium included, with no more than a granule to spare (or that
+    /// it exhausted the order, the bank's liquidity or a bank limit), that an order with a
+    /// destination bank deposited what was borrowed without raising the premium another debt
+    /// pays, and that the account is still healthy. A reverse order's fill that picks the
+    /// destination also proves no other listed bank would pay the deposit more.
+    /// * remaining accounts - the banks the fill prices, each as `[bank (writable)] [JupLend
+    ///   TokenReserve] [reward accounts] [oracles]`: every listed bank in the order's own order
+    ///   for a reverse order's fill that picks the destination, otherwise the destination alone,
+    ///   and none for a wallet order. The reward accounts are passed when the fill picks or the
+    ///   order has a spread. The account's health accounts follow.
     pub fn marginfi_account_end_borrow_order_open<'info>(
         ctx: Context<'info, EndBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -778,10 +905,17 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) Begin a borrow-order close. Gates on the bank's realized and
-    /// current rates, each plus the premium the debt pays, sitting over the order's close level and
-    /// on the order holding debt, then grants the keeper withdraw and repay authority for the rest
-    /// of the transaction. The legs must repay all the destination bank can cover, up to the debt.
-    /// `end_borrow_order_close` must be last; CPI is forbidden.
+    /// current rates, each plus the premium the debt pays, sitting over the order's close level,
+    /// or on both leaving the destination's supply rate less than the close spread ahead, and on
+    /// the order holding debt. Then grants the keeper withdraw and repay authority for the rest of
+    /// the transaction. The legs must repay all the order's deposit or collateral can cover, up to
+    /// the debt. A wallet order's close withdraws its collateral, and Jupiter, Titan and DFlow
+    /// swaps may appear to sell it. `end_borrow_order_close` must be last; CPI is forbidden.
+    /// * `asset_bank` account - the bank the close withdraws from: the one holding the order's
+    ///   deposit, or a wallet order's collateral bank.
+    /// * remaining accounts - for a close on the spread, the destination bank as `[bank
+    ///   (writable)] [JupLend TokenReserve] [reward accounts] [oracles]`. For a wallet order,
+    ///   the account's health accounts, which the price breaker reads.
     pub fn marginfi_account_start_borrow_order_close<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -789,8 +923,14 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) End a borrow-order close. Proves the repay covered what the
-    /// destination could pay and stayed within what the order owes, that the destination withdraw
-    /// took no more than was paid, and that the account is still healthy.
+    /// order's deposit or collateral could pay and stayed within what the order owes, and that
+    /// the account is still healthy. A withdraw from the order's deposit took no more than was
+    /// paid. A wallet order's sale took collateral worth no more than what was paid plus the
+    /// order's `max_slippage`, with the collateral valued at the high end of its oracle price
+    /// band and the debt at the low end.
+    /// * remaining accounts - the bank withdrawn from as `[bank] [JupLend TokenReserve]
+    ///   [oracles]`, then for a wallet order the borrow bank as `[bank] [oracles]`, then the
+    ///   account's health accounts.
     pub fn marginfi_account_end_borrow_order_close<'info>(
         ctx: Context<'info, EndBorrowOrderFill<'info>>,
     ) -> MarginfiResult {

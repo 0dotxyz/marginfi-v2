@@ -357,6 +357,15 @@ impl MinimalSpotMarket {
         Some(remaining.min(u128::from(u64::MAX)) as u64)
     }
 
+    /// Tokens the market can pay out to withdrawals, in native mint precision: its deposits less
+    /// its borrows. Drift's own withdraw guards are not read.
+    pub fn available_liquidity(&self) -> Option<u64> {
+        let borrows =
+            self.token_amount(self.borrow_balance, self.cumulative_borrow_interest, true)?;
+        let available = self.get_deposits()?.saturating_sub(borrows);
+        Some(available.min(u128::from(u64::MAX)) as u64)
+    }
+
     /// Net Drift deposit (supply) APR (I80F48, 1.0 == 100%), net of the insurance-fund cut. Reads the
     /// market's stored balances and rate curve; the caller must ensure it was refreshed this slot
     /// (see [`MinimalSpotMarket::is_stale`]). Returns `None` on overflow. Mirrors `get_token_amount`
@@ -684,6 +693,20 @@ mod capacity_tests {
         let mut active = market(0, 0);
         active.status = 1;
         assert_eq!(active.remaining_deposit_capacity(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn available_liquidity_is_deposits_less_borrows() {
+        let mut m = market(0, 1_000);
+        assert_eq!(m.available_liquidity(), Some(1_000));
+        m.borrow_balance = 400u128.to_le_bytes();
+        m.cumulative_borrow_interest = 10_000_000_000_000u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(600));
+        // Borrows round up, and a market that owes more than it holds pays out nothing.
+        m.cumulative_borrow_interest = 10_000_000_000_001u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(599));
+        m.borrow_balance = 2_000u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(0));
     }
 }
 

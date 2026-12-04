@@ -1,28 +1,38 @@
 //! The borrow-order tests' fixture: a lender-floated USDC bank, a SOL-collateralized borrower with
 //! an order on it, and a keeper.
 
-use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::bank::BankFixture;
-use fixtures::marginfi_account::MarginfiAccountFixture;
-use fixtures::rebalance::{drive_rate, fund_keeper_for_fees, fund_lender};
+use fixtures::marginfi_account::{MarginfiAccountFixture, RebalanceBankMeta};
+use fixtures::rebalance::{
+    drive_rate, fund_keeper_for_fees, fund_lender, rebalance_move, record_pda_at,
+};
 use fixtures::spl::{balance_of, TokenAccountFixture};
 use fixtures::test::{BASE_TS, DEFAULT_USDC_TEST_BANK_CONFIG, PYTH_SOL_FEED, PYTH_USDC_FEED};
 use fixtures::{native, prelude::*};
 use marginfi::state::{
     bank::BankImpl,
-    rate::{borrow_rate_at, debt_index_of, realized_borrow_apr},
+    borrow_order::BorrowOrderImpl,
+    marginfi_account::calc_value,
+    rate::{
+        borrow_rate_at, debt_index_of, maybe_realized_supply_apr, realized_borrow_apr,
+        yield_index_of, NativeRateModel,
+    },
 };
 use marginfi_type_crate::constants::{
-    BORROW_ORDER_RECORD_SEED, INTEREST_MIN_WINDOW_SECONDS, PREMIUM_ACTIVE,
+    BORROW_ORDER_FILL_DUST_ATOMS, INTEREST_MIN_WINDOW_SECONDS, PREMIUM_ACTIVE,
 };
 use marginfi_type_crate::types::{
-    milli_to_u32, u32_to_milli, Balance, BalanceSide, BankConfigOpt, BorrowOrder, EmodeEntry,
-    InterestRateConfigOpt, PremiumEntry,
+    centi_to_u32, milli_to_u32, u32_to_milli, Balance, BalanceSide, BankConfigOpt, BorrowOrder,
+    BorrowOrderRates, EmodeEntry, InterestRateConfigOpt, PremiumEntry, PriceBias, RebalanceOrder,
+    WrappedI80F48,
 };
 use solana_program_test::BanksClientError;
 use solana_sdk::{
-    instruction::Instruction, pubkey::Pubkey, signature::Keypair, signer::Signer as _,
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signature::Keypair,
+    signer::Signer as _,
     transaction::Transaction,
 };
 
@@ -33,7 +43,7 @@ pub const FLOAT: f64 = 10_000.0;
 pub const COLLATERAL: f64 = 500.0;
 const TAG_STABLE: u16 = 100;
 const TAG_SOL: u16 = 200;
-const TAG_REDEPLOY: u16 = 300;
+const TAG_DESTINATION: u16 = 300;
 const TAG_SECOND_DEBT: u16 = 400;
 const TAG_FIXED: u16 = 500;
 const EMODE_TAG_SOL: u16 = 1;
@@ -85,8 +95,32 @@ fn largest_fit(order: &BorrowOrder, fits: impl Fn(u64) -> bool) -> u64 {
     lo
 }
 
+/// An update that leaves every field of the order as it is.
+pub fn no_update() -> marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+    marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+        amount: None,
+        open_below_apr: None,
+        close_above_apr: None,
+        cooldown_seconds: None,
+        window_seconds: None,
+        keeper_tip: None,
+        open_above_spread: None,
+        close_below_spread: None,
+        max_slippage: None,
+    }
+}
+
 async fn pin_clock(test_f: &TestFixture, ts: i64) {
     test_f.pin_clock(ts, &[PYTH_SOL_FEED, PYTH_USDC_FEED]).await;
+}
+
+/// One more native USDC bank in the fixture's group, at `seed`.
+pub async fn add_usdc_bank(test_f: &TestFixture, seed: u64) -> anyhow::Result<BankFixture> {
+    let config = *DEFAULT_USDC_TEST_BANK_CONFIG;
+    Ok(test_f
+        .marginfi_group
+        .try_lending_pool_add_bank_with_seed(&test_f.usdc_mint, None, config, seed)
+        .await?)
 }
 
 pub struct BorrowOrderFixture {
@@ -95,30 +129,54 @@ pub struct BorrowOrderFixture {
     pub order: Pubkey,
     pub keeper: Keypair,
     pub keeper_usdc: Pubkey,
+    /// Where the keeper receives the collateral a close withdraws to sell.
+    pub keeper_collateral: Pubkey,
+    /// The bank whose deposit a wallet order's close sells, when the params name one.
+    pub collateral: Option<BankFixture>,
     /// The authority's USDC ATA, the only place a wallet fill may deliver to.
     pub owner_usdc: Pubkey,
-    /// A second native USDC bank the order may redeploy into, when the params ask for one.
-    pub redeploy_bank: Option<BankFixture>,
+    /// The native USDC banks the order may deposit into, when the params ask for any. A fill
+    /// deposits into the first unless the test names another.
+    pub destinations: Vec<BankFixture>,
     pub now: i64,
 }
 
 pub struct Params {
+    /// Zero sets no open level.
     pub open_below: u32,
-    /// Repay from the destination bank once the realized rate rises over this; `None` opens only.
+    /// Repay once the realized rate rises over this; `None` opens only.
     pub close_above: Option<u32>,
     pub amount: f64,
     pub cooldown: u32,
     pub window: u32,
     /// Lamports the keeper is paid per fill from the account's fee pool.
     pub keeper_tip: u64,
-    /// Redeploy borrowed funds into a second same-mint bank; otherwise they go to the wallet.
-    pub redeploy: bool,
+    /// Same-mint banks the order may deposit into: none for a wallet order, two or more for a
+    /// reverse order.
+    pub destinations: usize,
     /// USDC a third party borrows before the first reading, so the bank charges a real rate.
     pub utilize: f64,
     /// Charge a 1% premium on USDC borrowed against SOL.
     pub premium: bool,
     /// SOL the borrower posts, at the $10 test oracle.
     pub collateral: f64,
+    /// The margin and cooldown of a reverse order's rebalance order; `None` takes the defaults.
+    pub min_improvement: Option<I80F48>,
+    pub rebalance_cooldown: Option<u64>,
+    /// Open while the destination pays this much over the borrow's cost, and close once it pays
+    /// less than this over it.
+    pub open_spread: Option<u32>,
+    pub close_spread: Option<u32>,
+    /// A wallet order's close sells the borrower's collateral, taking at most this much over what
+    /// it repays. `None` names no collateral bank.
+    pub max_slippage: Option<u32>,
+    /// The collateral sold is $1,000 of the fixed-price token the borrower posts, not their SOL.
+    pub sells_fixed: bool,
+    /// USDC the borrower takes by hand before the order is placed.
+    pub owes: f64,
+    /// USDC of their own the borrower deposits into the first destination before the order is
+    /// placed.
+    pub holds: f64,
 }
 
 impl Default for Params {
@@ -130,18 +188,31 @@ impl Default for Params {
             cooldown: 0,
             window: INTEREST_MIN_WINDOW_SECONDS,
             keeper_tip: 0,
-            redeploy: false,
+            destinations: 0,
             utilize: 0.0,
             premium: false,
             collateral: COLLATERAL,
+            min_improvement: None,
+            rebalance_cooldown: None,
+            open_spread: None,
+            close_spread: None,
+            max_slippage: None,
+            sells_fixed: false,
+            owes: 0.0,
+            holds: 0.0,
         }
     }
 }
 
-/// A redeploying order with a close level, opened while the bank was idle.
+/// The slippage a close that sells collateral is allowed, encoded as the order stores it.
+pub fn slippage(percent: f64) -> u32 {
+    centi_to_u32(I80F48::from_num(percent / 100.0))
+}
+
+/// An order with one destination bank and a close level, opened while the bank was idle.
 pub fn round_trip() -> Params {
     Params {
-        redeploy: true,
+        destinations: 1,
         close_above: Some(apr(150.0)),
         ..Default::default()
     }
@@ -211,21 +282,11 @@ pub async fn setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
     .await
     .key;
 
-    let redeploy_bank = if p.redeploy {
-        Some(
-            test_f
-                .marginfi_group
-                .try_lending_pool_add_bank_with_seed(
-                    &test_f.usdc_mint,
-                    None,
-                    *DEFAULT_USDC_TEST_BANK_CONFIG,
-                    901,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
+    let mut destinations = Vec::new();
+    for i in 0..p.destinations as u64 {
+        let seed = if i == 0 { 901 } else { 909 + i };
+        destinations.push(add_usdc_bank(&test_f, seed).await?);
+    }
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
@@ -236,6 +297,17 @@ pub async fn setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
         .await
         .key;
 
+    let collateral = match (p.max_slippage, p.sells_fixed) {
+        (None, _) => None,
+        (Some(_), false) => Some(sol.clone()),
+        (Some(_), true) => Some(test_f.get_bank(&BankMint::Fixed).clone()),
+    };
+    let sold_mint = &collateral.as_ref().unwrap_or(sol).mint;
+    let keeper_collateral = sold_mint
+        .create_empty_token_account_with_owner(&keeper.pubkey())
+        .await
+        .key;
+
     let order = account_f.borrow_order_pda(usdc.key);
     let fx = BorrowOrderFixture {
         test_f,
@@ -243,10 +315,25 @@ pub async fn setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
         order,
         keeper,
         keeper_usdc,
+        keeper_collateral,
+        collateral,
         owner_usdc,
-        redeploy_bank,
+        destinations,
         now: BASE_TS,
     };
+    if p.sells_fixed {
+        let fixed = fx.fixed();
+        let own = fixed.mint.create_token_account_and_mint_to(500.0).await;
+        fx.account_f
+            .try_bank_deposit(own.key, fixed, 500.0, None)
+            .await?;
+    }
+    if p.owes > 0.0 {
+        fx.user_borrows(p.owes).await?;
+    }
+    if p.holds > 0.0 {
+        fx.user_tops_up_destination(p.holds).await?;
+    }
     fx.place(&p).await?;
     Ok(fx)
 }
@@ -261,7 +348,7 @@ impl BorrowOrderFixture {
     }
 
     pub fn dst(&self) -> &BankFixture {
-        self.redeploy_bank.as_ref().unwrap()
+        &self.destinations[0]
     }
 
     pub async fn advance(&mut self, seconds: i64) {
@@ -318,19 +405,71 @@ impl BorrowOrderFixture {
     }
 
     pub async fn place_on(&self, bank: Pubkey, p: &Params) -> Result<(), BanksClientError> {
-        let ix = self.account_f.make_place_borrow_order_ix(
-            &self.test_f.marginfi_group,
-            bank,
-            self.redeploy_bank.as_ref().map(|b| b.key),
-            marginfi::instruction::MarginfiAccountPlaceBorrowOrder {
-                amount: usdc(p.amount),
-                open_below_apr: p.open_below,
-                close_above_apr: p.close_above,
-                cooldown_seconds: Some(p.cooldown),
-                window_seconds: Some(p.window),
-                keeper_tip: Some(p.keeper_tip),
-            },
-        );
+        let listed: Vec<Pubkey> = self.destinations.iter().map(|b| b.key).collect();
+        self.place_listing(bank, &listed, p).await
+    }
+
+    /// A wallet order with no bank listed, a borrow order with one, a reverse order with more.
+    pub async fn place_listing(
+        &self,
+        bank: Pubkey,
+        listed: &[Pubkey],
+        p: &Params,
+    ) -> Result<(), BanksClientError> {
+        let group_f = &self.test_f.marginfi_group;
+        let (amount, open_below_apr) = (usdc(p.amount), Some(p.open_below));
+        let (cooldown_seconds, window_seconds) = (Some(p.cooldown), Some(p.window));
+        let (close_above_apr, keeper_tip) = (p.close_above, Some(p.keeper_tip));
+        let (open_above_spread, close_below_spread) = (p.open_spread, p.close_spread);
+        let ix = match listed {
+            [] => self.account_f.make_place_wallet_borrow_order_ix(
+                group_f,
+                bank,
+                self.collateral.as_ref().map(|bank| bank.key),
+                marginfi::instruction::MarginfiAccountPlaceWalletBorrowOrder {
+                    amount,
+                    open_below_apr,
+                    close_above_apr,
+                    cooldown_seconds,
+                    window_seconds,
+                    keeper_tip,
+                    max_slippage: p.max_slippage,
+                },
+            ),
+            [destination] => self.account_f.make_place_borrow_order_ix(
+                group_f,
+                bank,
+                *destination,
+                marginfi::instruction::MarginfiAccountPlaceBorrowOrder {
+                    amount,
+                    open_below_apr,
+                    close_above_apr,
+                    cooldown_seconds,
+                    window_seconds,
+                    keeper_tip,
+                    open_above_spread,
+                    close_below_spread,
+                },
+            ),
+            _ => self.account_f.make_place_reverse_borrow_order_ix(
+                group_f,
+                bank,
+                self.usdc().mint.key,
+                listed,
+                marginfi::instruction::MarginfiAccountPlaceReverseBorrowOrder {
+                    amount,
+                    open_below_apr,
+                    close_above_apr,
+                    cooldown_seconds,
+                    window_seconds,
+                    keeper_tip,
+                    open_above_spread,
+                    close_below_spread,
+                    min_improvement: p.min_improvement.map(WrappedI80F48::from),
+                    rebalance_cooldown_seconds: p.rebalance_cooldown,
+                },
+            ),
+        };
         self.process(&[ix], &self.payer()).await
     }
 
@@ -357,80 +496,225 @@ impl BorrowOrderFixture {
         open_below_apr: Option<u32>,
         close_above_apr: Option<u32>,
     ) -> Result<(), BanksClientError> {
-        let payer = self.payer();
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::UpdateBorrowOrder {
-                marginfi_account: self.account_f.key,
-                authority: payer.pubkey(),
-                borrow_order: self.order,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
-                amount,
-                open_below_apr,
-                close_above_apr,
-                cooldown_seconds: None,
-                window_seconds: None,
-                keeper_tip: None,
-            }
-            .data(),
+        let args = marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+            amount,
+            open_below_apr,
+            close_above_apr,
+            ..no_update()
         };
-        self.process(&[ix], &payer).await
+        self.update_with(args, self.own_rebalance_order()).await
+    }
+
+    /// Set the order's open and close spreads; a zero removes one.
+    pub async fn set_spreads(
+        &self,
+        open_above_spread: Option<u32>,
+        close_below_spread: Option<u32>,
+    ) -> Result<(), BanksClientError> {
+        let args = marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+            open_above_spread,
+            close_below_spread,
+            ..no_update()
+        };
+        self.update_with(args, self.own_rebalance_order()).await
+    }
+
+    /// Update the order, passing `rebalance_order` as the one it was placed with.
+    pub async fn update_with(
+        &self,
+        args: marginfi::instruction::MarginfiAccountUpdateBorrowOrder,
+        rebalance_order: Option<Pubkey>,
+    ) -> Result<(), BanksClientError> {
+        self.update_naming(args, rebalance_order, &[]).await
+    }
+
+    /// [`Self::update_with`], with `banks` replacing the ones the order names.
+    pub async fn update_naming(
+        &self,
+        args: marginfi::instruction::MarginfiAccountUpdateBorrowOrder,
+        rebalance_order: Option<Pubkey>,
+        banks: &[Pubkey],
+    ) -> Result<(), BanksClientError> {
+        let ix = self.account_f.make_update_borrow_order_ix(
+            self.order,
+            self.usdc().key,
+            rebalance_order,
+            banks,
+            args,
+        );
+        self.process(&[ix], &self.payer()).await
+    }
+
+    /// Replace the banks the order names: its destinations, or a wallet order's collateral bank.
+    pub async fn set_banks(&self, banks: &[Pubkey]) -> Result<(), BanksClientError> {
+        self.update_naming(no_update(), self.own_rebalance_order(), banks)
+            .await
     }
 
     pub async fn cancel(&self) -> Result<(), BanksClientError> {
+        self.remove_with(self.own_rebalance_order(), true).await
+    }
+
+    /// Close the order, whatever it holds.
+    pub async fn close_order(&self) -> Result<(), BanksClientError> {
+        self.remove_with(self.own_rebalance_order(), false).await
+    }
+
+    /// Cancel the order, or with `cancel` unset close it, passing `rebalance_order` as the one it
+    /// was placed with.
+    pub async fn remove_with(
+        &self,
+        rebalance_order: Option<Pubkey>,
+        cancel: bool,
+    ) -> Result<(), BanksClientError> {
         let payer = self.payer();
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::CancelBorrowOrder {
-                marginfi_account: self.account_f.key,
-                authority: payer.pubkey(),
-                borrow_order: self.order,
-                fee_recipient: payer.pubkey(),
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::MarginfiAccountCancelBorrowOrder {}.data(),
-        };
+        let ix = self.account_f.make_close_borrow_order_ix(
+            self.order,
+            rebalance_order,
+            payer.pubkey(),
+            cancel,
+        );
         self.process(&[ix], &payer).await
     }
 
-    fn record(&self) -> Pubkey {
-        Pubkey::find_program_address(
-            &[BORROW_ORDER_RECORD_SEED.as_bytes(), self.order.as_ref()],
-            &marginfi::ID,
-        )
-        .0
+    /// The account's rebalance order for USDC, which a reverse order is placed with.
+    pub fn rebalance_order(&self) -> Pubkey {
+        self.account_f.rebalance_order_pda(self.usdc().mint.key)
     }
 
-    fn start_accounts(&self) -> marginfi::accounts::StartBorrowOrderFill {
-        marginfi::accounts::StartBorrowOrderFill {
-            group: self.test_f.marginfi_group.key,
-            marginfi_account: self.account_f.key,
-            borrow_order: self.order,
-            bank: self.usdc().key,
-            executor: self.keeper.pubkey(),
-            borrow_order_record: self.record(),
-            fee_payer: self.keeper.pubkey(),
-            instruction_sysvar: solana_instructions_sysvar::id(),
-            system_program: anchor_lang::system_program::ID,
+    /// The rebalance order the fixture's own order was placed with, if it is a reverse order.
+    fn own_rebalance_order(&self) -> Option<Pubkey> {
+        (self.destinations.len() > 1).then(|| self.rebalance_order())
+    }
+
+    pub async fn rebalance_order_state(&self) -> RebalanceOrder {
+        self.test_f
+            .load_and_deserialize::<RebalanceOrder>(&self.rebalance_order())
+            .await
+    }
+
+    /// The keeper's rebalance out of `from` into each listed bank of `into`. `whole` closes the
+    /// source balance, and `end` is given `borrow_order` as the order holding the rebalance order.
+    pub async fn rebalance_ixs(
+        &self,
+        from: &BankFixture,
+        into: &[(&BankFixture, f64)],
+        whole: bool,
+        borrow_order: Option<Pubkey>,
+    ) -> Vec<Instruction> {
+        let listed = self.rebalance_order_state().await;
+        let listed = &listed.allowed_banks[..listed.allowed_bank_count as usize];
+        let ref_banks: Vec<RebalanceBankMeta> = listed
+            .iter()
+            .map(|bank| self.priced_bank_meta(*bank))
+            .collect();
+        let index_of = |bank: &BankFixture| {
+            let index = listed.iter().position(|key| *key == bank.key);
+            index.unwrap() as u8
+        };
+        let moves = into
+            .iter()
+            .map(|(to, ui)| rebalance_move(index_of(from), index_of(to), *ui))
+            .collect();
+
+        let seq = self.account_f.load().await.rebalance_execution_seq;
+        let record = record_pda_at(self.account_f.key, seq);
+        let keeper = self.keeper.pubkey();
+        let mut ixs = vec![
+            self.account_f
+                .make_rebalance_start_ix(
+                    ref_banks.clone(),
+                    moves,
+                    seq,
+                    self.rebalance_order(),
+                    record,
+                    keeper,
+                    keeper,
+                )
+                .await,
+        ];
+        let total: f64 = into.iter().map(|(_, ui)| ui).sum();
+        ixs.push(
+            self.account_f
+                .make_withdraw_ix_with_authority(
+                    self.keeper_usdc,
+                    from,
+                    total,
+                    whole.then_some(true),
+                    keeper,
+                )
+                .await,
+        );
+        for (to, ui) in into {
+            ixs.push(self.deposit_ix(to, *ui).await);
         }
+        // The health set holds the listed banks the account has a balance in once the legs land.
+        let account = self.account_f.load().await;
+        let held_after = |bank: &Pubkey| {
+            into.iter().any(|(to, _)| to.key == *bank)
+                || (account.lending_account.get_balance(bank).is_some()
+                    && !(whole && *bank == from.key))
+        };
+        let emptied = listed.iter().copied().filter(|b| !held_after(b)).collect();
+        ixs.push(
+            self.account_f
+                .make_rebalance_end_ix_observing(
+                    ref_banks,
+                    emptied,
+                    vec![],
+                    self.rebalance_order(),
+                    borrow_order,
+                    record,
+                    keeper,
+                )
+                .await,
+        );
+        ixs
+    }
+
+    /// The keeper moves the order's whole deposit of `ui` USDC from `from` into `to`.
+    pub async fn rebalance(
+        &self,
+        from: &BankFixture,
+        to: &BankFixture,
+        ui: f64,
+    ) -> Result<(), BanksClientError> {
+        let ixs = self
+            .rebalance_ixs(from, &[(to, ui)], true, Some(self.order))
+            .await;
+        self.process(&ixs, &self.keeper).await
+    }
+
+    fn start_ix(&self, asset_bank: Option<Pubkey>, open: bool) -> Instruction {
+        self.account_f.make_start_borrow_order_fill_ix(
+            self.test_f.marginfi_group.key,
+            self.order,
+            self.usdc().key,
+            asset_bank,
+            self.keeper.pubkey(),
+            open,
+            vec![],
+        )
+    }
+
+    fn first_destination(&self) -> Option<Pubkey> {
+        self.destinations.first().map(|b| b.key)
     }
 
     pub fn start_open_ix(&self) -> Instruction {
-        Instruction {
-            program_id: marginfi::ID,
-            accounts: self.start_accounts().to_account_metas(Some(true)),
-            data: marginfi::instruction::MarginfiAccountStartBorrowOrderOpen {}.data(),
-        }
+        self.start_open_ix_into(self.first_destination())
+    }
+
+    pub fn start_open_ix_into(&self, destination: Option<Pubkey>) -> Instruction {
+        self.start_ix(destination, true)
     }
 
     pub fn start_close_ix(&self) -> Instruction {
-        Instruction {
-            program_id: marginfi::ID,
-            accounts: self.start_accounts().to_account_metas(Some(true)),
-            data: marginfi::instruction::MarginfiAccountStartBorrowOrderClose {}.data(),
-        }
+        self.start_close_ix_from(self.first_destination())
+    }
+
+    pub fn start_close_ix_from(&self, destination: Option<Pubkey>) -> Instruction {
+        self.start_ix(destination, false)
     }
 
     pub async fn borrow_ix_for(
@@ -476,43 +760,96 @@ impl BorrowOrderFixture {
 
     /// `opened` and `closed` are the balances the legs create or empty mid-transaction, which the
     /// health set has to include or leave out.
-    async fn end_ix(&self, open: bool, opened: Vec<Pubkey>, closed: Vec<Pubkey>) -> Instruction {
-        let accounts = marginfi::accounts::EndBorrowOrderFill {
-            group: self.test_f.marginfi_group.key,
-            marginfi_account: self.account_f.key,
-            borrow_order: self.order,
-            bank: self.usdc().key,
-            destination_bank: self.redeploy_bank.as_ref().map(|b| b.key),
-            executor: self.keeper.pubkey(),
-            borrow_order_record: self.record(),
-            fee_pool: self.account_f.rebalance_fee_pool_pda(),
-            system_program: anchor_lang::system_program::ID,
-        }
-        .to_account_metas(Some(true));
-        let data = if open {
-            marginfi::instruction::MarginfiAccountEndBorrowOrderOpen {}.data()
+    async fn end_ix(
+        &self,
+        open: bool,
+        destination: Option<Pubkey>,
+        opened: Vec<Pubkey>,
+        closed: Vec<Pubkey>,
+    ) -> Instruction {
+        // The banks `end` prices: every listed bank when a reverse order picks its destination,
+        // which it does while it holds no deposit, otherwise the destination alone.
+        let mut order = self.order_state().await;
+        order.forget_emptied_deposit_bank(&self.account_f.load().await);
+        let picks = open && order.is_reverse() && !order.has_deposit_bank();
+        let priced: Vec<Pubkey> = if picks {
+            order.destinations().to_vec()
         } else {
-            marginfi::instruction::MarginfiAccountEndBorrowOrderClose {}.data()
+            destination.into_iter().collect()
         };
-        let mut end = Instruction {
-            program_id: marginfi::ID,
-            accounts,
-            data,
+        self.end_ix_pricing(open, destination, opened, closed, priced)
+            .await
+    }
+
+    /// [`Self::end_ix`] with the blocks of the `priced` banks ahead of the health set.
+    async fn end_ix_pricing(
+        &self,
+        open: bool,
+        destination: Option<Pubkey>,
+        opened: Vec<Pubkey>,
+        closed: Vec<Pubkey>,
+        priced: Vec<Pubkey>,
+    ) -> Instruction {
+        let priced: Vec<RebalanceBankMeta> = priced
+            .into_iter()
+            .map(|bank| self.priced_bank_meta(bank))
+            .collect();
+        self.account_f
+            .make_end_borrow_order_fill_ix(
+                self.test_f.marginfi_group.key,
+                self.order,
+                self.usdc().key,
+                destination,
+                self.keeper.pubkey(),
+                open,
+                &priced,
+                opened,
+                closed,
+            )
+            .await
+    }
+
+    /// The block an `end` reads to price `bank`: the bank, then its oracle. The fixed-price bank
+    /// has none.
+    pub fn priced_bank_meta(&self, bank: Pubkey) -> RebalanceBankMeta {
+        let feed = if bank == self.fixed().key {
+            return RebalanceBankMeta::new(bank, vec![]);
+        } else if bank == self.sol().key {
+            PYTH_SOL_FEED
+        } else {
+            PYTH_USDC_FEED
         };
-        end.accounts.extend(
-            self.account_f
-                .load_observation_account_metas(opened, closed)
-                .await,
-        );
-        end
+        let oracle = get_oracle_id_from_feed_id(feed).unwrap_or(feed);
+        RebalanceBankMeta::new(bank, vec![AccountMeta::new_readonly(oracle, false)])
     }
 
     pub async fn end_open_ix(&self, opened: Vec<Pubkey>) -> Instruction {
-        self.end_ix(true, opened, vec![]).await
+        self.end_open_ix_into(self.first_destination(), opened)
+            .await
+    }
+
+    pub async fn end_open_ix_into(
+        &self,
+        destination: Option<Pubkey>,
+        opened: Vec<Pubkey>,
+    ) -> Instruction {
+        self.end_ix(true, destination, opened, vec![]).await
+    }
+
+    /// An open's `end` that passes the blocks of the `priced` banks, whatever the fill needs.
+    pub async fn end_open_ix_pricing(
+        &self,
+        destination: Pubkey,
+        opened: Vec<Pubkey>,
+        priced: Vec<Pubkey>,
+    ) -> Instruction {
+        self.end_ix_pricing(true, Some(destination), opened, vec![], priced)
+            .await
     }
 
     pub async fn end_close_ix(&self, closed: Vec<Pubkey>) -> Instruction {
-        self.end_ix(false, vec![], closed).await
+        self.end_ix(false, self.first_destination(), vec![], closed)
+            .await
     }
 
     pub async fn fill(&self, ui_amount: f64) -> Result<(), BanksClientError> {
@@ -520,11 +857,31 @@ impl BorrowOrderFixture {
     }
 
     pub async fn fill_native(&self, amount: u64) -> Result<(), BanksClientError> {
+        self.fill_native_into(self.destinations.first(), amount)
+            .await
+    }
+
+    /// A fill that deposits `ui_amount` into `destination`, one of the listed banks.
+    pub async fn fill_into(
+        &self,
+        destination: &BankFixture,
+        ui_amount: f64,
+    ) -> Result<(), BanksClientError> {
+        self.fill_native_into(Some(destination), usdc(ui_amount))
+            .await
+    }
+
+    async fn fill_native_into(
+        &self,
+        destination: Option<&BankFixture>,
+        amount: u64,
+    ) -> Result<(), BanksClientError> {
         let usdc = self.usdc();
         let ui = amount as f64 / 1e6;
-        let mut ixs = vec![self.start_open_ix()];
+        let destination_key = destination.map(|b| b.key);
+        let mut ixs = vec![self.start_open_ix_into(destination_key)];
         let mut opened = vec![usdc.key];
-        match &self.redeploy_bank {
+        match destination {
             Some(dst) => {
                 ixs.push(self.borrow_ix(usdc, self.keeper_usdc, ui).await);
                 ixs.push(self.deposit_ix(dst, ui).await);
@@ -532,21 +889,216 @@ impl BorrowOrderFixture {
             }
             None => ixs.push(self.borrow_ix(usdc, self.owner_usdc, ui).await),
         }
-        ixs.push(self.end_open_ix(opened).await);
+        ixs.push(self.end_open_ix_into(destination_key, opened).await);
         self.process(&ixs, &self.keeper).await
     }
 
     /// Withdraw `ui` USDC from the destination and repay it, or the whole debt with `all`.
     pub async fn close(&self, ui: f64, all: bool) -> Result<(), BanksClientError> {
+        self.close_from(self.dst(), ui, all).await
+    }
+
+    /// The same close, withdrawing from `destination`.
+    pub async fn close_from(
+        &self,
+        destination: &BankFixture,
+        ui: f64,
+        all: bool,
+    ) -> Result<(), BanksClientError> {
         let usdc = self.usdc();
         let closed = if all { vec![usdc.key] } else { vec![] };
+        let mut start = self.start_close_ix_from(Some(destination.key));
+        // A close on the spread reads what the destination pays from its block.
+        if self.order_state().await.close_below_spread > 0 {
+            self.priced_bank_meta(destination.key)
+                .append_to(&mut start.accounts);
+        }
         let ixs = [
-            self.start_close_ix(),
-            self.withdraw_ix(self.dst(), ui).await,
+            start,
+            self.withdraw_ix(destination, ui).await,
             self.repay_ix(usdc, ui, all).await,
-            self.end_close_ix(closed).await,
+            self.end_ix(false, Some(destination.key), vec![], closed)
+                .await,
         ];
         self.process(&ixs, &self.keeper).await
+    }
+
+    /// The bank whose deposit the order's close sells.
+    pub fn sold(&self) -> &BankFixture {
+        self.collateral.as_ref().unwrap()
+    }
+
+    /// A close that sells collateral: withdraw `sold` of its atoms to the keeper (all with
+    /// `sell_all`) and repay `repaid` USDC atoms of the keeper's own (the debt with `repay_all`).
+    pub async fn sell_close_ixs(
+        &self,
+        sold: u64,
+        sell_all: bool,
+        repaid: u64,
+        repay_all: bool,
+    ) -> Vec<Instruction> {
+        let (usdc, collateral) = (self.usdc(), self.sold());
+        let keeper = self.keeper.pubkey();
+        let mut start = self.start_close_ix_from(Some(collateral.key));
+        start.accounts.extend(
+            self.account_f
+                .load_observation_account_metas(vec![], vec![])
+                .await,
+        );
+        let decimals = collateral.mint.mint.decimals as i32;
+        let withdraw = self
+            .account_f
+            .make_withdraw_ix_with_authority(
+                self.keeper_collateral,
+                collateral,
+                sold as f64 / 10f64.powi(decimals),
+                sell_all.then_some(true),
+                keeper,
+            )
+            .await;
+        let repay = self.repay_ix(usdc, repaid as f64 / 1e6, repay_all).await;
+        let mut closed = Vec::new();
+        if sell_all {
+            closed.push(collateral.key);
+        }
+        if repay_all {
+            closed.push(usdc.key);
+        }
+        let end = self
+            .end_ix_pricing(
+                false,
+                Some(collateral.key),
+                vec![],
+                closed,
+                vec![collateral.key, usdc.key],
+            )
+            .await;
+        vec![start, withdraw, repay, end]
+    }
+
+    /// [`Self::sell_close_ixs`] of part of the collateral, sent by the keeper.
+    pub async fn sell_close(
+        &self,
+        sold: u64,
+        repaid: u64,
+        repay_all: bool,
+    ) -> Result<(), BanksClientError> {
+        let ixs = self.sell_close_ixs(sold, false, repaid, repay_all).await;
+        self.process(&ixs, &self.keeper).await
+    }
+
+    /// The debt shares a repay leg of `repaid` USDC atoms retires.
+    pub async fn shares_repaid_by(&self, repaid: u64) -> I80F48 {
+        let bank = self.usdc().load().await;
+        bank.get_liability_shares(I80F48::from_num(repaid)).unwrap()
+    }
+
+    /// What a repay leg of USDC atoms pays down, as the close reads it off the shares.
+    pub async fn paid(&self) -> impl Fn(u64) -> I80F48 {
+        let bank = self.usdc().load().await;
+        move |repaid| {
+            let shares = bank.get_liability_shares(I80F48::from_num(repaid)).unwrap();
+            bank.get_liability_amount(shares).unwrap()
+        }
+    }
+
+    pub async fn paid_by(&self, repaid: u64) -> I80F48 {
+        self.paid().await(repaid)
+    }
+
+    /// The fewest USDC atoms a close may repay when the order's source can cover `reachable`.
+    pub async fn least_repay(&self, reachable: I80F48) -> u64 {
+        let floor = I80F48::from_num(self.order_state().await.close_floor(reachable));
+        let dust = I80F48::from_num(BORROW_ORDER_FILL_DUST_ATOMS);
+        let paid = self.paid().await;
+        let mut repaid = (floor - dust).to_num::<u64>();
+        while paid(repaid) + dust < floor {
+            repaid += 1;
+        }
+        repaid
+    }
+
+    /// The worth of atoms of the collateral at `price`.
+    async fn sold_value_at(&self, price: I80F48) -> impl Fn(u64) -> I80F48 {
+        let bank = self.sold().load().await;
+        move |atoms| {
+            let shares = bank.get_asset_shares(I80F48::from_num(atoms)).unwrap();
+            let amount = bank.get_asset_amount(shares).unwrap();
+            calc_value(amount, price, bank.mint_decimals, None).unwrap()
+        }
+    }
+
+    /// The worth of atoms of the collateral at the high end of its price band.
+    pub async fn sold_value(&self) -> impl Fn(u64) -> I80F48 {
+        let price = self.sold().get_price_biased(Some(PriceBias::High)).await;
+        self.sold_value_at(price).await
+    }
+
+    /// The worth of `paid` USDC atoms at the low end of the USDC price band.
+    pub async fn paid_value(&self, paid: I80F48) -> I80F48 {
+        let price = self.usdc().get_price_biased(Some(PriceBias::Low)).await;
+        calc_value(paid, price, 6, None).unwrap()
+    }
+
+    /// The most collateral atoms a close may sell for a payment of USDC atoms, with the collateral
+    /// priced at `sold_price` and USDC at `paid_price`.
+    pub async fn sale_allowance_at(
+        &self,
+        sold_price: I80F48,
+        paid_price: I80F48,
+    ) -> impl Fn(I80F48) -> u64 {
+        let order = self.order_state().await;
+        let value_of = self.sold_value_at(sold_price).await;
+        move |paid| {
+            let paid_value = calc_value(paid, paid_price, 6, None).unwrap();
+            let allowance = order.collateral_allowance(paid_value).unwrap();
+            let (mut lo, mut hi) = (0u64, 1u64);
+            while value_of(hi) <= allowance {
+                hi *= 2;
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if value_of(mid) <= allowance {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        }
+    }
+
+    /// [`Self::sale_allowance_at`] the prices a close reads: the collateral's high, USDC's low.
+    pub async fn sale_allowance_model(&self) -> impl Fn(I80F48) -> u64 {
+        let sold_price = self.sold().get_price_biased(Some(PriceBias::High)).await;
+        let paid_price = self.usdc().get_price_biased(Some(PriceBias::Low)).await;
+        self.sale_allowance_at(sold_price, paid_price).await
+    }
+
+    pub async fn sale_allowance(&self, paid: I80F48) -> u64 {
+        self.sale_allowance_model().await(paid)
+    }
+
+    /// The fixture naming the borrower's SOL, or the fixed-price bank, as the bank a close sells.
+    pub fn with_collateral(mut self, sol: bool) -> Self {
+        let bank = if sol { self.sol() } else { self.fixed() };
+        self.collateral = Some(bank.clone());
+        self
+    }
+
+    /// What the account holds in the collateral bank, in its mint's atoms.
+    pub async fn collateral_held(&self) -> I80F48 {
+        self.deposited_in(self.sold()).await
+    }
+
+    pub async fn keeper_collateral_balance(&self) -> u64 {
+        balance_of(self.test_f.context.clone(), self.keeper_collateral).await
+    }
+
+    /// Give the keeper `ui` USDC of its own to repay with.
+    pub async fn fund_keeper_usdc(&self, ui: f64) {
+        let mut mint = self.usdc().mint.clone();
+        mint.mint_to(&self.keeper_usdc, ui).await;
     }
 
     async fn sync(&self) {
@@ -597,8 +1149,60 @@ impl BorrowOrderFixture {
 
     /// Charge `rate` on USDC borrowed against what sits in the destination bank.
     pub async fn price_destination_collateral(&self, rate: u32) -> Result<(), BanksClientError> {
-        self.price_collateral(self.dst(), TAG_REDEPLOY, TAG_STABLE, rate)
+        self.price_listed_collateral(self.dst(), rate).await
+    }
+
+    /// Charge `rate` on USDC borrowed against what sits in `bank`, one of the listed banks.
+    pub async fn price_listed_collateral(
+        &self,
+        bank: &BankFixture,
+        rate: u32,
+    ) -> Result<(), BanksClientError> {
+        self.price_collateral(bank, TAG_DESTINATION, TAG_STABLE, rate)
             .await
+    }
+
+    /// A lender puts `lent` USDC into `bank` and a third party borrows `borrowed` of it, so the
+    /// bank pays a supply rate.
+    pub async fn lend_out(
+        &self,
+        bank: &BankFixture,
+        lent: f64,
+        borrowed: f64,
+    ) -> anyhow::Result<()> {
+        let lender = self.test_f.create_marginfi_account().await;
+        let lender_usdc = bank.mint.create_token_account_and_mint_to(lent).await;
+        lender
+            .try_bank_deposit(lender_usdc.key, bank, lent, None)
+            .await?;
+        drive_rate(&self.test_f, bank, borrowed, borrowed / 10.0 * 3.0).await
+    }
+
+    /// [`Self::lend_out`], then a full window of history at the rate each listed bank now pays, so
+    /// a rebalance between them is judged on those rates at once.
+    pub async fn lend_out_with_history(
+        &self,
+        bank: &BankFixture,
+        lent: f64,
+        borrowed: f64,
+    ) -> anyhow::Result<()> {
+        self.lend_out(bank, lent, borrowed).await?;
+        for listed in &self.destinations {
+            self.test_f
+                .marginfi_group
+                .try_accrue_interest(listed)
+                .await?;
+            listed.seed_native_rate_history().await;
+        }
+        Ok(())
+    }
+
+    /// The supply rate `bank` pays with `extra` more USDC atoms deposited into it.
+    pub async fn supply_rate_with(&self, bank: &BankFixture, extra: u64) -> I80F48 {
+        NativeRateModel::new(&bank.load().await)
+            .unwrap()
+            .rate_at(extra)
+            .unwrap()
     }
 
     /// Charge `rate` on the second debt against what sits in the destination bank.
@@ -606,7 +1210,7 @@ impl BorrowOrderFixture {
         &self,
         rate: u32,
     ) -> Result<(), BanksClientError> {
-        self.price_collateral(self.dst(), TAG_REDEPLOY, TAG_SECOND_DEBT, rate)
+        self.price_collateral(self.dst(), TAG_DESTINATION, TAG_SECOND_DEBT, rate)
             .await
     }
 
@@ -724,16 +1328,16 @@ impl BorrowOrderFixture {
     }
 
     /// The premium rate (milli-u32 encoding) the account's debt in `debt` pays once an open of each
-    /// size lands. A redeploying fill's deposit sits in the collateral mix.
+    /// size lands. The deposit of a fill into a bank sits in the collateral mix.
     async fn premium_rate_after_fill(&self, debt: &BankFixture) -> impl Fn(u64) -> u32 {
         let group = self.test_f.marginfi_group.load().await;
         let debt = debt.load().await;
         let account = self.account_f.load().await;
         let mut collateral = Vec::new();
-        for (bank_f, redeployed) in [
+        for (bank_f, destination) in [
             (Some(self.sol()), false),
             (Some(self.fixed()), false),
-            (self.redeploy_bank.as_ref(), true),
+            (self.destinations.first(), true),
         ] {
             let Some(bank_f) = bank_f else { continue };
             let bank = bank_f.load().await;
@@ -746,14 +1350,14 @@ impl BorrowOrderFixture {
                 .unwrap_or(I80F48::ZERO);
             let held = bank.get_asset_amount(shares).unwrap();
             let price = I80F48::from_num(bank_f.get_price().await);
-            collateral.push((bank, held, price, redeployed));
+            collateral.push((bank, held, price, destination));
         }
         move |fill| {
             if debt.flags & PREMIUM_ACTIVE == 0 {
                 return 0;
             }
-            let legs = collateral.iter().map(|(bank, held, price, redeployed)| {
-                let amount = match redeployed {
+            let legs = collateral.iter().map(|(bank, held, price, destination)| {
+                let amount = match destination {
                     true => *held + I80F48::from_num(fill),
                     false => *held,
                 };
@@ -777,21 +1381,46 @@ impl BorrowOrderFixture {
         self.premium_rate_after_fill(self.fixed_low()).await
     }
 
-    /// Whether an open of each size leaves the bank's realized rate and its spot rate, each plus
-    /// `premium`, under the level.
+    /// Whether the order may open at each size, at the `premium` that size leaves. A spread is
+    /// read off what the first destination has paid and pays with the fill in.
     async fn fits(&self, premium: impl Fn(u64) -> I80F48) -> impl Fn(u64) -> bool {
         let (realized, _) = self.bank_rates().await;
         let order = self.order_state().await;
         let bank = self.usdc().load().await;
         let group = self.test_f.marginfi_group.load().await;
+        let supply = match self.destinations.first() {
+            Some(destination) if order.has_spread() => Some(self.supply_model(destination).await),
+            _ => None,
+        };
         move |x| {
-            let premium = premium(x);
-            order.opens_at(realized, premium)
-                && order.opens_at(borrow_rate_at(&bank, &group, x).unwrap(), premium)
+            let realized = BorrowOrderRates {
+                borrow_apr: realized,
+                supply_apr: supply.as_ref().and_then(|(realized, _)| *realized),
+            };
+            let left = BorrowOrderRates {
+                borrow_apr: borrow_rate_at(&bank, &group, x).unwrap(),
+                supply_apr: supply.as_ref().map(|(_, model)| model.rate_at(x).unwrap()),
+            };
+            order.may_open(realized, left, premium(x))
         }
     }
 
-    /// The largest open that prices under the order's level at the premium it will pay.
+    /// What `bank` has paid its depositors over the order's window, `None` while its readings do
+    /// not reach back that far, and its rate model as of now.
+    pub async fn supply_model(&self, bank: &BankFixture) -> (Option<I80F48>, NativeRateModel) {
+        self.test_f
+            .marginfi_group
+            .try_accrue_interest(bank)
+            .await
+            .unwrap();
+        let state = bank.load().await;
+        let window = self.order_state().await.window_seconds;
+        let index = yield_index_of(&state, I80F48::ONE).unwrap();
+        let realized = maybe_realized_supply_apr(&state, window, index, self.now).unwrap();
+        (realized, NativeRateModel::new(&state).unwrap())
+    }
+
+    /// The largest open the order's triggers admit at the premium it will pay.
     pub async fn max_fill(&self) -> u64 {
         let fits = self.fits(self.premium_after_fill().await).await;
         largest_fit(&self.order_state().await, fits)
@@ -875,9 +1504,7 @@ impl BorrowOrderFixture {
         let bank = self.usdc().load().await;
         let shares = account
             .lending_account
-            .get_balance(&self.usdc().key)
-            .map(|b| I80F48::from(b.liability_shares))
-            .unwrap_or(I80F48::ZERO);
+            .liability_shares_in(&self.usdc().key);
         (bank.get_liability_amount(shares).unwrap(), shares)
     }
 
@@ -888,21 +1515,35 @@ impl BorrowOrderFixture {
             .await
     }
 
-    pub async fn user_tops_up_destination(&self, ui: f64) -> Result<(), BanksClientError> {
-        let own = self.usdc().mint.create_token_account_and_mint_to(ui).await;
+    /// The borrower withdraws by hand all they hold in `bank`, one of the listed banks.
+    pub async fn user_empties(&self, bank: &BankFixture) -> Result<(), BanksClientError> {
+        let own = self.usdc().mint.create_empty_token_account().await.key;
         self.account_f
-            .try_bank_deposit(own.key, self.dst(), ui, None)
+            .try_bank_withdraw(own, bank, 0.0, Some(true))
             .await
     }
 
-    pub async fn redeployed(&self) -> I80F48 {
+    pub async fn user_tops_up_destination(&self, ui: f64) -> Result<(), BanksClientError> {
+        self.user_tops_up(self.dst(), ui).await
+    }
+
+    /// The borrower deposits `ui` USDC of their own into `bank`.
+    pub async fn user_tops_up(&self, bank: &BankFixture, ui: f64) -> Result<(), BanksClientError> {
+        let own = self.usdc().mint.create_token_account_and_mint_to(ui).await;
+        self.account_f
+            .try_bank_deposit(own.key, bank, ui, None)
+            .await
+    }
+
+    pub async fn deposited(&self) -> I80F48 {
+        self.deposited_in(self.dst()).await
+    }
+
+    /// What the account holds in `bank`, one of the listed banks.
+    pub async fn deposited_in(&self, bank: &BankFixture) -> I80F48 {
         let account = self.account_f.load().await;
-        let shares = account
-            .lending_account
-            .get_balance(&self.dst().key)
-            .map(|b| I80F48::from(b.asset_shares))
-            .unwrap_or(I80F48::ZERO);
-        self.dst().load().await.get_asset_amount(shares).unwrap()
+        let shares = account.lending_account.asset_shares_in(&bank.key);
+        bank.load().await.get_asset_amount(shares).unwrap()
     }
 
     /// What `filled` reads after repaying `repaid` USDC.
@@ -988,6 +1629,11 @@ impl BorrowOrderFixture {
     pub async fn open_then_spike(&mut self) -> anyhow::Result<(MarginfiAccountFixture, Pubkey)> {
         self.advance(WINDOW).await;
         self.fill(1_000.0).await?;
+        self.come_due().await
+    }
+
+    /// Hold the borrow bank over the tests' close level for a window.
+    pub async fn come_due(&mut self) -> anyhow::Result<(MarginfiAccountFixture, Pubkey)> {
         let driver = self.spike_utilization(0.8).await?;
         self.advance(WINDOW).await;
         Ok(driver)

@@ -567,6 +567,39 @@ export const deriveBorrowOrderRecordPda = (
   );
 };
 
+export const deriveRebalanceOrder = (
+  programId: PublicKey,
+  marginfiAccount: PublicKey,
+  mint: PublicKey,
+) => {
+  return PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("rebalance_order", "utf-8"),
+      marginfiAccount.toBuffer(),
+      mint.toBuffer(),
+    ],
+    programId,
+  );
+};
+
+/** The record of the account's rebalance execution number `seq`. */
+export const deriveRebalanceRecord = (
+  programId: PublicKey,
+  marginfiAccount: PublicKey,
+  seq: bigint,
+) => {
+  const seqBytes = Buffer.alloc(8);
+  seqBytes.writeBigUInt64LE(seq);
+  return PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("rebalance_record", "utf-8"),
+      marginfiAccount.toBuffer(),
+      seqBytes,
+    ],
+    programId,
+  );
+};
+
 export const deriveRebalanceFeePool = (
   programId: PublicKey,
   marginfiAccount: PublicKey,

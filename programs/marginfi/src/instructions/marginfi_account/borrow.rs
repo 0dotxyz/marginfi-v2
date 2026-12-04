@@ -213,7 +213,7 @@ pub fn lending_account_borrow<'info>(
     }
 
     // Inside a borrow-order fill, `end_borrow_order_open` runs the health, breaker and premium
-    // passes once over the post-fill balances, so a redeployed deposit collateralizes its borrow.
+    // passes once, over the post-fill balances with the deposit of what was borrowed in them.
     let in_borrow_order = marginfi_account.get_flag(ACCOUNT_IN_BORROW_ORDER);
     if !in_borrow_order {
         // Check account health, if below threshold fail transaction

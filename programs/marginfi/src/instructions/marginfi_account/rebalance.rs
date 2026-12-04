@@ -45,8 +45,7 @@ use crate::{
     constants::PROGRAM_VERSION,
     events::{
         AccountEventHeader, KeeperCloseRebalanceOrderEvent,
-        MarginfiAccountCloseRebalanceOrderEvent, MarginfiAccountPlaceRebalanceOrderEvent,
-        MarginfiAccountUpdateRebalanceOrderEvent, RebalanceExecutedEvent,
+        MarginfiAccountCloseRebalanceOrderEvent, RebalanceExecutedEvent,
         RebalanceFeePoolTopUpEvent, RebalanceFeePoolWithdrawEvent, RebalanceTipSettledEvent,
     },
     ix_utils::{
@@ -57,90 +56,44 @@ use crate::{
     prelude::*,
     state::{
         bank::BankImpl,
+        borrow_order::BorrowOrderImpl,
         marginfi_account::{
-            calc_value, check_account_maint_health, get_remaining_accounts_per_bank,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            calc_value, check_account_maint_health, run_cb_price_gate, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         rate::{
-            self, rate_at, rate_of, realized_supply_apr, venue_multiplier, yield_index_of,
-            NativeRateModel, RewardsAccounts,
+            deposit_capacity_of, rate_at, rate_of, realized_supply_apr, to_native, underlying_of,
+            venue_multiplier, yield_index_of, NativeRateModel,
         },
-        rebalance::{RebalanceOrderImpl, RebalanceRecordImpl},
+        rebalance::{
+            accrue_native_bank, emit_rebalance_order_updated, fee_pool_spendable,
+            init_rebalance_order, parse_rebalance_banks, pay_from_fee_pool, ParsedBank,
+            RebalanceOrderImpl, RebalanceRecordImpl,
+        },
     },
     utils::is_integration_asset_tag,
 };
 use anchor_lang::{
     prelude::*,
-    solana_program::{
-        program::{invoke, invoke_signed},
-        system_instruction,
-    },
+    solana_program::{program::invoke, system_instruction},
 };
 use anchor_spl::token_interface::Mint;
 use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
-        ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOLEND, EXP_10_I80F48, PREMIUM_ACTIVE,
-        REBALANCE_DEFAULT_COOLDOWN_SECONDS, REBALANCE_DEFAULT_MIN_IMPROVEMENT,
-        REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED,
+        ASSET_TAG_SOLEND, PREMIUM_ACTIVE, REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED,
+        REBALANCE_RECORD_SEED,
     },
-    pdas::derive_juplend_rate_model,
     types::{
-        BalanceSide, Bank, HealthCache, MarginfiAccount, MarginfiGroup, OrderTagType,
+        BalanceSide, Bank, BorrowOrder, HealthCache, MarginfiAccount, MarginfiGroup, OrderTagType,
         RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank, WrappedI80F48,
         ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
         MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES, ORDER_BLOCKING_FLAGS,
     },
 };
-
-/// Underlying-token amount (whole-token UI units) of a raw native token amount in `bank`:
-/// `native × venue_multiplier`, EXCLUDING the oracle price. Every referenced bank holds the SAME mint,
-/// so conservation is proven on token principal, not USD value. This is immune to per-bank oracle
-/// divergence: a keeper cannot skim tokens by moving them between same-mint banks whose oracles
-/// disagree, because price never enters the count. The oracle price is used only by the health check.
-fn underlying_of(amount_native: I80F48, bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
-    calc_value(amount_native, multiplier, bank.get_balance_decimals(), None)
-}
-
-/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
-/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
-fn deposit_capacity_of<'info>(
-    bank: &Bank,
-    multiplier: I80F48,
-    oracle_ais: &'info [AccountInfo<'info>],
-    clock: &Clock,
-) -> MarginfiResult<I80F48> {
-    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
-    // converts through the venue multiplier; the venue's is already in native units of the mint.
-    let own = match bank.get_remaining_deposit_capacity()? {
-        u64::MAX => I80F48::MAX,
-        native => underlying_of(I80F48::from_num(native), bank, multiplier)?,
-    };
-    let venue = match rate::venue_remaining_capacity(bank, oracle_ais, clock)? {
-        Some(u64::MAX) | None => I80F48::MAX,
-        Some(native) => calc_value(
-            I80F48::from_num(native),
-            I80F48::ONE,
-            bank.mint_decimals,
-            None,
-        )?,
-    };
-    Ok(own.min(venue))
-}
-
-/// A whole-token UI amount as raw native units of the mint, the form venue rate models take. Inverse
-/// of the scaling `underlying_of` applies.
-fn to_native(mint_decimals: u8, amount: I80F48) -> MarginfiResult<u64> {
-    amount
-        .checked_mul(EXP_10_I80F48[mint_decimals as usize])
-        .ok_or_else(math_error!())?
-        .checked_to_num::<u64>()
-        .ok_or_else(math_error!())
-        .map_err(Into::into)
-}
 
 /// Underlying-token amount (whole-token UI units) of the user's asset position in `bank`. Returns 0 if
 /// the user holds no balance there (e.g. the source balance after a full move).
@@ -185,48 +138,21 @@ pub fn place_rebalance_order(
     amount: Option<u64>,
     keeper_tip: Option<u64>,
 ) -> MarginfiResult {
-    // User-owned policy with sensible defaults: 5% min improvement, 24h cooldown, no budget cap,
-    // no keeper tip.
-    let min_improvement =
-        min_improvement.unwrap_or_else(|| WrappedI80F48::from(REBALANCE_DEFAULT_MIN_IMPROVEMENT));
-    let cooldown_seconds = cooldown_seconds.unwrap_or(REBALANCE_DEFAULT_COOLDOWN_SECONDS);
-    let amount = amount.unwrap_or(0);
-    let keeper_tip = keeper_tip.unwrap_or(0);
-
     let mut account = ctx.accounts.marginfi_account.load_mut()?;
     validate_allowlist_positions(&account, &allowed_banks)?;
-    {
-        let mut order = ctx.accounts.rebalance_order.load_init()?;
-        order.initialize(
-            ctx.accounts.marginfi_account.key(),
-            ctx.accounts.authority.key(),
-            ctx.accounts.mint.key(),
-            &allowed_banks,
-            min_improvement,
-            cooldown_seconds,
-            amount,
-            keeper_tip,
-            ctx.bumps.rebalance_order,
-        )?;
-    }
-    account.increment_active_orders()?;
-
-    emit!(MarginfiAccountPlaceRebalanceOrderEvent {
-        header: AccountEventHeader {
-            signer: Some(ctx.accounts.authority.key()),
-            marginfi_account: ctx.accounts.marginfi_account.key(),
-            marginfi_account_authority: account.authority,
-            marginfi_group: account.group,
-        },
-        rebalance_order: ctx.accounts.rebalance_order.key(),
-        mint: ctx.accounts.mint.key(),
+    init_rebalance_order(
+        &ctx.accounts.rebalance_order,
+        ctx.bumps.rebalance_order,
+        ctx.accounts.marginfi_account.key(),
+        &mut account,
+        ctx.accounts.mint.key(),
         allowed_banks,
         min_improvement,
         cooldown_seconds,
-        amount,
-        keeper_tip,
-    });
-    Ok(())
+        amount.unwrap_or(0),
+        keeper_tip.unwrap_or(0),
+        false,
+    )
 }
 
 #[derive(Accounts)]
@@ -269,6 +195,10 @@ pub struct PlaceRebalanceOrder<'info> {
 /// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
+    check!(
+        !order.is_reverse(),
+        MarginfiError::RebalanceHeldByReverseOrder
+    );
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
     let signer = ctx.accounts.authority.as_ref().map(|a| a.key());
 
@@ -357,51 +287,40 @@ pub fn update_rebalance_order(
         MarginfiError::IllegalAction
     );
 
-    let (allowed, min_imp, cooldown, amount, tip) = {
-        let mut order = ctx.accounts.rebalance_order.load_mut()?;
-        if let Some(banks) = allowed_banks {
-            validate_allowlist_positions(&account, &banks)?;
-            order.set_allowed_banks(&banks)?;
-        }
-        if let Some(mi) = min_improvement {
-            check!(
-                I80F48::from(mi) >= I80F48::ZERO,
-                MarginfiError::RebalanceInvalidMinImprovement
-            );
-            order.min_improvement = mi;
-        }
-        if let Some(cs) = cooldown_seconds {
-            order.cooldown_seconds = cs;
-        }
-        if let Some(a) = amount {
-            order.amount = a;
-        }
-        if let Some(t) = keeper_tip {
-            order.keeper_tip = t;
-        }
-        (
-            order.allowed_banks[..order.allowed_bank_count as usize].to_vec(),
-            order.min_improvement,
-            order.cooldown_seconds,
-            order.amount,
-            order.keeper_tip,
-        )
-    };
+    let mut order = ctx.accounts.rebalance_order.load_mut()?;
+    // A reverse borrow order sets its rebalance order's banks, budget and tip.
+    check!(
+        !order.is_reverse()
+            || (allowed_banks.is_none() && amount.is_none() && keeper_tip.is_none()),
+        MarginfiError::RebalanceHeldByReverseOrder
+    );
+    if let Some(banks) = allowed_banks {
+        validate_allowlist_positions(&account, &banks)?;
+        order.set_allowed_banks(&banks)?;
+    }
+    if let Some(mi) = min_improvement {
+        check!(
+            I80F48::from(mi) >= I80F48::ZERO,
+            MarginfiError::RebalanceInvalidMinImprovement
+        );
+        order.min_improvement = mi;
+    }
+    if let Some(cs) = cooldown_seconds {
+        order.cooldown_seconds = cs;
+    }
+    if let Some(a) = amount {
+        order.amount = a;
+    }
+    if let Some(t) = keeper_tip {
+        order.keeper_tip = t;
+    }
 
-    emit!(MarginfiAccountUpdateRebalanceOrderEvent {
-        header: AccountEventHeader {
-            signer: Some(ctx.accounts.authority.key()),
-            marginfi_account: ctx.accounts.marginfi_account.key(),
-            marginfi_account_authority: account.authority,
-            marginfi_group: account.group,
-        },
-        rebalance_order: ctx.accounts.rebalance_order.key(),
-        allowed_banks: allowed,
-        min_improvement: min_imp,
-        cooldown_seconds: cooldown,
-        amount,
-        keeper_tip: tip,
-    });
+    emit_rebalance_order_updated(
+        ctx.accounts.marginfi_account.key(),
+        &account,
+        ctx.accounts.rebalance_order.key(),
+        &order,
+    );
     Ok(())
 }
 
@@ -416,43 +335,6 @@ pub struct UpdateRebalanceOrder<'info> {
         has_one = authority @ MarginfiError::Unauthorized,
     )]
     pub rebalance_order: AccountLoader<'info, RebalanceOrder>,
-}
-
-/// Lamports a fee pool can pay out without dipping into its rent-exempt reserve.
-pub(crate) fn fee_pool_spendable(fee_pool: &SystemAccount) -> MarginfiResult<u64> {
-    Ok(fee_pool
-        .lamports()
-        .saturating_sub(Rent::get()?.minimum_balance(0)))
-}
-
-/// Transfer `amount` lamports out of a marginfi account's fee-pool PDA, which signs via its seeds.
-/// No-op for a zero amount.
-pub(crate) fn pay_from_fee_pool<'info>(
-    fee_pool: &SystemAccount<'info>,
-    to: &AccountInfo<'info>,
-    system_program: &Program<'info, System>,
-    marginfi_account: &Pubkey,
-    bump: u8,
-    amount: u64,
-) -> MarginfiResult {
-    if amount == 0 {
-        return Ok(());
-    }
-    let ix = system_instruction::transfer(&fee_pool.key(), to.key, amount);
-    invoke_signed(
-        &ix,
-        &[
-            fee_pool.to_account_info(),
-            to.clone(),
-            system_program.to_account_info(),
-        ],
-        &[&[
-            REBALANCE_FEE_POOL_SEED.as_bytes(),
-            marginfi_account.as_ref(),
-            &[bump],
-        ]],
-    )?;
-    Ok(())
 }
 
 /// Fund an account's rebalance fee pool. Permissionless: anyone may top up any account's pool (the
@@ -567,117 +449,6 @@ pub struct WithdrawRebalanceFeePool<'info> {
     pub system_program: Program<'info, System>,
 }
 
-/// A bank parsed from the rebalance remaining-accounts stream, with its pricing accounts.
-struct ParsedBank<'info> {
-    key: Pubkey,
-    loader: AccountLoader<'info, Bank>,
-    token_reserve: Option<&'info AccountInfo<'info>>,
-    rewards: RewardsAccounts<'info>,
-    oracles: &'info [AccountInfo<'info>],
-}
-
-/// Parse the referenced-bank prefix of the rebalance remaining-accounts stream: exactly `bank_count`
-/// blocks, each `[bank] [token_reserve (JupLend only)] [rewards] [oracles]`, deduped (each bank
-/// appears once and moves reference it by index). Returns the parsed banks and the untouched tail
-/// (empty for `start`; the post-move health observation set for `end`). JupLend's `RateModel` is
-/// bound to the bank's mint and returned only `with_rate_model`; otherwise it is skipped.
-fn parse_rebalance_banks<'info>(
-    remaining: &'info [AccountInfo<'info>],
-    group: &Pubkey,
-    bank_count: usize,
-    with_rewards: bool,
-    with_rate_model: bool,
-) -> MarginfiResult<(Vec<ParsedBank<'info>>, &'info [AccountInfo<'info>])> {
-    let mut cursor = 0usize;
-    let mut banks: Vec<ParsedBank> = Vec::with_capacity(bank_count);
-    while banks.len() < bank_count {
-        require_gt!(
-            remaining.len(),
-            cursor,
-            MarginfiError::WrongNumberOfOracleAccounts
-        );
-        let bank_ai = &remaining[cursor];
-        // Reject a bank appearing more than once: indices must be unambiguous.
-        check!(
-            !banks.iter().any(|b| b.key == bank_ai.key()),
-            MarginfiError::SameAssetAndLiabilityBanks
-        );
-        let loader = AccountLoader::<Bank>::try_from(bank_ai)
-            .map_err(|_| error!(MarginfiError::InvalidBankAccount))?;
-        cursor += 1;
-        let (tag, oracle_n, mint) = {
-            let b = loader.load()?;
-            require_keys_eq!(b.group, *group, MarginfiError::InvalidGroup);
-            (
-                b.config.asset_tag,
-                get_remaining_accounts_per_bank(&b)?.saturating_sub(1),
-                b.mint,
-            )
-        };
-        // Venue extras precede the oracles: JupLend's `TokenReserve`, then the accounts each venue
-        // needs to price a deposit and its emissions (omitted when only yield indices are read).
-        let take = |cursor: &mut usize| -> MarginfiResult<&'info AccountInfo<'info>> {
-            require_gt!(
-                remaining.len(),
-                *cursor,
-                MarginfiError::WrongNumberOfOracleAccounts
-            );
-            let ai = &remaining[*cursor];
-            *cursor += 1;
-            Ok(ai)
-        };
-        let token_reserve = if tag == ASSET_TAG_JUPLEND {
-            Some(take(&mut cursor)?)
-        } else {
-            None
-        };
-        let rewards = if with_rewards {
-            match tag {
-                ASSET_TAG_KAMINO => RewardsAccounts {
-                    lending_market: Some(take(&mut cursor)?),
-                    ..Default::default()
-                },
-                ASSET_TAG_JUPLEND => {
-                    let rewards_model = Some(take(&mut cursor)?);
-                    let ftoken_mint = Some(take(&mut cursor)?);
-                    let rate_model = take(&mut cursor)?;
-                    if with_rate_model {
-                        require_keys_eq!(
-                            *rate_model.key,
-                            derive_juplend_rate_model(&mint).0,
-                            MarginfiError::JuplendLendingValidationFailed
-                        );
-                    }
-                    RewardsAccounts {
-                        rewards_model,
-                        ftoken_mint,
-                        rate_model: with_rate_model.then_some(rate_model),
-                        ..Default::default()
-                    }
-                }
-                _ => RewardsAccounts::default(),
-            }
-        } else {
-            RewardsAccounts::default()
-        };
-        require_gte!(
-            remaining.len(),
-            cursor + oracle_n,
-            MarginfiError::WrongNumberOfOracleAccounts
-        );
-        let oracles = &remaining[cursor..cursor + oracle_n];
-        cursor += oracle_n;
-        banks.push(ParsedBank {
-            key: bank_ai.key(),
-            loader,
-            token_reserve,
-            rewards,
-            oracles,
-        });
-    }
-    Ok((banks, &remaining[cursor..]))
-}
-
 /// The premium tags of the banks the account owes with the premium on. Each owed bank is read from
 /// the referenced `banks` or from `owed_banks`, the accounts passed after them.
 fn premium_liability_tags<'info>(
@@ -717,30 +488,6 @@ fn referenced_bank_count(moves: &[RebalanceMove]) -> usize {
         .max()
         .map(|max_idx| max_idx + 1)
         .unwrap_or(0)
-}
-
-/// Freshen a native bank's cached supply rate in place (accrue interest + recompute cache), so the
-/// improvement gate reads a current rate rather than a lagged one. No-op for integration banks, whose
-/// rate comes from the venue reserve (refreshed by the keeper's crank + the staleness check).
-fn accrue_native_bank(
-    parsed: &ParsedBank,
-    group: &AccountLoader<MarginfiGroup>,
-    clock: &Clock,
-) -> MarginfiResult {
-    let is_integration = { is_integration_asset_tag(parsed.loader.load()?.config.asset_tag) };
-    if is_integration {
-        return Ok(());
-    }
-    let group = group.load()?;
-    let mut bank = parsed.loader.load_mut()?;
-    bank.accrue_interest(
-        clock.unix_timestamp,
-        &group,
-        #[cfg(not(feature = "client"))]
-        parsed.key,
-    )?;
-    bank.update_bank_cache(&group)?;
-    Ok(())
 }
 
 pub fn start_rebalance<'info>(
@@ -1139,6 +886,10 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             record.move_timestamp == 0,
             MarginfiError::RebalanceMalformedSandwich
         );
+        check!(
+            order.is_reverse() == ctx.accounts.borrow_order.is_some(),
+            MarginfiError::RebalanceNotReverseDeposit
+        );
         let n = record.ref_bank_count as usize;
         (
             record.ref_banks[..n]
@@ -1246,6 +997,11 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
 
         record.verify_others_unchanged(&account)?;
         record.carry_tags(&mut account)?;
+        if let Some(borrow_order) = ctx.accounts.borrow_order.as_ref() {
+            let mut borrow_order = borrow_order.load_mut()?;
+            let moved_into = record.whole_move_from(&borrow_order.deposit_bank, &account)?;
+            borrow_order.follow_deposit(moved_into)?;
+        }
 
         // `order.amount` (native) is a per-execution token budget: the move may relocate at most this
         // many underlying tokens across all banks. Unlimited (0) means no cap. All banks share the mint,
@@ -1395,6 +1151,13 @@ pub struct EndRebalance<'info> {
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     #[account(mut, has_one = marginfi_account @ MarginfiError::Unauthorized)]
     pub rebalance_order: AccountLoader<'info, RebalanceOrder>,
+    /// The reverse borrow order holding `rebalance_order`, which follows its deposit to the bank
+    /// the moves land in. Omitted for any other rebalance order.
+    #[account(
+        mut,
+        has_one = rebalance_order @ MarginfiError::RebalanceNotReverseDeposit,
+    )]
+    pub borrow_order: Option<AccountLoader<'info, BorrowOrder>>,
     // Closed here only when nothing is escrowed; otherwise it holds the tip and the move-time yield
     // indices until `settle_rebalance_tip`.
     #[account(
