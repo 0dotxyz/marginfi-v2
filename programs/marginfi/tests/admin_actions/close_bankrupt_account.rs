@@ -2,9 +2,10 @@ use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
 use fixtures::{assert_custom_error, marginfi_account::MarginfiAccountFixture, prelude::*};
 use marginfi::{prelude::MarginfiError, state::marginfi_account::MarginfiAccountImpl};
+use marginfi_type_crate::constants::LIQUIDATION_RECORD_SEED;
 use marginfi_type_crate::types::{
-    Bank, BankOperationalState, MarginfiAccount, OrderTrigger, RiskTier, WrappedI80F48,
-    ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_RECEIVERSHIP,
+    Balance, Bank, BankOperationalState, LiquidationRecord, MarginfiAccount, OrderTrigger,
+    RiskTier, WrappedI80F48, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_RECEIVERSHIP,
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
@@ -110,6 +111,189 @@ async fn lamports(test_f: &TestFixture, key: Pubkey) -> Option<u64> {
 fn balance_shares(account: &MarginfiAccount, bank: Pubkey) -> (I80F48, I80F48) {
     let balance = account.lending_account.get_balance(&bank).unwrap();
     (balance.asset_shares.into(), balance.liability_shares.into())
+}
+
+/// Reproduce the relevant state of mainnet account 3HMoe5Cr4CLJ3bbdkn5uRvSWdga5KswoGGAWxSWACKRN
+/// at slot 477529315. Fixture banks stand in for the real SOL, UXD, and USDC banks; share values,
+/// totals, balance order, and the liquidation-record timestamps come from the RPC snapshot.
+#[tokio::test]
+async fn close_bankrupt_account_mainnet_3hmoe_residual_debt() -> anyhow::Result<()> {
+    const SNAPSHOT_TIME: i64 = 1_796_420_695;
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let user = test_f.create_marginfi_account().await;
+    let payer = test_f.payer();
+    let sol = test_f.get_bank(&BankMint::Sol).key;
+    let uxd = test_f.get_bank(&BankMint::Fixed).key;
+    let usdc = test_f.get_bank(&BankMint::Usdc).key;
+    let (record, _) = Pubkey::find_program_address(
+        &[LIQUIDATION_RECORD_SEED.as_bytes(), user.key.as_ref()],
+        &marginfi::ID,
+    );
+
+    let init_ix = user.make_init_liquidation_record_ix(record, payer).await;
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[init_ix],
+            Some(&payer),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await?,
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+    test_f.set_time(SNAPSHOT_TIME);
+    {
+        let mut ctx = test_f.context.borrow_mut();
+        let mut record_ai = ctx.banks_client.get_account(record).await?.unwrap();
+        let record_data =
+            bytemuck::from_bytes_mut::<LiquidationRecord>(&mut record_ai.data.as_mut_slice()[8..]);
+        record_data.entries[2].timestamp = 1_788_352_808;
+        record_data.entries[3].timestamp = 1_788_352_811;
+        ctx.set_account(&record, &record_ai.into());
+    }
+
+    for (key, asset_value, liability_value, total_assets, total_liabilities, state) in [
+        (
+            sol,
+            312_421_247_303_696_i128,
+            349_282_473_393_105_i128,
+            24_057_209_714_499_526_031_632_778_271_i128,
+            20_669_439_561_776_958_242_069_254_934_i128,
+            BankOperationalState::Operational,
+        ),
+        (
+            uxd,
+            406_919_553_413_717,
+            484_114_057_147_955,
+            39_824_077_684_541_048_748_488_443,
+            466_143_620,
+            BankOperationalState::ReduceOnly,
+        ),
+        (
+            usdc,
+            355_614_656_447_350,
+            396_476_770_631_311,
+            1_502_483_164_819_754_382_625_781_669,
+            1_244_876_219_479_677_624_941_029_462,
+            BankOperationalState::Operational,
+        ),
+    ] {
+        edit_bank(&test_f, key, |bank| {
+            bank.asset_share_value = I80F48::from_bits(asset_value).into();
+            bank.liability_share_value = I80F48::from_bits(liability_value).into();
+            bank.total_asset_shares = I80F48::from_bits(total_assets).into();
+            bank.total_liability_shares = I80F48::from_bits(total_liabilities).into();
+            bank.config.operational_state = state;
+            bank.config.risk_tier = RiskTier::Collateral;
+            bank.last_update = SNAPSHOT_TIME;
+        })
+        .await;
+    }
+
+    edit_account(&user, |account| {
+        account.set_flag(ACCOUNT_DISABLED, false);
+        let mut sol_balance = Balance::empty_deactivated();
+        sol_balance.active = 1;
+        sol_balance.bank_pk = sol;
+        sol_balance.liability_shares = I80F48::from_bits(1).into();
+        let mut uxd_balance = Balance::empty_deactivated();
+        uxd_balance.active = 1;
+        uxd_balance.bank_pk = uxd;
+        uxd_balance.asset_shares = I80F48::from_bits(34_766_169_085_989).into();
+        let mut usdc_balance = Balance::empty_deactivated();
+        usdc_balance.active = 1;
+        usdc_balance.bank_pk = usdc;
+        usdc_balance.liability_shares = I80F48::from_bits(171_836_858_486_770).into();
+        account.lending_account.balances[..3].copy_from_slice(&[
+            sol_balance,
+            uxd_balance,
+            usdc_balance,
+        ]);
+    })
+    .await?;
+
+    let banks = [sol, uxd, usdc];
+    let fee_wallet = test_f.marginfi_group.fee_wallet;
+    let err = user
+        .try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::IllegalAction);
+    assert!(lamports(&test_f, user.key).await.is_some());
+
+    // The real record's latest entry is over 60 days before the snapshot and can be closed.
+    let close_ix = user.make_close_liquidation_record_ix(record, payer).await;
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[close_ix],
+            Some(&payer),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await?,
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+    assert!(lamports(&test_f, record).await.is_none());
+    let before = user.load().await;
+    assert_eq!(before.liquidation_record, Pubkey::default());
+    let sol_before = test_f.get_bank(&BankMint::Sol).load().await;
+    let uxd_before = test_f.get_bank(&BankMint::Fixed).load().await;
+    let usdc_before = test_f.get_bank(&BankMint::Usdc).load().await;
+
+    // SOL dust and the UXD asset are processed first; the USDC debt then rejects the close.
+    let err = user
+        .try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::BankruptAccountHasUnsettledDebt);
+    assert_eq!(user.load().await.lending_account, before.lending_account);
+    assert!(lamports(&test_f, user.key).await.is_some());
+    assert_eq!(
+        test_f
+            .get_bank(&BankMint::Sol)
+            .load()
+            .await
+            .total_liability_shares,
+        sol_before.total_liability_shares
+    );
+    assert_eq!(
+        test_f
+            .get_bank(&BankMint::Fixed)
+            .load()
+            .await
+            .total_asset_shares,
+        uxd_before.total_asset_shares
+    );
+    assert_eq!(
+        test_f
+            .get_bank(&BankMint::Usdc)
+            .load()
+            .await
+            .total_liability_shares,
+        usdc_before.total_liability_shares
+    );
+
+    // The real balance order is sorted by real bank keys. The fixture uses different keys, so
+    // restore the invariant before the observation-account helper sorts by those fixture keys.
+    edit_account(&user, |account| {
+        account
+            .lending_account
+            .balances
+            .sort_by_key(|balance| core::cmp::Reverse(balance.bank_pk));
+    })
+    .await?;
+    // Neither liability reaches one share, so the ordinary bankruptcy health check rejects it.
+    let err = test_f
+        .marginfi_group
+        .try_handle_bankruptcy(test_f.get_bank(&BankMint::Usdc), &user)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::AccountNotBankrupt);
+    Ok(())
 }
 
 /// Purges the residual balances and seizes rent and the fee pool to the fee wallet.
