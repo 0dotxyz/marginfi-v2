@@ -907,3 +907,61 @@ banks that hold some dust. Banks with any real recent activity are never closed,
 Users can "gift" an account to someone else by transferring an account to their authority and PDA.
 The resulting account is essentially, at worst, free rent for the recipient, and carries no security
 risks that we are aware of.
+
+### SVSP Banks do not Limit LST Rate Caps
+
+Various LST oracle types limit the LST/SOL exchange rate: this is a sanity check intended to protect
+against an attacker who is able to manipulate an LST exchange rate. 
+
+Some reports have pointed out the same cap does not apply to SVSP. For SVSP, our multiplier is the
+same rate SVSP itself uses for deposits and withdrawals. Therefore, a high rate means the pool
+really holds that much SOL per LST, and holders can redeem at that rate. Single-validator pools are
+often small, so a donation of a fraction of a SOL would be enough to push one over the cap. That
+would make its collateral unpriceable and block liquidations, so the cap would add a cheap attack
+rather than remove one. 
+
+The regular LST assets typically listed on lending protocols have many millions in TVL, so an
+equivalent attack would cost millions (and achieve only a brief interruption).
+
+### Circuit Breakers Block Certain Technically Valid Flashloans, etc
+
+Consider a user lending A and borrowing B, where B is circuit broken. The user can still repay B.
+However, they cannot flashloan, withdraw A, swap A -> B, repay_all B, and end the flashloan. The
+withdraw on A will fail, even though the tx on net is risk-free from the protocol's point of view.
+
+We may allow this behavior in the future, but currently do not permit it under the general
+conservative rule that the withdrawal from A is prohibited while B is circuit broken. 
+
+Notably, callers can still repay B before withdrawing A, this can be achieved even without funds in
+hand by e.g. flashloan borrowing A from a second account like so: 
+
+```
+flashloan account 1, 
+borrow A on account 1, 
+swap A -> B, 
+repay B on account 2, 
+withdraw A on account 2, 
+repay A on account 1, 
+end flashloan
+```
+
+### Variable Borrow Rate (VBR) Premiums Can Be Stranded by Liquidation
+
+Accounts become eligible for liquidation when their maintenance-weighted liabilities, including VBR
+premiums, meet or exceed their maintenance-weighted assets. Classic liquidation reduces the
+liquidatee's principal liability only; it does not settle the liquidatee's outstanding VBR premium.
+The premium remains a receivable on the liquidatee's remaining liability (even if that liability
+itself has become nearly zero).
+
+As a result, a classic liquidation can consume collateral that might otherwise have covered the
+premium. The remaining premium may become partially or fully uncollectable and be written off if the
+account is later bankrupted. Usually, this cannot happen, because remaining collateral is generally
+worth more than the premium when accounts are liquidated in a timely fashion.
+
+This can reduce protocol fee revenue, including where the account had enough collateral to cover
+principal and premium before liquidation. However, any premium write-off itself is not socialized to
+lenders, as premiums are not a realized debt like normal liabilities are.
+
+This is an accepted trade-off of the current liquidation and premium accounting design. Premiums are
+credited as collected only when backed by a repayment, and preserving liquidation incentives and
+principal recovery takes priority over guaranteeing collection of every premium receivable.
