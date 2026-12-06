@@ -6,7 +6,8 @@ use fixtures::test::PYTH_USDC_FEED;
 use fixtures::transfer_position::{
     account_of, asset_shares, empty_receiver, escrow_pda, escrow_usdc, escrowed_shares,
     indebted_source, kill_usdc_bank, liability_shares, total_asset_shares,
-    total_escrowed_asset_shares, usdc_depositor, usdc_shares, user_with_usdc_deposit,
+    total_escrowed_asset_shares, usdc_depositor, usdc_depositor_with_amount, usdc_shares,
+    user_with_usdc_deposit, USDC_AROUND_MINIMUM,
 };
 use fixtures::utils::find_position_escrow_pda;
 use fixtures::{assert_custom_error, prelude::*};
@@ -488,6 +489,63 @@ async fn position_escrow_rejects_debt() -> anyhow::Result<()> {
         .try_escrow_position(&receiver, sol_bank_f, 10.0, &payer)
         .await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::NoAssetFound);
+    Ok(())
+}
+
+/// A `u64::MAX` over-ask escrows the whole deposit at a $32,769 token price, the lowest
+/// whole-dollar price at which the value of `u64::MAX` native units overflows.
+#[tokio::test]
+async fn position_escrow_over_ask_sends_the_whole_deposit() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let depositor = usdc_depositor(&test_f).await;
+    let (_receiver_key, receiver) = empty_receiver(&test_f).await;
+    let now = test_f.get_clock().await.unix_timestamp;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_USDC_FEED, 32_769_000_000, 0, now)
+        .await;
+
+    // The float-to-integer cast saturates, so the instruction asks for `u64::MAX`.
+    let escrow = escrow_usdc(&test_f, &depositor, &receiver, 1e14).await?;
+
+    assert_eq!(asset_shares(&depositor, usdc_bank_f).await, I80F48::ZERO);
+    assert_eq!(escrowed_shares(&test_f, escrow).await, usdc_shares(500));
+    assert_eq!(
+        total_escrowed_asset_shares(usdc_bank_f).await,
+        usdc_shares(500)
+    );
+    assert_eq!(total_asset_shares(usdc_bank_f).await, usdc_shares(500));
+    Ok(())
+}
+
+#[tokio::test]
+async fn position_escrow_minimum_applies_to_the_escrowed_amount() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let payer = test_f.payer_keypair();
+
+    for (ui_deposit, native_deposit, sends) in USDC_AROUND_MINIMUM {
+        let depositor = usdc_depositor_with_amount(&test_f, ui_deposit).await;
+        let deposit = I80F48::from_num(native_deposit);
+        assert_eq!(asset_shares(&depositor, usdc_bank_f).await, deposit);
+
+        let res = depositor
+            .try_escrow_position(&receiver, usdc_bank_f, 5.0, &payer)
+            .await;
+        if sends {
+            res?;
+            let escrow = escrow_pda(usdc_bank_f, &receiver_key.pubkey(), &depositor);
+            assert_eq!(asset_shares(&depositor, usdc_bank_f).await, I80F48::ZERO);
+            assert_eq!(escrowed_shares(&test_f, escrow).await, deposit);
+        } else {
+            assert_custom_error!(
+                res.unwrap_err(),
+                MarginfiError::InvalidPositionTransferAmount
+            );
+            assert_eq!(asset_shares(&depositor, usdc_bank_f).await, deposit);
+        }
+    }
     Ok(())
 }
 

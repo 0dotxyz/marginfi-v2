@@ -6,8 +6,8 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            account_not_frozen_for_authority, check_can_receive_position,
-            check_health_and_refresh_premium, check_no_opposite_side,
+            account_not_frozen_for_authority, calc_position_transfer_amount_and_shares,
+            check_can_receive_position, check_health_and_refresh_premium, check_no_opposite_side,
             check_position_transfer_state, deposit_is_halt_safe, is_signer_authorized,
             takes_unsolicited_deposit, BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves `transfer_amount` of the source's deposit in `bank` to the destination. The destination
-/// must hold no debt in the bank. Remaining accounts: the source's observation set.
+/// Moves `transfer_amount` of the source's deposit in `bank` to the destination, or all of it on an
+/// over-ask. Remaining accounts: the source's observation set.
 pub fn lending_account_transfer_asset_position<'info>(
     ctx: Context<'info, LendingAccountTransferPosition<'info>>,
     transfer_amount: u64,
@@ -111,7 +111,18 @@ fn transfer_position<'info>(
             halt_safe,
         )?;
 
-        let amount = I80F48::from_num(transfer_amount);
+        bank.accrue_interest(
+            clock.unix_timestamp,
+            &group,
+            #[cfg(not(feature = "client"))]
+            bank_key,
+        )?;
+        let (amount, share_amount) = calc_position_transfer_amount_and_shares(
+            &bank,
+            side,
+            source_shares,
+            I80F48::from_num(transfer_amount),
+        )?;
         let position_transfer_fee = charge_position_transfer(
             &*ctx.accounts.fee_state.load()?,
             &group,
@@ -124,28 +135,6 @@ fn transfer_position<'info>(
             ctx.accounts.global_fee_wallet.to_account_info(),
             &ctx.accounts.system_program,
         )?;
-
-        bank.accrue_interest(
-            clock.unix_timestamp,
-            &group,
-            #[cfg(not(feature = "client"))]
-            bank_key,
-        )?;
-        // A debt move is capped at the debt itself, so an over-ask moves all of it as interest accrues.
-        let (amount, share_amount) = if is_liability {
-            let debt = bank.get_liability_amount(source_shares)?;
-            if amount >= debt {
-                (debt, source_shares)
-            } else {
-                (amount, bank.get_liability_shares(amount)?)
-            }
-        } else {
-            check!(
-                bank.get_asset_amount(source_shares)? >= amount,
-                MarginfiError::PositionTransferInsufficientFunds
-            );
-            (amount, bank.get_asset_shares(amount)?)
-        };
 
         // Emptying a debt writes its premium receivable off, so it is read first and moved with an
         // emptied source.

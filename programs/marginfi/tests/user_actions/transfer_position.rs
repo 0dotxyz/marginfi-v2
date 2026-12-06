@@ -4,7 +4,8 @@ use fixed::types::I80F48;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::transfer_position::{
     accrued_usdc_source, asset_shares, indebted_source, liability_shares, set_order_tag,
-    usdc_depositor, user_with_usdc_deposit,
+    sol_depositor, total_asset_shares, usdc_depositor, usdc_depositor_with_amount,
+    user_with_usdc_deposit, USDC_AROUND_MINIMUM,
 };
 use fixtures::{assert_custom_error, prelude::*, ui_to_native};
 use marginfi::prelude::*;
@@ -110,33 +111,6 @@ async fn test_position_transfer_identical_accounts() -> anyhow::Result<()> {
     assert_custom_error!(
         res.unwrap_err(),
         MarginfiError::PositionTransferIdenticalAccounts
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_position_transfer_insufficient_balance() -> anyhow::Result<()> {
-    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-
-    let source_account_f = test_f.create_marginfi_account().await;
-    let dest_account_f = test_f.create_marginfi_account().await;
-    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-
-    let token_account = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
-    source_account_f
-        .try_bank_deposit(token_account.key, usdc_bank_f, 10.0, None)
-        .await?;
-
-    let payer = test_f.payer_keypair();
-    let res = source_account_f
-        .try_position_transfer_with_authority(&dest_account_f, usdc_bank_f, 50.0, &payer)
-        .await;
-
-    assert!(res.is_err(), "Transfer exceeding balance should fail");
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::PositionTransferInsufficientFunds
     );
 
     Ok(())
@@ -1502,16 +1476,8 @@ async fn test_position_transfer_respects_configured_minimum() -> anyhow::Result<
 async fn test_position_transfer_debt_carries_premium() -> anyhow::Result<()> {
     let test_f = premium_test_fixture().await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
     let (_lender, borrower, _) = setup_borrower(&test_f, 1_000.0).await;
-    let dest_f = test_f.create_marginfi_account().await;
-    let dest_sol = test_f
-        .sol_mint
-        .create_token_account_and_mint_to(1_000)
-        .await;
-    dest_f
-        .try_bank_deposit(dest_sol.key, sol_bank_f, 999.0, None)
-        .await?;
+    let dest_f = sol_depositor(&test_f).await;
 
     advance_clock(&test_f, 30 * 24 * 60 * 60).await;
     borrower.try_lending_account_pulse_health().await?;
@@ -1621,6 +1587,28 @@ async fn test_position_transfer_within_capped_banks() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An over-ask moves the source's exact shares, at a share value interest has moved off 1.
+#[tokio::test]
+async fn test_position_transfer_asset_over_ask_moves_all() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let (source_f, dest_f) = accrued_usdc_source(&test_f).await?;
+    let source_shares_before = asset_shares(&source_f, usdc_bank_f).await;
+    let total_shares_before = total_asset_shares(usdc_bank_f).await;
+
+    source_f
+        .try_position_transfer(&dest_f, usdc_bank_f, 5_000.0)
+        .await?;
+
+    assert_eq!(asset_shares(&source_f, usdc_bank_f).await, I80F48::ZERO);
+    assert_eq!(
+        asset_shares(&dest_f, usdc_bank_f).await,
+        source_shares_before
+    );
+    assert_eq!(total_asset_shares(usdc_bank_f).await, total_shares_before);
+    Ok(())
+}
+
 /// Asking for more debt than the source owes moves the whole debt.
 #[tokio::test]
 async fn test_position_transfer_debt_over_ask_moves_all() -> anyhow::Result<()> {
@@ -1650,31 +1638,147 @@ async fn test_position_transfer_debt_over_ask_moves_all() -> anyhow::Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn test_position_transfer_debt_minimum_applies_to_the_moved_amount() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+
+    for (ui_debt, native_debt, moves) in USDC_AROUND_MINIMUM {
+        let (_lender, source_f, _) = setup_borrower(&test_f, ui_debt).await;
+        let dest_f = sol_depositor(&test_f).await;
+        let debt = I80F48::from_num(native_debt);
+        assert_eq!(liability_shares(&source_f, usdc_bank_f).await, debt);
+
+        let res = source_f
+            .try_position_transfer(&dest_f, usdc_bank_f, 5.0)
+            .await;
+        if moves {
+            res?;
+            assert_eq!(liability_shares(&source_f, usdc_bank_f).await, I80F48::ZERO);
+            assert_eq!(liability_shares(&dest_f, usdc_bank_f).await, debt);
+        } else {
+            assert_custom_error!(
+                res.unwrap_err(),
+                MarginfiError::InvalidPositionTransferAmount
+            );
+            assert_eq!(liability_shares(&source_f, usdc_bank_f).await, debt);
+        }
+    }
+    Ok(())
+}
+
+/// A partial move below the minimum is refused. One at the minimum goes through, and the rest it
+/// leaves below the minimum does not move on an over-ask.
+#[tokio::test]
+async fn test_position_transfer_debt_partial_moves_obey_the_minimum() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let (_lender, source_f, _) = setup_borrower(&test_f, 1.5).await;
+    let dest_f = sol_depositor(&test_f).await;
+
+    let res = source_f
+        .try_position_transfer(&dest_f, usdc_bank_f, 0.999999)
+        .await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::InvalidPositionTransferAmount
+    );
+    source_f
+        .try_position_transfer(&dest_f, usdc_bank_f, 1.0)
+        .await?;
+    let res = source_f
+        .try_position_transfer(&dest_f, usdc_bank_f, 5.0)
+        .await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::InvalidPositionTransferAmount
+    );
+
+    assert_eq!(
+        liability_shares(&source_f, usdc_bank_f).await,
+        I80F48::from_num(500_000)
+    );
+    assert_eq!(
+        liability_shares(&dest_f, usdc_bank_f).await,
+        I80F48::from_num(1_000_000)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_position_transfer_asset_minimum_applies_to_the_moved_amount() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+
+    for (ui_deposit, native_deposit, moves) in USDC_AROUND_MINIMUM {
+        let source_f = usdc_depositor_with_amount(&test_f, ui_deposit).await;
+        let dest_f = test_f.create_marginfi_account().await;
+        let deposit = I80F48::from_num(native_deposit);
+        assert_eq!(asset_shares(&source_f, usdc_bank_f).await, deposit);
+
+        let res = source_f
+            .try_position_transfer(&dest_f, usdc_bank_f, 5.0)
+            .await;
+        if moves {
+            res?;
+            assert_eq!(asset_shares(&source_f, usdc_bank_f).await, I80F48::ZERO);
+            assert_eq!(asset_shares(&dest_f, usdc_bank_f).await, deposit);
+        } else {
+            assert_custom_error!(
+                res.unwrap_err(),
+                MarginfiError::InvalidPositionTransferAmount
+            );
+            assert_eq!(asset_shares(&source_f, usdc_bank_f).await, deposit);
+        }
+    }
+    Ok(())
+}
+
+/// A `u64::MAX` over-ask moves the whole debt or deposit at a $32,769 token price, the lowest
+/// whole-dollar price at which the value of `u64::MAX` native units overflows.
+#[tokio::test]
+async fn test_position_transfer_over_ask_of_u64_max_moves_all() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let (_lender, debtor_f, _) = setup_borrower(&test_f, 0.0005).await;
+    let debt_dest_f = sol_depositor(&test_f).await;
+    let depositor_f = usdc_depositor(&test_f).await;
+    let deposit_dest_f = test_f.create_marginfi_account().await;
+    let debt = liability_shares(&debtor_f, usdc_bank_f).await;
+    let deposit = asset_shares(&depositor_f, usdc_bank_f).await;
+    let now = test_f.get_clock().await.unix_timestamp;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_USDC_FEED, 32_769_000_000, 0, now)
+        .await;
+
+    // The float-to-integer cast saturates, so each instruction asks for `u64::MAX`.
+    debtor_f
+        .try_position_transfer(&debt_dest_f, usdc_bank_f, 1e14)
+        .await?;
+    depositor_f
+        .try_position_transfer(&deposit_dest_f, usdc_bank_f, 1e14)
+        .await?;
+
+    assert_eq!(liability_shares(&debtor_f, usdc_bank_f).await, I80F48::ZERO);
+    assert_eq!(liability_shares(&debt_dest_f, usdc_bank_f).await, debt);
+    assert_eq!(asset_shares(&depositor_f, usdc_bank_f).await, I80F48::ZERO);
+    assert_eq!(asset_shares(&deposit_dest_f, usdc_bank_f).await, deposit);
+    Ok(())
+}
+
 /// A partial debt move may not leave the source a positive liability below one share.
 #[tokio::test]
 async fn test_position_transfer_debt_rejects_dust_left_at_source() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
-    usdc_depositor(&test_f).await;
-    let source_f = test_f.create_marginfi_account().await;
-    let dest_f = test_f.create_marginfi_account().await;
-    for account_f in [&source_f, &dest_f] {
-        let sol = test_f.sol_mint.create_token_account_and_mint_to(10).await;
-        account_f
-            .try_bank_deposit(sol.key, sol_bank_f, 10.0, None)
-            .await?;
-    }
 
     // One liability share is worth 1 USDC: the 2.5 USDC debt is 2.5 shares, and moving 2 USDC
     // would leave half a share.
     usdc_bank_f
         .set_liability_share_value(I80F48::from_num(1_000_000))
         .await;
-    let source_usdc = test_f.usdc_mint.create_empty_token_account().await;
-    source_f
-        .try_bank_borrow(source_usdc.key, usdc_bank_f, 2.5)
-        .await?;
+    let (_lender, source_f, _) = setup_borrower(&test_f, 2.5).await;
+    let dest_f = sol_depositor(&test_f).await;
 
     let res = source_f
         .try_position_transfer(&dest_f, usdc_bank_f, 2.0)

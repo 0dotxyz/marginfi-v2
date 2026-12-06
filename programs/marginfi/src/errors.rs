@@ -550,8 +550,8 @@ pub enum MarginfiError {
     PositionTransferReceiveDisabled = 900, // 6900
     #[msg("Invalid position transfer amount")]
     InvalidPositionTransferAmount, // 6901
-    #[msg("Insufficient funds for position transfer")]
-    PositionTransferInsufficientFunds, // 6902
+    #[msg("The destination holds the opposite side of this position in the bank")]
+    PositionTransferDestinationHoldsOppositeSide, // 6902
     #[msg("Cannot transfer a position to the same account")]
     PositionTransferIdenticalAccounts, // 6903
     #[msg("Receiving debt or a new position requires the destination authority's consent")]
@@ -560,9 +560,7 @@ pub enum MarginfiError {
     PositionEscrowNotExpired, // 6905
     #[msg("Only an account with no debts may send a position escrow")]
     PositionEscrowSourceHasDebt, // 6906
-    #[msg("The destination holds the opposite side of this position in the bank")]
-    PositionTransferDestinationHoldsOppositeSide, // 6907
-                                                  // ************** END POSITION TRANSFER ERRORS
+                                 // ************** END POSITION TRANSFER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -858,12 +856,11 @@ impl From<u32> for MarginfiError {
             // Position-transfer errors (starting at 6900)
             6900 => MarginfiError::PositionTransferReceiveDisabled,
             6901 => MarginfiError::InvalidPositionTransferAmount,
-            6902 => MarginfiError::PositionTransferInsufficientFunds,
+            6902 => MarginfiError::PositionTransferDestinationHoldsOppositeSide,
             6903 => MarginfiError::PositionTransferIdenticalAccounts,
             6904 => MarginfiError::PositionTransferConsentRequired,
             6905 => MarginfiError::PositionEscrowNotExpired,
             6906 => MarginfiError::PositionEscrowSourceHasDebt,
-            6907 => MarginfiError::PositionTransferDestinationHoldsOppositeSide,
 
             _ => MarginfiError::InternalLogicError,
         }

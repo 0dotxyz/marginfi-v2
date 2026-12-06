@@ -33,6 +33,14 @@ pub fn usdc_shares(ui: u64) -> I80F48 {
     I80F48::from_num(native!(ui, "USDC"))
 }
 
+/// USDC positions one native unit below, on and above the default $1 minimum: UI amount, native
+/// amount, whether the whole position may move. The half unit keeps the float cast off 1,000,000.
+pub const USDC_AROUND_MINIMUM: [(f64, u64, bool); 3] = [
+    (0.999999, 999_999, false),
+    (1.0, 1_000_000, true),
+    (1.0000015, 1_000_001, true),
+];
+
 pub async fn total_asset_shares(bank: &BankFixture) -> I80F48 {
     bank.load().await.total_asset_shares.into()
 }
@@ -68,21 +76,43 @@ pub async fn set_order_tag(
 
 /// An account holding a 500 USDC deposit.
 pub async fn usdc_depositor(test_f: &TestFixture) -> MarginfiAccountFixture {
+    usdc_depositor_with_amount(test_f, 500.0).await
+}
+
+/// An account holding a `ui_amount` USDC deposit.
+pub async fn usdc_depositor_with_amount(
+    test_f: &TestFixture,
+    ui_amount: f64,
+) -> MarginfiAccountFixture {
     let source_f = test_f.create_marginfi_account().await;
     let source_usdc = test_f
         .usdc_mint
-        .create_token_account_and_mint_to(1_000)
+        .create_token_account_and_mint_to(ui_amount.ceil())
         .await;
     source_f
         .try_bank_deposit(
             source_usdc.key,
             test_f.get_bank(&BankMint::Usdc),
-            500.0,
+            ui_amount,
             None,
         )
         .await
         .unwrap();
     source_f
+}
+
+/// An account holding a 999 SOL deposit.
+pub async fn sol_depositor(test_f: &TestFixture) -> MarginfiAccountFixture {
+    let account_f = test_f.create_marginfi_account().await;
+    let sol = test_f
+        .sol_mint
+        .create_token_account_and_mint_to(1_000)
+        .await;
+    account_f
+        .try_bank_deposit(sol.key, test_f.get_bank(&BankMint::Sol), 999.0, None)
+        .await
+        .unwrap();
+    account_f
 }
 
 /// An account of a new authority holding a 10 USDC deposit.

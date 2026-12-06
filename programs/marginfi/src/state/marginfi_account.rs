@@ -282,6 +282,28 @@ pub fn takes_unsolicited_deposit(account: &MarginfiAccount, bank_key: &Pubkey) -
     }
 }
 
+/// The amount and shares a position transfer of `amount` takes from a balance holding `shares` on
+/// `side`. An `amount` at or above what the balance holds takes all of its shares.
+pub fn calc_position_transfer_amount_and_shares(
+    bank: &Bank,
+    side: BalanceSide,
+    shares: I80F48,
+    amount: I80F48,
+) -> MarginfiResult<(I80F48, I80F48)> {
+    let held = match side {
+        BalanceSide::Assets => bank.get_asset_amount(shares)?,
+        BalanceSide::Liabilities => bank.get_liability_amount(shares)?,
+    };
+    if amount >= held {
+        return Ok((held, shares));
+    }
+    let share_amount = match side {
+        BalanceSide::Assets => bank.get_asset_shares(amount)?,
+        BalanceSide::Liabilities => bank.get_liability_shares(amount)?,
+    };
+    Ok((amount, share_amount))
+}
+
 /// Runs the inline circuit-breaker price gate (`BankImpl::cb_price_gate`) for every CB-enabled
 /// bank backing an active balance on `marginfi_account`. Pure read — reverts with
 /// `BankCircuitBreakerHalted` if any such bank is currently halted or `CircuitBroken` (a halted
@@ -3967,6 +3989,34 @@ mod test {
             check_no_opposite_side(&account, &other_bank, BalanceSide::Assets).err(),
             None
         );
+    }
+
+    #[test]
+    fn position_transfer_takes_all_shares_from_the_held_amount_up() {
+        let mut bank = Bank::zeroed();
+        bank.asset_share_value = I80F48::from_num(1.1).into();
+        bank.liability_share_value = I80F48::from_num(1.3).into();
+        for (side, share_value) in [
+            (BalanceSide::Assets, I80F48::from_num(1.1)),
+            (BalanceSide::Liabilities, I80F48::from_num(1.3)),
+        ] {
+            // The amount these shares are worth divides back into one bit fewer shares.
+            let shares = I80F48::from_num(1_000_000)
+                .checked_div(share_value)
+                .unwrap();
+            let held = shares.checked_mul(share_value).unwrap();
+            let below = held - I80F48::DELTA;
+            for (amount, expected) in [
+                (below, (below, below.checked_div(share_value).unwrap())),
+                (held, (held, shares)),
+                (held + I80F48::DELTA, (held, shares)),
+            ] {
+                assert_eq!(
+                    calc_position_transfer_amount_and_shares(&bank, side, shares, amount).unwrap(),
+                    expected
+                );
+            }
+        }
     }
 
     /// Verify the operation-kind checks clamp sub-threshold dust to zero so

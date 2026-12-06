@@ -7,9 +7,9 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            check_can_receive_position, check_no_opposite_side, check_position_transfer_state,
-            deposit_is_halt_safe, takes_unsolicited_deposit, BankAccountWrapper,
-            LendingAccountImpl, MarginfiAccountImpl,
+            calc_position_transfer_amount_and_shares, check_can_receive_position,
+            check_no_opposite_side, check_position_transfer_state, deposit_is_halt_safe,
+            takes_unsolicited_deposit, BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         position_escrow::PositionEscrowImpl,
@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves `amount` of the source's deposit in `bank` into an escrow for `receiver_authority`. The
-/// receiver is checked only at accept. Remaining accounts: the bank and its oracles.
+/// Moves `amount` of the source's deposit in `bank`, or all of it on an over-ask, into an escrow
+/// for `receiver_authority`, checked only at accept. Remaining accounts: the bank and its oracles.
 pub fn lending_account_escrow_position<'info>(
     ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
     amount: u64,
@@ -77,7 +77,18 @@ pub fn lending_account_escrow_position<'info>(
     };
     validate_bank_state(&bank, InstructionKind::FailsIfPausedOrReduceState, true)?;
 
-    let amount = I80F48::from_num(amount);
+    bank.accrue_interest(
+        clock.unix_timestamp,
+        &group,
+        #[cfg(not(feature = "client"))]
+        bank_key,
+    )?;
+    let (amount, share_amount) = calc_position_transfer_amount_and_shares(
+        &bank,
+        BalanceSide::Assets,
+        source_shares,
+        I80F48::from_num(amount),
+    )?;
     let position_transfer_fee = charge_position_transfer(
         &*ctx.accounts.fee_state.load()?,
         &group,
@@ -90,18 +101,6 @@ pub fn lending_account_escrow_position<'info>(
         ctx.accounts.global_fee_wallet.to_account_info(),
         &ctx.accounts.system_program,
     )?;
-
-    bank.accrue_interest(
-        clock.unix_timestamp,
-        &group,
-        #[cfg(not(feature = "client"))]
-        bank_key,
-    )?;
-    check!(
-        bank.get_asset_amount(source_shares)? >= amount,
-        MarginfiError::PositionTransferInsufficientFunds
-    );
-    let share_amount = bank.get_asset_shares(amount)?;
     BankAccountWrapper::find(&bank_key, &mut bank, &mut source_account.lending_account)?
         .transfer_shares(BalanceSide::Assets, -share_amount)?;
     bank.change_escrowed_asset_shares(share_amount)?;
