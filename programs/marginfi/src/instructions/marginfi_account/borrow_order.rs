@@ -18,8 +18,8 @@ use crate::{
     state::{
         bank::BankImpl,
         borrow_order::{
-            check_best_destination, check_within_dust, close_spread_met, is_supported_borrow_bank,
-            parse_priced_banks, premium_apr_after_one_more, priced_bank, reachable_from_collateral,
+            check_within_dust, close_spread_met, is_supported_borrow_bank, parse_priced_banks,
+            premium_apr_after_one_more, priced_bank, reachable_from_collateral,
             reachable_from_deposit, settle_fill, validate_collateral_bank,
             validate_destination_bank, BorrowOrderImpl, BorrowOrderRecordImpl, BorrowOrderTerms,
             DestinationUnits, SupplyAprs,
@@ -66,6 +66,7 @@ pub fn place_borrow_order<'info>(
     keeper_tip: Option<u64>,
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
 ) -> MarginfiResult {
     check!(
         ctx.remaining_accounts.len() == 1,
@@ -84,6 +85,7 @@ pub fn place_borrow_order<'info>(
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
             ..Default::default()
         },
         ctx.remaining_accounts,
@@ -105,6 +107,7 @@ pub fn place_wallet_borrow_order<'info>(
     window_seconds: Option<u32>,
     keeper_tip: Option<u64>,
     max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
 ) -> MarginfiResult {
     let collateral_ai = match ctx.remaining_accounts {
         [] => None,
@@ -123,6 +126,7 @@ pub fn place_wallet_borrow_order<'info>(
             window_seconds,
             keeper_tip,
             max_slippage,
+            fill_to_health,
             ..Default::default()
         },
         &[],
@@ -132,7 +136,7 @@ pub fn place_wallet_borrow_order<'info>(
     Ok(())
 }
 
-/// Place an order whose borrowed funds are deposited into the best paying of the banks passed as
+/// Place an order whose borrowed funds are deposited into the first of the banks passed as
 /// remaining accounts, with the rebalance order that moves the deposit between those banks.
 #[allow(clippy::too_many_arguments)]
 pub fn place_reverse_borrow_order<'info>(
@@ -145,6 +149,7 @@ pub fn place_reverse_borrow_order<'info>(
     keeper_tip: Option<u64>,
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
     min_improvement: Option<WrappedI80F48>,
     rebalance_cooldown_seconds: Option<u64>,
 ) -> MarginfiResult {
@@ -162,6 +167,7 @@ pub fn place_reverse_borrow_order<'info>(
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
             ..Default::default()
         },
         ctx.remaining_accounts,
@@ -284,6 +290,7 @@ pub fn update_borrow_order<'info>(
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
     max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
 ) -> MarginfiResult {
     let accounts = &ctx.accounts;
     let mut account = accounts.marginfi_account.load_mut()?;
@@ -296,10 +303,6 @@ pub fn update_borrow_order<'info>(
         order.is_reverse() == accounts.rebalance_order.is_some(),
         MarginfiError::BorrowOrderRebalanceOrderMismatch
     );
-    check!(
-        amount.is_none_or(|amount| amount >= order.filled),
-        MarginfiError::BorrowOrderExceedsRemaining
-    );
     order.apply(&BorrowOrderTerms {
         amount,
         open_below_apr,
@@ -310,7 +313,12 @@ pub fn update_borrow_order<'info>(
         open_above_spread,
         close_below_spread,
         max_slippage,
+        fill_to_health,
     });
+    check!(
+        order.fills_to_health() || order.amount >= order.filled,
+        MarginfiError::BorrowOrderExceedsRemaining
+    );
 
     let group_key = account.group;
     match ctx.remaining_accounts {
@@ -453,7 +461,7 @@ fn start_fill<'info>(
         let (asset_bank, wallet_destination) = match side {
             BorrowOrderSide::Open => {
                 check!(
-                    order.remaining() > 0,
+                    order.fills_to_health() || order.remaining() > 0,
                     MarginfiError::BorrowOrderExceedsRemaining
                 );
                 check!(
@@ -480,7 +488,7 @@ fn start_fill<'info>(
                         &token_program,
                     )
                 });
-                // A fill joins the deposit the order holds. With none, it picks a listed bank.
+                // A fill joins the order's deposit. With none, it uses the first listed bank.
                 check!(
                     wallet.is_some()
                         || asset_bank.is_some_and(|(bank, _)| order.may_deposit_into(&bank)),
@@ -564,15 +572,15 @@ fn start_fill<'info>(
     validate_borrow_order_instructions(&accounts.instruction_sysvar, &binding)
 }
 
-/// Prove the open took all the order's triggers admit, deposited it where the order says, into
-/// the listed bank that pays most when it picks one, and left the account at initial health.
+/// Prove the open took all the order's triggers admit, deposited it where the order says, and
+/// left the account at initial health.
 pub fn end_borrow_order_open<'info>(
     ctx: Context<'info, EndBorrowOrderFill<'info>>,
 ) -> MarginfiResult {
     let accounts = &ctx.accounts;
     let record = accounts.record_of(BorrowOrderRecord::RECORD_OPEN)?;
     let clock = Clock::get()?;
-    let (priced, health_obs, picks) = parse_priced_banks(
+    let (priced, health_obs) = parse_priced_banks(
         &*accounts.borrow_order.load()?,
         &record,
         ctx.remaining_accounts,
@@ -588,7 +596,7 @@ pub fn end_borrow_order_open<'info>(
         clock.unix_timestamp,
     )?;
 
-    let (delivered, filled, remaining, spot_apr_after, premium_apr) = {
+    let (delivered, total, filled, remaining, spot_apr_after, premium_apr) = {
         let mut account = accounts.marginfi_account.load_mut()?;
         let mut order = accounts.borrow_order.load_mut()?;
         let bank = accounts.bank.load()?;
@@ -602,9 +610,29 @@ pub fn end_borrow_order_open<'info>(
             .ok_or_else(math_error!())?;
         let delivered = bank.get_liability_amount(borrowed_shares)?;
         let delivered_atoms: u64 = delivered.round().to_num();
-        let granule = order.granule();
+        let pre_asset_shares: I80F48 = record.pre_asset_shares.into();
+        let deposited_shares = account
+            .lending_account
+            .asset_shares_in(&record.asset_bank)
+            .checked_sub(pre_asset_shares)
+            .ok_or_else(math_error!())?;
+        let room = if order.fills_to_health() {
+            order.check_fill_to_health(
+                &mut account,
+                &group,
+                health_obs,
+                &record.asset_bank,
+                borrowed_shares,
+                deposited_shares,
+                delivered_atoms,
+            )?
+        } else {
+            0
+        };
+        let total = order.open_total(delivered_atoms, room);
+        let granule = BorrowOrder::granule_of(total);
         check!(
-            delivered_atoms >= granule.min(order.remaining()),
+            delivered_atoms >= order.open_floor(total),
             MarginfiError::BorrowOrderFillBelowGranule
         );
 
@@ -644,18 +672,13 @@ pub fn end_borrow_order_open<'info>(
             };
         }
         let one_more = I80F48::from_num(granule);
-        let mut maximal = delivered_atoms.saturating_add(granule) >= order.remaining()
+        let mut maximal = delivered_atoms.saturating_add(granule)
+            >= total.saturating_sub(order.filled)
             || one_more > bank.get_available_liquidity()?
             || granule > bank.get_remaining_borrow_capacity()?;
         let mut next_premium_apr = premium_apr;
 
         if let Some((destination, block, units)) = &destination {
-            let pre_asset_shares: I80F48 = record.pre_asset_shares.into();
-            let deposited_shares = account
-                .lending_account
-                .asset_shares_in(&record.asset_bank)
-                .checked_sub(pre_asset_shares)
-                .ok_or_else(math_error!())?;
             check_within_dust(
                 units.mint_units(destination, destination.get_asset_amount(deposited_shares)?)?,
                 delivered,
@@ -672,17 +695,6 @@ pub fn end_borrow_order_open<'info>(
                 )?,
                 MarginfiError::BorrowOrderRaisesPremium
             );
-            if picks {
-                check_best_destination(
-                    &account,
-                    &priced,
-                    block,
-                    delivered_atoms,
-                    &accounts.group,
-                    &premium_scratch,
-                    &clock,
-                )?;
-            }
             maximal |= !units.has_room(destination, block.oracles, granule, &clock)?;
             if !maximal {
                 next_premium_apr = premium_apr_after_one_more(
@@ -732,14 +744,15 @@ pub fn end_borrow_order_open<'info>(
             .tag_balances(&order.tagged_banks(), Some(OrderTagType::Borrow));
         (
             delivered_atoms,
+            total,
             order.filled,
-            order.remaining(),
+            total.saturating_sub(order.filled),
             spot_apr_after,
             premium_apr,
         )
     };
 
-    accounts.pay_keeper_tip(ctx.bumps.fee_pool, delivered)?;
+    accounts.pay_keeper_tip(ctx.bumps.fee_pool, delivered, total)?;
 
     let account = accounts.marginfi_account.load()?;
     emit!(BorrowOrderFilledEvent {
@@ -770,14 +783,14 @@ pub fn end_borrow_order_close<'info>(
     let accounts = &ctx.accounts;
     let record = accounts.record_of(BorrowOrderRecord::RECORD_CLOSE)?;
     let clock = Clock::get()?;
-    let (priced, health_obs, _) = parse_priced_banks(
+    let (priced, health_obs) = parse_priced_banks(
         &*accounts.borrow_order.load()?,
         &record,
         ctx.remaining_accounts,
         &accounts.group.key(),
     )?;
 
-    let (paid, filled) = {
+    let (paid, amount, filled) = {
         let account = accounts.marginfi_account.load()?;
         let mut order = accounts.borrow_order.load_mut()?;
         let bank = accounts.bank.load()?;
@@ -844,7 +857,7 @@ pub fn end_borrow_order_close<'info>(
             record.pre_liability_shares.into(),
             clock.unix_timestamp,
         )?;
-        (paid.round().to_num::<u64>(), order.filled)
+        (paid.round().to_num::<u64>(), order.amount, order.filled)
     };
 
     settle_fill(
@@ -854,7 +867,7 @@ pub fn end_borrow_order_close<'info>(
         RequirementType::Maintenance,
         clock.unix_timestamp,
     )?;
-    accounts.pay_keeper_tip(ctx.bumps.fee_pool, paid)?;
+    accounts.pay_keeper_tip(ctx.bumps.fee_pool, paid, amount)?;
 
     let account = accounts.marginfi_account.load()?;
     emit!(BorrowOrderRepaidEvent {
@@ -1258,12 +1271,13 @@ impl<'info> EndBorrowOrderFill<'info> {
         Ok(asset_bank)
     }
 
-    /// Pay the keeper the order's tip for a fill that moved `moved`, from the account's fee pool.
-    fn pay_keeper_tip(&self, fee_pool_bump: u8, moved: u64) -> MarginfiResult {
-        let tip = self
-            .borrow_order
-            .load()?
-            .tip_for(moved, fee_pool_spendable(&self.fee_pool)?);
+    /// Pay the keeper the order's tip for a fill that moved `moved` of `total`, from the account's
+    /// fee pool.
+    fn pay_keeper_tip(&self, fee_pool_bump: u8, moved: u64, total: u64) -> MarginfiResult {
+        let tip =
+            self.borrow_order
+                .load()?
+                .tip_for(moved, total, fee_pool_spendable(&self.fee_pool)?);
         pay_from_fee_pool(
             &self.fee_pool,
             &self.executor.to_account_info(),

@@ -599,7 +599,9 @@ pub enum MarginfiError {
     BorrowOrderRateNotHighEnough, // 7013
     #[msg("Borrow order holds no debt to close")]
     BorrowOrderNothingToClose, // 7014
-    #[msg("Fill leaves room for another granule within the order's triggers")]
+    #[msg(
+        "Fill leaves room for another granule within the order's triggers, or its health buffer"
+    )]
     BorrowOrderFillNotMaximal, // 7015
     #[msg("Close repaid less than the order's deposit or collateral could cover")]
     BorrowOrderCloseIncomplete, // 7016
@@ -609,21 +611,21 @@ pub enum MarginfiError {
     BorrowOrderRaisesPremium, // 7018
     #[msg("Borrow orders do not open on a bank that charges an origination fee")]
     BorrowOrderOriginationFee, // 7019
-    #[msg("Fill deposits into a bank that another listed bank would out-pay")]
-    BorrowOrderNotBestDestination, // 7020
-    #[msg("Fill that picks a destination needs every bank the order lists")]
-    BorrowOrderDestinationBankMissing, // 7021
+    #[msg("Fill does not price the bank it deposits into or repays from")]
+    BorrowOrderDestinationBankMissing, // 7020
     #[msg("A reverse order, and no other, takes the rebalance order it was placed with")]
-    BorrowOrderRebalanceOrderMismatch, // 7022
+    BorrowOrderRebalanceOrderMismatch, // 7021
     #[msg("Borrow order has no open trigger, so it never borrows")]
-    BorrowOrderNoOpenSide, // 7023
+    BorrowOrderNoOpenSide, // 7022
     #[msg("Borrow order holds a borrow: close it, a cancel takes an unfilled order")]
-    BorrowOrderHoldsBorrow, // 7024
+    BorrowOrderHoldsBorrow, // 7023
     #[msg("Account holds no deposit in the order's collateral bank")]
-    BorrowOrderNoCollateral, // 7025
+    BorrowOrderNoCollateral, // 7024
     #[msg("Close sold more collateral than its payment allows at the order's max slippage")]
-    BorrowOrderExcessCollateral, // 7026
-                                 // ************** END BORROW ORDER ERRORS
+    BorrowOrderExcessCollateral, // 7025
+    #[msg("Fill takes more than the health buffer leaves an order that fills to health")]
+    BorrowOrderFillBreaksHealthBuffer, // 7026
+                                       // ************** END BORROW ORDER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -950,13 +952,13 @@ impl From<u32> for MarginfiError {
             7017 => MarginfiError::BorrowOrderFillBelowGranule,
             7018 => MarginfiError::BorrowOrderRaisesPremium,
             7019 => MarginfiError::BorrowOrderOriginationFee,
-            7020 => MarginfiError::BorrowOrderNotBestDestination,
-            7021 => MarginfiError::BorrowOrderDestinationBankMissing,
-            7022 => MarginfiError::BorrowOrderRebalanceOrderMismatch,
-            7023 => MarginfiError::BorrowOrderNoOpenSide,
-            7024 => MarginfiError::BorrowOrderHoldsBorrow,
-            7025 => MarginfiError::BorrowOrderNoCollateral,
-            7026 => MarginfiError::BorrowOrderExcessCollateral,
+            7020 => MarginfiError::BorrowOrderDestinationBankMissing,
+            7021 => MarginfiError::BorrowOrderRebalanceOrderMismatch,
+            7022 => MarginfiError::BorrowOrderNoOpenSide,
+            7023 => MarginfiError::BorrowOrderHoldsBorrow,
+            7024 => MarginfiError::BorrowOrderNoCollateral,
+            7025 => MarginfiError::BorrowOrderExcessCollateral,
+            7026 => MarginfiError::BorrowOrderFillBreaksHealthBuffer,
 
             _ => MarginfiError::InternalLogicError,
         }

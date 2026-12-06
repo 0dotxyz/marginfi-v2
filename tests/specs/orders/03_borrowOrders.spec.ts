@@ -249,11 +249,8 @@ describe("Borrow orders", () => {
     const picked = (await assetSharesIn(fetched.depositBank)) >= I80F48_SCALE;
     const destination = picked ? fetched.depositBank : into;
     const opened = deposits ? [usdcBank, destination] : [usdcBank];
-    // A reverse order's fill that picks its destination prices every bank it lists.
-    const picks = listed.length > 1 && !picked;
-    const pricedBanks = (picks ? listed : deposits ? [destination] : []).map(
-      priced,
-    );
+    // A fill that deposits prices its destination alone.
+    const pricedBanks = (deposits ? [destination] : []).map(priced);
 
     const start = await startBorrowOrderOpenIx(program, {
       group,
@@ -684,6 +681,26 @@ describe("Borrow orders", () => {
     );
   });
 
+  it("(keeper) an order that fills to health is not full at its amount - BorrowOrderFillNotMaximal", async () => {
+    await update({ fillToHealth: true });
+    let fetched = await program.account.borrowOrder.fetch(order);
+    assert.equal(fetched.flags, 3); // DESTINATION_WALLET | FILL_TO_HEALTH
+    // The borrower's SOL carries far more than the 100 USDC the order names.
+    await expectFailedTxWithError(
+      async () => {
+        await fill(AMOUNT);
+      },
+      "BorrowOrderFillNotMaximal",
+      7015,
+    );
+
+    // Turned off before any fill, the order keeps the amount it was placed with.
+    await update({ fillToHealth: false });
+    fetched = await program.account.borrowOrder.fetch(order);
+    assert.equal(fetched.flags, 1);
+    assert.equal(bnToBigIntSafe(fetched.amount), bnToBigIntSafe(AMOUNT));
+  });
+
   it("fills through the keeper sandwich once the window has passed", async () => {
     const usdcBefore = await getTokenBalance(
       owner.mrgnProgram.provider as any,
@@ -721,7 +738,7 @@ describe("Borrow orders", () => {
         await cancel(order);
       },
       "BorrowOrderHoldsBorrow",
-      7024,
+      7023,
     );
   });
 
@@ -762,7 +779,7 @@ describe("Borrow orders", () => {
     assert.equal(acc.activeOrders, 2);
   });
 
-  it("(keeper) cannot pick a listed bank that another out-pays - BorrowOrderNotBestDestination", async () => {
+  it("(keeper) cannot fill into a listed bank other than the first, though it pays more - BorrowOrderLegBankMismatch", async () => {
     // The third bank is lent out, so it pays a supply rate while the second sits idle.
     await lender.mrgnProgram.provider.sendAndConfirm(
       new Transaction().add(
@@ -792,10 +809,10 @@ describe("Borrow orders", () => {
 
     await expectFailedTxWithError(
       async () => {
-        await fill(AMOUNT, usdcDstBank);
+        await fill(AMOUNT, usdcAltBank);
       },
-      "BorrowOrderNotBestDestination",
-      7020,
+      "BorrowOrderLegBankMismatch",
+      7010,
     );
 
     // The loan is repaid in the same second it was taken, so both listed banks are idle again.
@@ -812,7 +829,7 @@ describe("Borrow orders", () => {
     );
   });
 
-  it("a reverse order deposits the borrowed funds into the bank its first fill picks", async () => {
+  it("a reverse order deposits the borrowed funds into the first bank it lists", async () => {
     // The wallet fill above left its debt on the account; this fill adds to it.
     const sharesBefore = await liabilitySharesIn(usdcBank);
     await fill(AMOUNT, usdcDstBank);
@@ -946,7 +963,7 @@ describe("Borrow orders", () => {
         await fill(PART);
       },
       "BorrowOrderNoOpenSide",
-      7023,
+      7022,
     );
   });
 
@@ -964,7 +981,7 @@ describe("Borrow orders", () => {
         await sellClose(new BN(sold.toString()));
       },
       "BorrowOrderExcessCollateral",
-      7026,
+      7025,
     );
   });
 
@@ -1146,21 +1163,21 @@ describe("Borrow orders", () => {
     assert.deepEqual(await lists(), [two, two]);
   });
 
-  it("a reverse order picks its bank again once the borrower has withdrawn the deposit", async () => {
-    await fill(AMOUNT, usdcAltBank);
+  it("a reverse order fills into its first listed bank again once the borrower has withdrawn the deposit", async () => {
+    await fill(AMOUNT, usdcDstBank);
     let fetched = await program.account.borrowOrder.fetch(order);
-    assert.isTrue(fetched.depositBank.equals(usdcAltBank));
+    assert.isTrue(fetched.depositBank.equals(usdcDstBank));
 
     await owner.mrgnProgram.provider.sendAndConfirm(
       new Transaction().add(
         await withdrawIx(owner.mrgnProgram, {
           marginfiAccount: ownerAcc,
-          bank: usdcAltBank,
+          bank: usdcDstBank,
           tokenAccount: owner.usdcAccount,
           amount: new BN(0),
           withdrawAll: true,
           remaining: await buildHealthRemainingAccounts(ownerAcc, {
-            excludedBankPks: [usdcAltBank],
+            excludedBankPks: [usdcDstBank],
           }),
         }),
         await updateBorrowOrderIx(program, {
@@ -1174,7 +1191,14 @@ describe("Borrow orders", () => {
       ),
     );
 
-    // Both listed banks are idle, so neither out-pays the other and the fill may take either.
+    // The order holds no deposit, so a fill goes to the first listed bank and no other.
+    await expectFailedTxWithError(
+      async () => {
+        await fill(AMOUNT, usdcAltBank);
+      },
+      "BorrowOrderLegBankMismatch",
+      7010,
+    );
     await fill(AMOUNT, usdcDstBank);
     fetched = await program.account.borrowOrder.fetch(order);
     assert.isTrue(fetched.depositBank.equals(usdcDstBank));

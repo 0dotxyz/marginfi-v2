@@ -16,7 +16,7 @@ use marginfi_type_crate::constants::BORROW_ORDER_FILL_DUST_ATOMS;
 use marginfi_type_crate::types::{
     u32_to_milli, BankConfigOpt, BankOperationalState, OrderTagType, ACCOUNT_IN_BORROW_ORDER,
     ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-    ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_BORROW_ORDER_DESTINATIONS,
+    ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
 };
 use solana_program_test::tokio;
 use solana_sdk::{
@@ -1013,83 +1013,40 @@ async fn idle_and_paying(
     Ok((fx, idle, paying))
 }
 
+/// A reverse order's first fill deposits into the first bank it lists, whatever the others pay.
 #[tokio::test]
-async fn a_first_fill_must_deposit_into_the_listed_bank_that_pays_most() -> anyhow::Result<()> {
+async fn a_first_fill_deposits_into_the_first_listed_bank() -> anyhow::Result<()> {
     let (fx, idle, paying) = idle_and_paying(false).await?;
 
-    let res = fx.fill_into(&idle, 100.0).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
+    let res = fx.fill_into(&paying, 100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
     assert_eq!(fx.order_state().await.deposit_bank, Pubkey::default());
 
-    fx.fill_into(&paying, 100.0).await?;
+    fx.fill_into(&idle, 100.0).await?;
     let order = fx.order_state().await;
-    assert_eq!(order.deposit_bank, paying.key);
+    assert_eq!(order.deposit_bank, idle.key);
     assert_eq!(order.filled, usdc(100.0));
-    assert_eq!(
-        fx.deposited_in(&paying).await,
-        I80F48::from_num(usdc(100.0))
-    );
-    assert_eq!(fx.deposited_in(&idle).await, I80F48::ZERO);
+    assert_eq!(fx.deposited_in(&idle).await, I80F48::from_num(usdc(100.0)));
+    assert_eq!(fx.deposited_in(&paying).await, I80F48::ZERO);
     Ok(())
 }
 
-/// A small bank that pays more now pays less once the fill is in it, so the large bank wins.
+/// An order whose first listed bank is paused does not fill. Once the borrower lists another bank
+/// first, the next fill deposits there.
 #[tokio::test]
-async fn the_best_destination_is_judged_with_the_fill_in_each_bank() -> anyhow::Result<()> {
-    let mut fx = setup(Params {
-        destinations: 2,
-        amount: 100.0,
+async fn an_order_fills_once_a_bank_that_takes_deposits_is_listed_first() -> anyhow::Result<()> {
+    let (fx, idle, paying) = idle_and_paying(false).await?;
+    let paused = BankConfigOpt {
+        operational_state: Some(BankOperationalState::Paused),
         ..Default::default()
-    })
-    .await?;
-    fx.advance(WINDOW).await;
-    let (large, small) = (fx.destinations[0].clone(), fx.destinations[1].clone());
-    fx.lend_out(&large, 10_000.0, 5_000.0).await?;
-    fx.lend_out(&small, 100.0, 60.0).await?;
-    let fill = usdc(100.0);
-    // Scenario guard: the order of the two rates flips with the fill in. Outcomes are exact.
-    assert!(fx.supply_rate_with(&small, 0).await > fx.supply_rate_with(&large, 0).await);
-    assert!(fx.supply_rate_with(&small, fill).await < fx.supply_rate_with(&large, fill).await);
+    };
+    idle.update_config(paused, None).await?;
+    let res = fx.fill_into(&idle, 100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
 
-    let res = fx.fill_into(&small, 100.0).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
-    fx.fill_into(&large, 100.0).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, large.key);
-    Ok(())
-}
-
-/// Two banks in the same state pay the same with the fill in either, so either may take it.
-#[test_case(0)]
-#[test_case(1)]
-#[tokio::test]
-async fn listed_banks_that_pay_the_same_may_each_take_the_fill(pick: usize) -> anyhow::Result<()> {
-    let mut fx = setup(Params {
-        destinations: 2,
-        amount: 100.0,
-        ..Default::default()
-    })
-    .await?;
-    fx.advance(WINDOW).await;
-    for bank in fx.destinations.clone() {
-        fx.lend_out(&bank, 1_000.0, 500.0).await?;
-    }
-    let (picked, other) = (
-        fx.destinations[pick].clone(),
-        fx.destinations[1 - pick].clone(),
-    );
-    assert_eq!(
-        fx.supply_rate_with(&picked, usdc(100.0)).await,
-        fx.supply_rate_with(&other, usdc(100.0)).await
-    );
-
-    fx.fill_into(&picked, 100.0).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, picked.key);
+    fx.set_banks(&[paying.key, idle.key]).await?;
+    fx.fill_into(&paying, 100.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, paying.key);
     Ok(())
 }
 
@@ -1123,9 +1080,11 @@ async fn later_fills_join_the_deposit_even_when_another_listed_bank_pays_more() 
     Ok(())
 }
 
+/// A full close clears the deposit bank, and the next open deposits into the first listed bank
+/// again, whatever the others pay by then.
 #[tokio::test]
-async fn a_full_close_releases_the_destination_and_the_next_open_picks_again() -> anyhow::Result<()>
-{
+async fn a_full_close_clears_the_deposit_bank_and_the_next_open_uses_the_first_listed_again(
+) -> anyhow::Result<()> {
     let mut fx = setup(Params {
         destinations: 2,
         ..round_trip()
@@ -1151,143 +1110,39 @@ async fn a_full_close_releases_the_destination_and_the_next_open_picks_again() -
         .await?;
     fx.lend_out(&other, 1_000.0, 500.0).await?;
     fx.advance(WINDOW).await;
-    let res = fx.fill_into(&first, 1_000.0).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
-    fx.fill_into(&other, 1_000.0).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, other.key);
+    let res = fx.fill_into(&other, 1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    fx.fill_into(&first, 1_000.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, first.key);
     Ok(())
 }
 
-/// The longest list an order can carry: the fill is judged against the seven other banks.
+/// A fill prices the bank it deposits into, and no other.
 #[tokio::test]
-async fn a_first_fill_picks_among_the_most_banks_an_order_can_list() -> anyhow::Result<()> {
-    let mut fx = setup(Params {
-        destinations: MAX_BORROW_ORDER_DESTINATIONS,
-        amount: 100.0,
-        ..Default::default()
-    })
-    .await?;
-    fx.advance(WINDOW).await;
-    let (first, last) = (fx.destinations[0].clone(), fx.destinations[7].clone());
-    // Each bank is lent out a little further than the one before, so the last pays the most.
-    for (i, bank) in fx.destinations.clone().iter().enumerate() {
-        fx.lend_out(bank, 1_000.0, 100.0 + 50.0 * i as f64).await?;
-    }
-    assert_eq!(
-        fx.order_state().await.destinations().len(),
-        MAX_BORROW_ORDER_DESTINATIONS
-    );
-
-    let res = fx.fill_into(&first, 100.0).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
-    fx.fill_into(&last, 100.0).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, last.key);
-    Ok(())
-}
-
-/// Why the bank that pays more is left out of the comparison, or `Room` for how far its deposit
-/// room sits from the fill.
-enum Candidate {
-    Room(i64),
-    Paused,
-    ReduceOnly,
-    CostlierPremium,
-    Owed,
-}
-
-#[test_case(Candidate::Room(0), false)]
-#[test_case(Candidate::Room(-1), true)]
-#[test_case(Candidate::Paused, true)]
-#[test_case(Candidate::ReduceOnly, true)]
-#[test_case(Candidate::CostlierPremium, true)]
-#[test_case(Candidate::Owed, true)]
-#[tokio::test]
-async fn a_listed_bank_competes_only_if_it_can_take_the_whole_fill_at_no_dearer_premium(
-    candidate: Candidate,
-    idle_bank_accepted: bool,
-) -> anyhow::Result<()> {
-    let premium = matches!(candidate, Candidate::CostlierPremium);
-    let (fx, idle, paying) = idle_and_paying(premium).await?;
-    let fill = usdc(100.0);
-    let state = |operational_state| BankConfigOpt {
-        operational_state: Some(operational_state),
-        ..Default::default()
-    };
-    match candidate {
-        Candidate::Room(delta) => {
-            // A bank reports one unit less room than its limit leaves.
-            let limit = usdc(1_000.0) + fill + 1;
-            let config = BankConfigOpt {
-                deposit_limit: Some(limit.checked_add_signed(delta).unwrap()),
-                ..Default::default()
-            };
-            paying.update_config(config, None).await?;
-        }
-        Candidate::Paused => {
-            let config = state(BankOperationalState::Paused);
-            paying.update_config(config, None).await?
-        }
-        Candidate::ReduceOnly => {
-            let config = state(BankOperationalState::ReduceOnly);
-            paying.update_config(config, None).await?
-        }
-        Candidate::CostlierPremium => fx.price_listed_collateral(&paying, apr(5.0)).await?,
-        // A deposit into a bank the account owes would go to that debt, not to a deposit.
-        Candidate::Owed => {
-            let own = paying.mint.create_empty_token_account().await.key;
-            fx.account_f.try_bank_borrow(own, &paying, 10.0).await?;
-        }
-    }
-
-    let res = fx.fill_into(&idle, 100.0).await;
-    if idle_bank_accepted {
-        res?;
-        assert_eq!(fx.order_state().await.deposit_bank, idle.key);
-    } else {
-        assert_custom_error!(
-            res.unwrap_err(),
-            MarginfiError::BorrowOrderNotBestDestination
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_fill_that_picks_the_destination_prices_every_listed_bank_in_the_orders_order(
-) -> anyhow::Result<()> {
+async fn a_fill_prices_the_bank_it_deposits_into() -> anyhow::Result<()> {
     let (fx, idle, paying) = idle_and_paying(false).await?;
     let fill = |amount: f64, priced: Vec<Pubkey>| {
-        let (fx, paying) = (&fx, &paying);
+        let (fx, idle) = (&fx, &idle);
         async move {
             let usdc_bank = fx.usdc();
-            let opened = vec![usdc_bank.key, paying.key];
+            let opened = vec![usdc_bank.key, idle.key];
             let ixs = [
-                fx.start_open_ix_into(Some(paying.key)),
+                fx.start_open_ix_into(Some(idle.key)),
                 fx.borrow_ix(usdc_bank, fx.keeper_usdc, amount).await,
-                fx.deposit_ix(paying, amount).await,
-                fx.end_open_ix_pricing(paying.key, opened, priced).await,
+                fx.deposit_ix(idle, amount).await,
+                fx.end_open_ix_pricing(idle.key, opened, priced).await,
             ];
             fx.process(&ixs, &fx.keeper).await
         }
     };
 
-    let res = fill(100.0, vec![paying.key, idle.key]).await;
+    let res = fill(100.0, vec![paying.key]).await;
     assert_custom_error!(
         res.unwrap_err(),
         MarginfiError::BorrowOrderDestinationBankMissing
     );
-    fill(100.0, vec![idle.key, paying.key]).await?;
-
-    // A fill that joins the deposit prices its destination alone.
-    fx.update(Some(usdc(250.0)), None).await?;
-    fill(150.0, vec![paying.key]).await?;
-    assert_eq!(fx.order_state().await.filled, usdc(250.0));
+    fill(100.0, vec![idle.key]).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
     Ok(())
 }
 
@@ -1337,6 +1192,7 @@ async fn an_order_names_distinct_same_mint_banks_of_its_own_group() -> anyhow::R
             keeper_tip: None,
             open_above_spread: None,
             close_below_spread: None,
+            fill_to_health: None,
             min_improvement: None,
             rebalance_cooldown_seconds: None,
         },
@@ -1354,6 +1210,7 @@ async fn an_order_names_distinct_same_mint_banks_of_its_own_group() -> anyhow::R
             keeper_tip: None,
             open_above_spread: None,
             close_below_spread: None,
+            fill_to_health: None,
         },
     );
     borrow_order_with_two
@@ -1587,6 +1444,7 @@ async fn an_integration_bank_cannot_be_the_borrow_bank() -> anyhow::Result<()> {
             window_seconds: None,
             keeper_tip: None,
             max_slippage: None,
+            fill_to_health: None,
         },
     );
     let blockhash = setup.test_f.get_latest_blockhash().await;
@@ -1627,7 +1485,6 @@ async fn a_fill_tips_the_keeper_from_the_fee_pool() -> anyhow::Result<()> {
         ..round_trip()
     })
     .await?;
-    let payer = fx.payer();
     let pool = fx.account_f.rebalance_fee_pool_pda();
     let rent_floor = fx
         .test_f
@@ -1636,11 +1493,7 @@ async fn a_fill_tips_the_keeper_from_the_fee_pool() -> anyhow::Result<()> {
         .await?
         .minimum_balance(0);
 
-    let top_up = fx
-        .account_f
-        .make_top_up_rebalance_fee_pool_ix(payer.pubkey(), tip / 2)
-        .await;
-    fx.process(&[top_up], &payer).await?;
+    fx.top_up_fee_pool(tip / 2).await?;
     fx.advance(WINDOW).await;
     let keeper_before = fx.lamports(fx.keeper.pubkey()).await;
     fx.fill(200.0).await?;
@@ -1651,11 +1504,7 @@ async fn a_fill_tips_the_keeper_from_the_fee_pool() -> anyhow::Result<()> {
         keeper_before + tip / 2 - fee
     );
 
-    let top_up = fx
-        .account_f
-        .make_top_up_rebalance_fee_pool_ix(payer.pubkey(), 3 * tip)
-        .await;
-    fx.process(&[top_up], &payer).await?;
+    fx.top_up_fee_pool(3 * tip).await?;
     fx.user_withdraws_from_destination(100.0).await?;
     let _driver = fx.spike_utilization(0.8).await?;
     fx.advance(WINDOW).await;

@@ -339,12 +339,7 @@ async fn a_sale_tips_the_keeper_for_what_it_repaid() -> anyhow::Result<()> {
         ..selling()
     })
     .await?;
-    let payer = fx.payer();
-    let top_up = fx
-        .account_f
-        .make_top_up_rebalance_fee_pool_ix(payer.pubkey(), 3 * tip)
-        .await;
-    fx.process(&[top_up], &payer).await?;
+    fx.top_up_fee_pool(3 * tip).await?;
     let pool = fx.account_f.rebalance_fee_pool_pda();
     let pool_before = fx.lamports(pool).await;
 
@@ -353,10 +348,8 @@ async fn a_sale_tips_the_keeper_for_what_it_repaid() -> anyhow::Result<()> {
     let paid = fx.paid_by(repaid).await;
     let sold = fx.sale_allowance(paid).await;
     fx.sell_close(sold, repaid, false).await?;
-    let earned = fx
-        .order_state()
-        .await
-        .tip_for(paid.round().to_num(), u64::MAX);
+    let order = fx.order_state().await;
+    let earned = order.tip_for(paid.round().to_num(), order.amount, u64::MAX);
     assert_eq!(earned, tip * paid.round().to_num::<u64>() / usdc(1_000.0));
     assert_eq!(fx.lamports(pool).await, pool_before - earned);
     Ok(())

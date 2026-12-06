@@ -22,27 +22,31 @@ use {
     marginfi::{
         state::{
             bank::BankImpl,
-            borrow_order::{would_pay_more, BorrowOrderImpl},
+            borrow_order::{room_under_health_buffer, BorrowOrderImpl},
+            marginfi_account::{get_health_components, LendingAccountImpl},
+            premium::BalancePremiumImpl,
             rate::{
                 borrow_rate_at, debt_index_of, maybe_realized_supply_apr, realized_borrow_apr,
-                yield_index_of, NativeRateModel, RewardsAccounts,
+                yield_index_of, NativeRateModel,
             },
         },
-        utils::is_integration_asset_tag,
+        utils::{is_integration_asset_tag, NumTraitsWithTolerance},
     },
     marginfi_type_crate::types::BankVaultType,
     marginfi_type_crate::{
-        constants::{MARGINFI_ACCOUNT_SEED, PREMIUM_ACTIVE},
+        constants::{MARGINFI_ACCOUNT_SEED, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD},
         types::{
             u32_to_milli, BalanceSide, Bank, BorrowOrder, BorrowOrderRates, FeeState,
-            InterestTriggerConfig, LiquidationRecord, MarginfiAccount, MarginfiGroup, Order,
-            OrderTrigger, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
-            ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
+            HealthPriceMode, InterestTriggerConfig, LiquidationRecord, MarginfiAccount,
+            MarginfiGroup, Order, OrderTrigger, RequirementType, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
+            ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
         },
     },
     serde::Deserialize,
     solana_client::rpc_filter::{Memcmp, RpcFilterType},
     solana_sdk::{
+        account::Account,
+        account_info::IntoAccountInfo,
         clock::Clock,
         instruction::{AccountMeta, Instruction},
         pubkey::Pubkey,
@@ -787,6 +791,7 @@ pub fn marginfi_account_place_borrow_order(
     keeper_tip: Option<u64>,
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
     destination_bank: Pubkey,
 ) -> Result<()> {
     let data = |amount| {
@@ -799,6 +804,7 @@ pub fn marginfi_account_place_borrow_order(
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
         }
         .data()
     };
@@ -819,6 +825,7 @@ pub fn marginfi_account_place_wallet_borrow_order(
     keeper_tip: Option<u64>,
     collateral_bank: Option<Pubkey>,
     max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
 ) -> Result<()> {
     let data = |amount| {
         marginfi::instruction::MarginfiAccountPlaceWalletBorrowOrder {
@@ -829,6 +836,7 @@ pub fn marginfi_account_place_wallet_borrow_order(
             window_seconds,
             keeper_tip,
             max_slippage,
+            fill_to_health,
         }
         .data()
     };
@@ -849,6 +857,7 @@ pub fn marginfi_account_place_reverse_borrow_order(
     keeper_tip: Option<u64>,
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
     min_improvement: Option<I80F48>,
     rebalance_cooldown_seconds: Option<u64>,
     destination_banks: Vec<Pubkey>,
@@ -863,6 +872,7 @@ pub fn marginfi_account_place_reverse_borrow_order(
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
             min_improvement: min_improvement.map(Into::into),
             rebalance_cooldown_seconds,
         }
@@ -995,6 +1005,7 @@ pub fn marginfi_account_update_borrow_order(
     open_above_spread: Option<u32>,
     close_below_spread: Option<u32>,
     max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
     banks: Vec<Pubkey>,
 ) -> Result<()> {
     let authority = config.authority();
@@ -1037,6 +1048,7 @@ pub fn marginfi_account_update_borrow_order(
             open_above_spread,
             close_below_spread,
             max_slippage,
+            fill_to_health,
         }
         .data(),
     };
@@ -1205,65 +1217,6 @@ fn fill_keeps_other_premiums(
     Ok(true)
 }
 
-/// Whether no other listed bank would pay a deposit of `amount` more than `destination` pays with
-/// it in, which the program requires of a fill that picks the order's destination.
-fn pays_most(
-    order: &BorrowOrder,
-    destination: &Pubkey,
-    amount: u64,
-    account: &MarginfiAccount,
-    banks: &HashMap<Pubkey, Bank>,
-    group: &MarginfiGroup,
-) -> Result<bool> {
-    let picked = banks
-        .get(destination)
-        .context("Destination bank not found")?;
-    let paid = NativeRateModel::new(picked)?.rate_at(amount)?;
-    let clock = Clock {
-        unix_timestamp: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64,
-        ..Default::default()
-    };
-    // The debts that pay a premium once the fill lands, the order's own among them.
-    let debt_tags: Vec<u16> = account
-        .lending_account
-        .balances
-        .iter()
-        .filter(|b| b.is_active() && matches!(b.get_side(), Some(BalanceSide::Liabilities)))
-        .map(|b| b.bank_pk)
-        .chain([order.bank])
-        .filter_map(|bank_pk| banks.get(&bank_pk))
-        .filter(|debt| debt.flags & PREMIUM_ACTIVE != 0)
-        .map(|debt| debt.premium_tag)
-        .collect();
-    for listed in order
-        .destinations()
-        .iter()
-        .filter(|key| *key != destination)
-    {
-        let candidate = banks.get(listed).context("Listed bank not found")?;
-        // A native bank is priced from its own state, with no venue accounts.
-        if would_pay_more(
-            listed,
-            candidate,
-            &[],
-            None,
-            RewardsAccounts::default(),
-            account,
-            amount,
-            paid,
-            picked.premium_mix_tag(),
-            &debt_tags,
-            group,
-            &clock,
-        )? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// The keeper commands build native legs only, so every bank a fill or close prices must be one.
 fn ensure_native_destinations<'a>(
     banks: &HashMap<Pubkey, Bank>,
@@ -1339,7 +1292,14 @@ fn max_borrow_order_fill(
     if let Some(destination) = destination {
         cap = cap.min(destination.get_remaining_deposit_capacity()?);
     }
-    largest_fit(order.remaining().min(cap), order.granule(), fits)
+    // An order that fills to health is measured by its health at the open, so only the bank caps
+    // it here.
+    let (top, step) = if order.fills_to_health() {
+        (cap, (cap / 100).max(1))
+    } else {
+        (order.remaining().min(cap), order.granule())
+    };
+    largest_fit(top, step, fits)
 }
 
 /// The largest size up to `top` that `fits`. `fits` may fail for small sizes and hold for larger
@@ -1359,6 +1319,169 @@ fn largest_fit(top: u64, granule: u64, fits: impl Fn(u64) -> Result<bool>) -> Re
         }
     }
     Ok(lo)
+}
+
+/// What the risk engine reads to price the account once an open has landed: the account with a
+/// balance in each bank the open moves, and the health accounts of every balance, in its order.
+struct FillHealth {
+    account: MarginfiAccount,
+    group: MarginfiGroup,
+    observed: Vec<(Pubkey, Account)>,
+    clock: Clock,
+}
+
+impl FillHealth {
+    /// Load the health accounts of `account` as an open that deposits into `destination` leaves
+    /// it, from the chain as it stands.
+    fn load(
+        config: &Config,
+        order: &BorrowOrder,
+        destination: Option<Pubkey>,
+        account: &MarginfiAccount,
+        group: &MarginfiGroup,
+        banks: &HashMap<Pubkey, Bank>,
+    ) -> Result<Self> {
+        let mut account = *account;
+        for bank in [Some(order.bank), destination].iter().flatten() {
+            if account.lending_account.get_balance(bank).is_none() {
+                let slot = account
+                    .lending_account
+                    .get_first_empty_balance()
+                    .context("The account has no free balance for the fill")?;
+                let balance = &mut account.lending_account.balances[slot];
+                balance.set_active(true);
+                balance.bank_pk = *bank;
+            }
+        }
+        account.lending_account.sort_balances();
+
+        let rpc_client = config.mfi_program.rpc();
+        let keys: Vec<Pubkey> = load_observation_account_metas(&account, banks, vec![], vec![])
+            .into_iter()
+            .map(|meta| meta.pubkey)
+            .collect();
+        let observed = keys
+            .iter()
+            .zip(rpc_client.get_multiple_accounts(&keys)?)
+            .map(|(key, account)| Ok((*key, account.context("A health account is missing")?)))
+            .collect::<Result<Vec<_>>>()?;
+        let clock = bincode::deserialize(&rpc_client.get_account(&sysvar::clock::id())?.data)?;
+        Ok(Self {
+            account,
+            group: *group,
+            observed,
+            clock,
+        })
+    }
+
+    /// The room an open of `fill` native tokens leaves under the health buffer, `None` past it, as
+    /// `end_borrow_order_open` computes it. The open deposits into `destination` when it names one.
+    fn room(
+        &self,
+        order: &BorrowOrder,
+        destination: Option<Pubkey>,
+        banks: &HashMap<Pubkey, Bank>,
+        fill: u64,
+    ) -> Result<Option<u64>> {
+        let opened = I80F48::from_num(fill);
+        let mut account = self.account;
+        let balances = &mut account.lending_account;
+        let bank = banks.get(&order.bank).context("Order bank not found")?;
+        let debt = balances
+            .position_of(&order.bank)
+            .context("Order bank balance not found")?;
+        let borrowed = bank.get_liability_shares(opened)?;
+        let balance = &mut balances.balances[debt];
+        let held: I80F48 = balance.liability_shares.into();
+        // The borrow leg claims the premium the debt has run up before it adds to it.
+        if bank.get_flag(PREMIUM_ACTIVE) && held.is_positive_with_tolerance(ZERO_AMOUNT_THRESHOLD) {
+            let now = self.clock.unix_timestamp as u64;
+            let owed = bank.get_liability_amount(held)?;
+            balance.claim_premium(owed, bank.premium_activated_at, now)?;
+        }
+        let grown = held.checked_add(borrowed);
+        balance.liability_shares = grown.context("Debt overflow")?.into();
+        let mut deposited = I80F48::ZERO;
+        if let Some(destination) = destination {
+            let bank = banks
+                .get(&destination)
+                .context("Destination bank not found")?;
+            let deposit = balances
+                .position_of(&destination)
+                .context("Destination bank balance not found")?;
+            deposited = bank.get_asset_shares(opened)?;
+            let held = &mut balances.balances[deposit].asset_shares;
+            let grown = I80F48::from(*held).checked_add(deposited);
+            *held = grown.context("Deposit overflow")?.into();
+        }
+
+        let mut observed = self.observed.clone();
+        // The deposit leg grows the bank's total, which the weight of a bank past its init limit
+        // reads.
+        if let Some(destination) = destination {
+            let (_, bank_account) = observed
+                .iter_mut()
+                .find(|(key, _)| *key == destination)
+                .context("Destination bank account not found")?;
+            let bytes = bank_account
+                .data
+                .get_mut(8..8 + std::mem::size_of::<Bank>())
+                .context("Destination bank account is too short")?;
+            let bank = bytemuck::try_from_bytes_mut::<Bank>(bytes)
+                .map_err(|e| anyhow!("Destination bank account could not be read: {e}"))?;
+            let total = I80F48::from(bank.total_asset_shares).checked_add(deposited);
+            bank.total_asset_shares = total.context("Deposit overflow")?.into();
+        }
+        let health_ais: Vec<_> = observed
+            .iter_mut()
+            .map(|(key, account)| (&*key, account).into_account_info())
+            .collect();
+        let price_mode = || HealthPriceMode::Client(self.clock.clone());
+        let unreadable = |e| anyhow!("The account's health could not be computed: {:?}", e);
+        let initial = get_health_components(
+            &account,
+            &self.group,
+            &health_ais,
+            RequirementType::Initial,
+            &mut None,
+            price_mode(),
+            &mut None,
+        )
+        .map_err(unreadable)?;
+        room_under_health_buffer(
+            &mut account,
+            &self.group,
+            &health_ais,
+            &order.bank,
+            &destination.unwrap_or_default(),
+            borrowed,
+            deposited,
+            fill,
+            initial,
+            price_mode,
+        )
+        .map_err(unreadable)
+    }
+}
+
+/// The open to send for an order that fills to health: `by_triggers` while `room` clears it, else
+/// half a granule under the most the health buffer admits. `None` when that is under a granule.
+fn fill_within_health(
+    order: &BorrowOrder,
+    by_triggers: u64,
+    room: impl Fn(u64) -> Result<Option<u64>>,
+) -> Result<Option<u64>> {
+    let granule_of = |fill: u64, room: u64| BorrowOrder::granule_of(order.open_total(fill, room));
+    if let Some(left) = room(by_triggers)? {
+        return Ok((by_triggers >= granule_of(by_triggers, left)).then_some(by_triggers));
+    }
+    let step = (by_triggers / 100).max(1);
+    let most = largest_fit(by_triggers, step, |fill| Ok(room(fill)?.is_some()))?;
+    let Some(left) = room(most)? else {
+        return Ok(None);
+    };
+    let granule = granule_of(most, left);
+    Ok((most >= granule).then(|| granule.max(most - granule / 2)))
 }
 
 /// The keeper's open in one transaction: gate, borrow, the deposit into a bank if any, proof.
@@ -1384,46 +1507,37 @@ pub fn marginfi_account_fill_borrow_order(config: &Config, order_pk: Pubkey) -> 
         "The order's bank charges an origination fee, so the order does not open"
     );
 
-    // A fill joins the deposit the order holds. With none, it picks the listed bank that pays most.
-    let picks = order.to_bank() && !order.has_deposit_bank();
-    let candidates: Vec<Option<Pubkey>> = if order.to_wallet() {
-        vec![None]
-    } else if picks {
-        order.destinations().iter().copied().map(Some).collect()
+    // A fill joins the deposit the order holds. With none, it deposits into the first listed bank.
+    let destination = if order.to_wallet() {
+        None
+    } else if order.has_deposit_bank() {
+        Some(order.deposit_bank)
     } else {
-        vec![Some(order.deposit_bank)]
+        order.destinations().first().copied()
     };
-    ensure_native_destinations(&banks, candidates.iter().flatten())?;
-    let mut refusal =
-        "No fill clears the order's open triggers and stays clear of its close triggers";
-    let mut fill = None;
-    for destination in candidates {
-        let destination_bank = destination.and_then(|key| banks.get(&key));
-        let amount =
-            max_borrow_order_fill(&order, bank, destination_bank, &group_state, |filled| {
-                let (account, group) = (&marginfi_account, &group_state);
-                premium_apr_after_fill(&order, destination, account, &banks, group, filled)
-            })?;
-        if amount == 0 {
-            continue;
-        }
-        let (account, group) = (&marginfi_account, &group_state);
-        if !fill_keeps_other_premiums(&order, destination, account, &banks, group)? {
-            refusal = "The deposit would raise the premium another debt of the account pays";
-            continue;
-        }
-        if let Some(key) = destination.filter(|_| picks) {
-            if !pays_most(&order, &key, amount, account, &banks, group)? {
-                refusal = "Another listed bank would pay the deposit more";
-                continue;
-            }
-        }
-        fill = Some((destination, amount));
-        break;
-    }
-    let Some((destination, amount)) = fill else {
-        bail!(refusal);
+    ensure_native_destinations(&banks, &destination)?;
+    let destination_bank = destination.and_then(|key| banks.get(&key));
+    let (account, group_config) = (&marginfi_account, &group_state);
+    let amount = max_borrow_order_fill(&order, bank, destination_bank, group_config, |filled| {
+        premium_apr_after_fill(&order, destination, account, &banks, group_config, filled)
+    })?;
+    ensure!(
+        amount > 0,
+        "No fill clears the order's open triggers and stays clear of its close triggers"
+    );
+    let amount = if order.fills_to_health() {
+        let health = FillHealth::load(config, &order, destination, account, group_config, &banks)?;
+        fill_within_health(&order, amount, |fill| {
+            health.room(&order, destination, &banks, fill)
+        })?
+        .context("No fill reaches a granule of what the account's health admits")?
+    } else {
+        amount
     };
+    ensure!(
+        fill_keeps_other_premiums(&order, destination, account, &banks, group_config)?,
+        "The deposit would raise the premium another debt of the account pays"
+    );
     let ui_amount = I80F48::from_num(amount) / EXP_10_I80F48[bank.mint_decimals as usize];
     let token_program = rpc_client.get_account(&bank.mint)?.owner;
     let ata_for = |owner: &Pubkey| {
@@ -1547,15 +1661,11 @@ pub fn marginfi_account_fill_borrow_order(config: &Config, order_pk: Pubkey) -> 
         .to_account_metas(Some(true)),
         data: marginfi::instruction::MarginfiAccountEndBorrowOrderOpen.data(),
     };
-    // The banks `end` prices lead the health set: every listed bank when a reverse order picks
-    // its destination, otherwise the destination alone.
-    let priced: Vec<Pubkey> = if picks && order.is_reverse() {
-        order.destinations().to_vec()
-    } else {
-        destination.into_iter().collect()
-    };
-    for bank_pk in &priced {
-        end_ix.accounts.extend(priced_bank_metas(&banks, bank_pk)?);
+    // The bank `end` prices, the destination, leads the health set.
+    if let Some(destination) = &destination {
+        end_ix
+            .accounts
+            .extend(priced_bank_metas(&banks, destination)?);
     }
     end_ix.accounts.extend(load_observation_account_metas(
         &marginfi_account,
@@ -2356,9 +2466,7 @@ pub fn marginfi_account_pulse_health(
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
-    use marginfi_type_crate::types::{
-        milli_to_u32, BankOperationalState, PremiumEntry, INTEREST_CURVE_SEVEN_POINT,
-    };
+    use marginfi_type_crate::types::PremiumEntry;
 
     #[test]
     fn the_largest_fit_is_found_even_where_small_sizes_do_not_fit() {
@@ -2373,6 +2481,31 @@ mod tests {
         assert_eq!(largest(10_499, &window), 0);
         assert_eq!(largest(100_000, &|_| false), 0);
         assert_eq!(largest(10_000, &|_| true), 10_000);
+    }
+
+    #[test]
+    fn a_fill_the_health_buffer_stops_is_sized_half_a_granule_inside_it() {
+        // An order that fills to health and holds 60,000. Its health admits `most` more.
+        let mut order = BorrowOrder::zeroed();
+        order.flags = BorrowOrder::FILL_TO_HEALTH;
+        order.filled = 60_000;
+        let size = |by_triggers: u64, most: u64| {
+            let room = |fill: u64| Ok(most.checked_sub(fill));
+            fill_within_health(&order, by_triggers, room).unwrap()
+        };
+        // The buffer admits all the triggers do: the fill is theirs.
+        assert_eq!(size(40_000, 40_000), Some(40_000));
+        assert_eq!(size(40_000, 90_000), Some(40_000));
+        // The buffer stops it first, at 25,300 of a total of 85,300: half a granule of 853 under.
+        assert_eq!(size(40_000, 25_300), Some(24_874));
+        // A fill is a granule of its total at least, and under one there is none to send.
+        assert_eq!(size(40_000, 700), Some(607));
+        assert_eq!(size(40_000, 607), Some(606));
+        assert_eq!(size(40_000, 605), None);
+        assert_eq!(size(40_000, 0), None);
+        // The triggers admit under a granule of the 150,000 the account's health admits.
+        assert_eq!(size(1_499, 90_000), None);
+        assert_eq!(size(1_500, 90_000), Some(1_500));
     }
 
     /// A bank the premium's collateral mix counts, at $1 a token and one atom a share.
@@ -2466,48 +2599,5 @@ mod tests {
         // Collateral with no cached price cannot be weighed.
         banks.get_mut(&collateral).unwrap().cache.last_oracle_price = I80F48::ZERO.into();
         assert!(keeps(into, &banks, 101).is_err());
-    }
-
-    /// A bank holding `lent` atoms with `borrowed` of them out, on a straight 0% to 100% curve.
-    fn lent_bank(lent: u64, borrowed: u64) -> Bank {
-        let mut bank = bank(0, 0);
-        bank.liability_share_value = I80F48::ONE.into();
-        bank.total_asset_shares = I80F48::from_num(lent).into();
-        bank.total_liability_shares = I80F48::from_num(borrowed).into();
-        bank.config.operational_state = BankOperationalState::Operational;
-        bank.config.deposit_limit = u64::MAX;
-        bank.config.interest_rate_config.curve_type = INTEREST_CURVE_SEVEN_POINT;
-        bank.config.interest_rate_config.hundred_util_rate = milli_to_u32(I80F48::ONE);
-        bank
-    }
-
-    #[test]
-    fn a_fill_pays_most_only_in_the_listed_bank_that_no_other_would_pay_more() {
-        let keys: [Pubkey; 3] = std::array::from_fn(|_| Pubkey::new_unique());
-        let [order_bank, idle, paying] = keys;
-        let mut banks = HashMap::from([
-            (order_bank, bank(0, 0)),
-            (idle, lent_bank(0, 0)),
-            (paying, lent_bank(1_000_000_000, 500_000_000)),
-        ]);
-        let account = MarginfiAccount::zeroed();
-        let group = MarginfiGroup::zeroed();
-        let mut order = BorrowOrder::zeroed();
-        order.bank = order_bank;
-        order.destination_banks[0] = idle;
-        order.destination_banks[1] = paying;
-        order.destination_bank_count = 2;
-        let fill = 100_000_000;
-        let pays = |destination: &Pubkey, banks: &HashMap<Pubkey, Bank>| {
-            pays_most(&order, destination, fill, &account, banks, &group).unwrap()
-        };
-
-        assert!(!pays(&idle, &banks));
-        assert!(pays(&paying, &banks));
-
-        // A paused bank takes no deposit, so it does not compete.
-        let paused = BankOperationalState::Paused;
-        banks.get_mut(&paying).unwrap().config.operational_state = paused;
-        assert!(pays(&idle, &banks));
     }
 }

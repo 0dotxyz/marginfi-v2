@@ -237,7 +237,7 @@ describe("Borrow order that sells a staked deposit", () => {
       await sellCloseIxs(worth + allowed),
       true,
     );
-    assertBankrunTxFailed(result, 7026);
+    assertBankrunTxFailed(result, 7025);
   });
 
   it("(keeper) closes the order by selling LST worth the SOL it repays", async () => {

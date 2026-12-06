@@ -2,14 +2,19 @@
 
 use super::borrow_order_common::{apr, slippage};
 use super::borrow_order_venues_common::{
-    setup, Listed, Venue, VenueFixture, VenueParams, AMOUNT, AMOUNT_UI, VENUES,
+    setup, Venue, VenueFixture, VenueParams, AMOUNT, AMOUNT_UI,
 };
 use fixed::types::I80F48;
 use fixtures::assert_custom_error;
+use fixtures::prelude::*;
 use fixtures::rebalance::{rebalance_move, record_pda_at};
+use fixtures::test::DEFAULT_USDC_TEST_BANK_CONFIG;
 use marginfi::{prelude::MarginfiError, state::bank::BankImpl};
+use marginfi_type_crate::constants::EXP_10_I80F48;
 use marginfi_type_crate::pdas::KAMINO_PROGRAM_ID;
-use marginfi_type_crate::types::{OrderTagType, MAX_BORROW_ORDER_DESTINATIONS};
+use marginfi_type_crate::types::{
+    BankConfigOpt, BorrowOrder, OrderTagType, PriceBias, MAX_LENDING_ACCOUNT_BALANCES,
+};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::tokio;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey, signer::Signer as _};
@@ -31,12 +36,17 @@ fn round_trip(venue: Venue) -> VenueParams {
     }
 }
 
-/// A reverse order over the three venue banks.
-fn reverse() -> VenueParams {
-    VenueParams {
-        venues: VENUES.to_vec(),
+/// Count the order's debt at twice its worth, against deposits at par.
+async fn count_the_debt_double(fx: &VenueFixture) -> anyhow::Result<()> {
+    let doubled = BankConfigOpt {
+        liability_weight_init: Some(I80F48::from_num(2).into()),
         ..Default::default()
-    }
+    };
+    let group_f = &fx.f.test_f.marginfi_group;
+    group_f
+        .try_lending_pool_configure_bank(&fx.bank, doubled)
+        .await?;
+    Ok(())
 }
 
 #[test_case(Venue::Kamino)]
@@ -57,6 +67,120 @@ async fn a_fill_deposits_into_a_venue_bank(venue: Venue) -> anyhow::Result<()> {
     let borrow = OrderTagType::Borrow as u8;
     assert_eq!(fx.tag(fx.bank.key).await, (1, borrow));
     assert_eq!(fx.tag(destination).await, (2, borrow));
+    Ok(())
+}
+
+/// A fill to health into a venue bank stops where the health buffer does. Kamino books the deposit
+/// in whole collateral units, rounded down, which takes `short` atoms off the least fill's room.
+#[test_case(Venue::Kamino, false, 1; "kamino at the least")]
+#[test_case(Venue::Kamino, true, 1; "kamino at the most")]
+#[test_case(Venue::Drift, false, 0; "drift at the least")]
+#[test_case(Venue::Drift, true, 0; "drift at the most")]
+#[test_case(Venue::Juplend, false, 0; "juplend at the least")]
+#[test_case(Venue::Juplend, true, 0; "juplend at the most")]
+#[tokio::test]
+async fn a_venue_fill_to_health_stops_where_the_buffer_does(
+    venue: Venue,
+    at_most: bool,
+    short: u64,
+) -> anyhow::Result<()> {
+    let fx = setup(VenueParams {
+        fill_to_health: true,
+        ..depositing_into(venue)
+    })
+    .await?;
+    count_the_debt_double(&fx).await?;
+    let (least, most) = fx.fills_by_health(venue).await;
+    // The largest fill is the last that passes the buffer, with the debt counted at twice its worth
+    // and the deposit at the venue's low price.
+    let mut covered = Vec::new();
+    for fill in [most, most + 1] {
+        let shares = fx.shares_for(venue, fill).await;
+        let deposit = fx.worth(venue, shares, PriceBias::Low).await;
+        let debt = I80F48::from_num(2 * fill) / EXP_10_I80F48[6];
+        let buffered = BorrowOrder::with_health_buffer(debt).unwrap();
+        covered.push(I80F48::from_num(1_000) + deposit >= buffered);
+    }
+    assert_eq!(covered, [true, false]);
+    assert_eq!(least, most - most / 100 - short);
+
+    let res = fx.fill(venue, most + 1, most + 1).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderFillBreaksHealthBuffer
+    );
+    let res = fx.fill(venue, least - 1, least - 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+
+    let fill = if at_most { most } else { least };
+    fx.fill(venue, fill, fill).await?;
+    let order = fx.order_state().await;
+    assert_eq!((order.filled, order.amount), (fill, fill));
+    let destination = fx.venue_bank(venue).key;
+    let shares = fx.shares_for(venue, fill).await;
+    assert_eq!(fx.f.asset_shares(destination).await, shares);
+    Ok(())
+}
+
+/// A fill to health into Kamino fits one transaction's compute budget on the costliest account
+/// the program admits: a balance in every slot, four of them in venues.
+#[tokio::test]
+async fn a_venue_fill_to_health_fits_the_compute_budget_on_the_costliest_account(
+) -> anyhow::Result<()> {
+    let venue = Venue::Kamino;
+    let fx = setup(VenueParams {
+        fill_to_health: true,
+        ..depositing_into(venue)
+    })
+    .await?;
+    count_the_debt_double(&fx).await?;
+    let f = &fx.f;
+    let group_f = &f.test_f.marginfi_group;
+
+    // The borrower's own deposits: Drift, JupLend, a second Drift market and ten native banks.
+    let own = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    let (drift_2, _, _) = f.test_f.add_drift_bank_for_mint(&f.mint, 1, 778).await;
+    let deposits = [
+        f.user
+            .make_drift_deposit_ix(own.key, &f.drift_bank, AMOUNT)
+            .await,
+        f.user
+            .make_juplend_deposit_ix(own.key, &f.juplend_bank, AMOUNT)
+            .await,
+        f.user
+            .make_drift_deposit_ix(own.key, &drift_2, AMOUNT)
+            .await,
+    ];
+    for deposit in deposits {
+        TestFixture::process_ixs(f.test_f.context.clone(), &[deposit]).await?;
+    }
+    for seed in 0..10 {
+        let config = *DEFAULT_USDC_TEST_BANK_CONFIG;
+        let native = group_f
+            .try_lending_pool_add_bank_with_seed(&f.mint, None, config, 600 + seed)
+            .await?;
+        f.user
+            .try_bank_deposit(own.key, &native, 10.0, None)
+            .await?;
+    }
+
+    // The keeper also refreshes the two Drift markets the account's health reads.
+    let (_, most) = fx.fills_by_health(venue).await;
+    let deposit = fx.deposit_ix(venue, most).await;
+    let mut ixs = fx.fill_ixs(venue, most, deposit).await;
+    for bank in [&f.drift_bank, &drift_2] {
+        let crank = f
+            .user
+            .make_drift_update_spot_market_cumulative_interest_ix(bank)
+            .await;
+        ixs.insert(1, crank);
+    }
+    fx.process(&ixs).await?;
+
+    assert_eq!(fx.order_state().await.filled, most);
+    let account = f.user.load().await;
+    let held = account.lending_account.get_active_balances_iter().count();
+    assert_eq!(held, MAX_LENDING_ACCOUNT_BALANCES);
     Ok(())
 }
 
@@ -190,70 +314,35 @@ async fn a_close_repays_what_a_venue_short_of_liquidity_can_pay() -> anyhow::Res
     Ok(())
 }
 
-/// Kamino and Drift pay nothing and JupLend pays, so a reverse order's first fill lands there.
+/// A reverse order's first fill deposits into the venue it lists first, JupLend, though Drift pays
+/// more. Its rebalance order then moves the deposit there whole, and the order follows.
 #[tokio::test]
-async fn a_first_fill_picks_the_venue_that_pays_most() -> anyhow::Result<()> {
-    let fx = setup(reverse()).await?;
-    fx.f.set_kamino_rate_zero().await;
-    fx.f.set_juplend_rate_high().await;
-
-    for idle in [Venue::Kamino, Venue::Drift] {
-        let res = fx.fill(idle, AMOUNT, AMOUNT).await;
-        assert_custom_error!(
-            res.unwrap_err(),
-            MarginfiError::BorrowOrderNotBestDestination
-        );
-    }
-    fx.fill(Venue::Juplend, AMOUNT, AMOUNT).await?;
-    let order = fx.order_state().await;
-    assert_eq!(order.deposit_bank, fx.f.juplend_bank.key);
-    assert_eq!(
-        fx.tag(fx.f.juplend_bank.key).await,
-        (0, OrderTagType::TpSl as u8)
-    );
-    Ok(())
-}
-
-/// The longest list an order holds, three venue banks and five native ones: the fill prices all
-/// eight in one transaction, each kind as it is read.
-#[tokio::test]
-async fn a_first_fill_picks_among_native_and_venue_banks_listed_together() -> anyhow::Result<()> {
+async fn a_first_fill_lands_in_the_first_listed_venue_and_a_rebalance_moves_it_on(
+) -> anyhow::Result<()> {
     let fx = setup(VenueParams {
-        natives: MAX_BORROW_ORDER_DESTINATIONS - VENUES.len(),
-        ..reverse()
+        venues: vec![Venue::Juplend, Venue::Kamino, Venue::Drift],
+        ..Default::default()
     })
     .await?;
-    fx.f.set_kamino_rate_zero().await;
-    fx.f.set_juplend_rate_high().await;
-    assert!(matches!(fx.listed[3], Listed::Native(_)));
-    let listed = fx.order_state().await.destinations().len();
-    assert_eq!(listed, MAX_BORROW_ORDER_DESTINATIONS);
-
-    let res = fx.fill(Venue::Drift, AMOUNT, AMOUNT).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
-    fx.fill(Venue::Juplend, AMOUNT, AMOUNT).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, fx.f.juplend_bank.key);
-    Ok(())
-}
-
-/// The deposit sits in JupLend. Once Drift has out-paid it, the order's rebalance order moves it
-/// there whole and the order follows.
-#[tokio::test]
-async fn a_rebalance_moves_a_reverse_orders_deposit_between_venues() -> anyhow::Result<()> {
-    let fx = setup(reverse()).await?;
     let f = &fx.f;
+    // JupLend and Kamino pay nothing, Drift lends half of a deep market out, and the histories of
+    // the two the deposit moves between agree.
     f.set_kamino_rate_zero().await;
-    f.set_juplend_rate_high().await;
-    fx.fill(Venue::Juplend, AMOUNT, AMOUNT).await?;
-
-    // JupLend stops paying, Drift lends half of a deep market out, and their histories agree.
     fx.set_supply_rate(Venue::Juplend, false).await?;
     fx.set_supply_rate(Venue::Drift, true).await?;
     fx.seed_supply_history(Venue::Juplend, I80F48::ZERO).await;
     fx.seed_supply_history(Venue::Drift, I80F48::ONE).await;
+
+    for venue in [Venue::Kamino, Venue::Drift] {
+        let res = fx.fill(venue, AMOUNT, AMOUNT).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    }
+    fx.fill(Venue::Juplend, AMOUNT, AMOUNT).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, f.juplend_bank.key);
+    assert_eq!(
+        fx.tag(f.juplend_bank.key).await,
+        (0, OrderTagType::TpSl as u8)
+    );
 
     let keeper = f.keeper.pubkey();
     let rebalance_order = f.user.rebalance_order_pda(f.mint.key);
@@ -264,12 +353,12 @@ async fn a_rebalance_moves_a_reverse_orders_deposit_between_venues() -> anyhow::
         ixs.extend(fx.cranks(listed).await);
         ref_banks.push(fx.block(listed, true).await);
     }
-    // Listed order: Kamino, Drift, JupLend. The move is JupLend into Drift.
+    // Listed order: JupLend, Kamino, Drift. The move is JupLend into Drift.
     ixs.push(
         f.user
             .make_rebalance_start_ix(
                 ref_banks.clone(),
-                vec![rebalance_move(2, 1, AMOUNT_UI)],
+                vec![rebalance_move(0, 2, AMOUNT_UI)],
                 0,
                 rebalance_order,
                 record,

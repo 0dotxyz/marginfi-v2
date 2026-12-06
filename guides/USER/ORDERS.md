@@ -221,13 +221,98 @@ costs less per token, so a fill may only fit from some size up. It still has to 
 
 One thing the fill rule does not see is your collateral. A fill your account cannot carry is refused
 by the health check. A smaller fill is not accepted in its place. Size `amount` to what your
-collateral can support, or add collateral before the rate comes down.
+collateral can support, or add collateral before the rate comes down. Or let the order size itself
+(see "Filling to Your Health").
 
 Consecutive fills are spaced by a `cooldown_seconds` you choose (1 hour by default). That keeps an
 order from chasing the rate up in a burst of small fills. Opens and closes share the one cooldown,
 which also keeps an order from flipping back and forth when the rate hovers around a level. Because
 every fill has to be the full one and at least a granule, nobody can start your cooldown with a
 token-sized fill.
+
+### Filling to Your Health
+
+Place an order with `fill_to_health` and the `amount` you give is ignored. A Keeper borrows as
+much as your account's health can carry, as far as the order's triggers allow. At each fill the
+program checks two things: the fill did not go past what your health can carry, and it left no
+more than a granule of it unborrowed. The order stays open. As your collateral gains value, or you
+add more, a later fill takes more.
+
+Such an order does not borrow right up to your account's borrow limit. It stops a health buffer
+short of it. The buffer is 10%, fixed by the protocol. A fill may go as far as both of these still
+hold with all you owe counted 10% larger:
+
+```
+your account would pass the ordinary borrow check
+your account could not be liquidated
+```
+
+All you owe is every debt on your account, in every bank, and not only what the order borrowed.
+Your collateral is counted as it is, the deposit an order makes included. The first line is:
+
+```
+weighted collateral >= weighted debt * 1.10
+```
+
+Both sides are the values an ordinary borrow is checked on: every deposit and every debt on your
+account, each at its bank's weight for new borrows. The second line is the same sum at the weights
+and the live prices a liquidation uses. The borrow check is the stricter one in a calm market. It
+reads an averaged price, though, so just after a fast drop the live price is the lower one, and
+the second line is what stops the fill.
+
+```
+You hold 100 SOL at $10, counted at a weight of 1, so $1,000. You owe nothing. Your wallet borrow
+order fills to your health, on a USDC bank that also counts at a weight of 1.
+ * The rate is low. The most a fill may take is 1,000 / 1.10 = 909.09 USDC.
+ * A Keeper fills 909.09. One atom more is refused.
+ * SOL rises to $10.50. Your $1,050 carries 1,050 / 1.10 = 954.54, so a Keeper fills 45.45 more.
+```
+
+The buffer is there for what happens after a fill. With none, a fill would leave your account at
+its borrow limit, the closest to liquidation a borrow can put it. A quick dip in your collateral
+could then get part of your position liquidated. When the price came back, the order would borrow
+up to the limit again, ready for the next dip. Each round costs you a liquidation fee. The buffer
+keeps a small move from starting that:
+
+```
+The same account, just filled: 909.09 USDC of debt against $1,000 of SOL.
+ * SOL dips 5% to $9.50. Your $950 still covers your debt, so nothing can be liquidated. Filled
+   to the limit you would owe 1,000 against $950, and a liquidator could act.
+ * The order does not fill at $9.50: 950 / 1.10 = 863.63 is less than you already owe.
+ * SOL returns to $10. You are where the fill left you, with no room, so nothing fills.
+```
+
+In that example liquidation starts once SOL has fallen 9.09%, to 1 / 1.10 of its price, because
+every weight is 1. Most banks count collateral for less when you borrow than when you are
+liquidated, and that gap is distance on top of the buffer. The buffer only limits what the order
+borrows. It repays nothing when your health falls, and a move larger than the buffer can still get
+you liquidated. A reverse order's move between its listed banks is not held to the buffer either.
+Like any auto-rebalance it only has to leave your account out of liquidation, so a move into a
+bank that counts your deposit for less can use the buffer up.
+
+A few things follow:
+
+- A fill is judged as on any order. In place of an amount it is measured against a total: what
+  the order holds after the fill, plus what your health can still carry. A fill your health stops
+  must leave no more than a granule, 1% of that total, unborrowed.
+- Every fill is at least a granule, also one the rate stops short. A Keeper cannot pass a few
+  tokens off as your fill and start your cooldown. After its first fill the order opens again once
+  your account can carry about 1% more, and not before.
+- Debt you already owe takes its part of the buffer. With $300 owed in another bank, the $1,000
+  of SOL above carries 909.09 - 300 = 609.09 USDC more. With $950 owed, more than 909.09, the
+  order does not fill at all, though your account is still under its borrow limit.
+- For an order that deposits, the deposit counts against the debt it backs. Borrowed USDC that
+  counts at a weight of 1, deposited where it counts at 0.9, costs your health 1.10 - 0.90 = 0.20
+  a token with the buffer on. $1,000 of collateral then carries 1,000 / 0.20 = 5,000 USDC of it.
+- A fill to your health is judged on all your collateral. While the price of one of your
+  collateral banks is stale, the fill is refused, and goes through once the price is refreshed.
+- Each fill sets the order's amount to what it then holds. `UpdateBorrowOrder` turns
+  `fill_to_health` on or off. Turned off, the order keeps that amount, unless the update gives
+  another, which cannot be below what it holds. An order placed with `fill_to_health` has no
+  amount until its first fill, so turning it off before then needs one.
+- An order with no open level and no open spread never borrows, so it cannot fill to your health.
+- A wallet fill still counts against the bank's and the group's outflow limits. A fill a limit
+  stops short is not the full one, so the order waits until the limit has room for it.
 
 ### Where the Money Goes
 
@@ -242,16 +327,16 @@ You choose one of three kinds of order when you place it:
   not exist yet). A Keeper cannot direct them anywhere else: a fill that tries is refused before it
   borrows. The order never reaches into your wallet again. If you give it a close level, it repays
   by selling collateral you name (see "Closing a Wallet Order").
-- **A reverse borrow order** (`PlaceReverseBorrowOrder`) lists two to eight banks to deposit
-  into. The first fill must deposit into the one that pays the most. Each bank is priced with the
-  fill already in it, because a deposit lowers the rate a bank pays. A listed bank is left out of
-  that comparison if it cannot take deposits, has no room for the whole fill, is a bank you owe,
-  or would cost you a higher borrow premium than the bank the Keeper picked. Later fills join the
-  same deposit, so the order keeps one balance however many times it fills. While the order holds
-  a deposit, a Keeper moves it to whichever listed bank has come to pay more (see "A Reverse Order
-  Moves Its Deposit"). Once a close has repaid everything the order borrowed, the next open picks
-  again. It also picks again once your account holds nothing in that bank: you withdrew the
-  deposit yourself, or a liquidation seized it.
+- **A reverse borrow order** (`PlaceReverseBorrowOrder`) lists two to eight banks its deposit may
+  sit in. You choose where fills deposit: the first bank you list. A fill deposits there whenever
+  the order holds no deposit, and later fills join the same deposit, so the order keeps one balance
+  however many times it fills. While the order holds a deposit, a Keeper moves it to whichever
+  listed bank has come to pay more (see "A Reverse Order Moves Its Deposit"), and fills follow it
+  there. Once a close has repaid everything the order borrowed, the next open deposits into the
+  first listed bank again. So does the next open once your account holds nothing in the deposit's
+  bank: you withdrew the deposit yourself, or a liquidation seized it. If the first listed bank
+  cannot take the deposit (it is paused, or has no room), the order does not fill until you list
+  another bank first with `UpdateBorrowOrder`.
 
 The bank an order deposits into is its destination bank. It cannot be the bank you
 borrowed from, since one balance cannot hold both sides of the same bank. A destination bank is a
@@ -262,7 +347,8 @@ native one.
 
 Placing a reverse order also places an auto-rebalance order for the same asset, over the same
 banks. An auto-rebalance order lets a Keeper move a deposit to whichever of the banks it lists pays
-the most. The two orders belong together:
+the most. A fill does not compare the banks. It deposits into the first one you list, and the
+rebalance order moves the deposit on from there. The two orders belong together:
 
 - The rebalance order moves only the reverse order's deposit, and only whole. It does nothing
   before the first fill, and nothing after a close has repaid the whole borrow, until the order
@@ -457,8 +543,10 @@ authority for a close). That authority is fenced in on every side:
   Nothing else may.
 - Every other balance on your account is proven untouched before the fill is accepted.
 - An open is proven to have left the rate under your level, or the spread over yours, with no more
-  than a granule to spare, and to have left neither close trigger met. A fill that deposits is
-  proven to have deposited all it borrowed, counted in the asset's own units whatever units the
+  than a granule to spare, and to have left neither close trigger met. For an order that fills to
+  your health, an open is proven to have stayed within all your health can carry under the health
+  buffer, and, if it took less, to have left no more than a granule of it. A fill that deposits
+  is proven to have deposited all it borrowed, counted in the asset's own units whatever units the
   venue keeps.
 - A close's repayment is proven to cover what the destination or the collateral could pay and to
   stay within what the order owes. A withdrawal from the destination is proven to stay within what
@@ -469,8 +557,9 @@ On a bank charging a variable borrow premium, the premium a repayment settles co
 
 Your account's health is checked once, over the finished position. For an order that deposits, the
 deposit counts as collateral for the borrow that funded it. That is what lets a loop lever up in a
-single fill. A close only shrinks the position, so it is held to the maintenance requirement rather
-than the initial one.
+single fill. An order that fills to your health also has to leave the health buffer in place. A
+close only shrinks the position, so it is held to the maintenance requirement rather than the
+initial one.
 
 A fill that moves funds from one marginfi bank to another of the same asset (an open that
 deposits, and its close) does not count against either bank's outflow limits. Nothing leaves the
@@ -482,11 +571,13 @@ borrow, and so does the collateral a wallet order's close sells.
 Placing an order charges the same flat SOL fee as any other order. Each successful open and close
 also pays the Keeper the order's `keeper_tip`, in lamports, from your account's fee pool. That is
 the pool auto-rebalance orders use; top it up with `TopUpRebalanceFeePool`. The tip scales with how
-much of the order's amount the fill moved: a fill of half the order earns half the tip. A pool that
-runs short pays what it has. A tip of zero is allowed, but an order that pays nothing depends on
-someone running a Keeper for free. A reverse order's tip is also what a Keeper earns for moving its
-whole deposit. That tip is held back and paid only if the move turns out to have earned more, as
-for any auto-rebalance.
+much of the order's amount the fill moved: a fill of half the order earns half the tip. For an
+order that fills to your health, an open is measured against the most your health can carry: a
+fill of half of it earns half the tip. A close is measured against what the order held after its
+last fill. A pool that runs short pays what it has. A tip of zero is allowed, but an order that
+pays nothing depends on someone running a Keeper for free. A reverse order's tip is also what a
+Keeper earns for moving its whole deposit. That tip is held back and paid only if the move turns
+out to have earned more, as for any auto-rebalance.
 
 One residual risk is accepted, the same one auto-rebalance accepts. A Keeper who is also a lender in
 the bank can lower its rate with a deposit just before the fill and withdraw it just after. The
@@ -506,8 +597,9 @@ after placement at the latest, sooner on a bank that already has the history.
 ### Modifying, Cancelling and Closing
 
 Because the order persists, it can be changed in place. `UpdateBorrowOrder` adjusts the amount,
-either level, either spread, the window, the cooldown, the tip, or a wallet order's max slippage.
-It also replaces the banks the order names: pass the new ones with the update.
+either level, either spread, the window, the cooldown, the tip, or a wallet order's max slippage,
+and turns filling to your health on or off. It also replaces the banks the order names: pass the
+new ones with the update.
 
 - A borrow order names one bank. It can take another while it holds no deposit there, for example
   when its bank stops taking deposits before the order has filled.
@@ -605,9 +697,9 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   though it's returned at the end of the tx.
 - `BorrowOrder` - a persistent borrow order for one (account, bank) pair: the amount, what
   has filled so far and the debt shares it holds, the open and close levels and spreads, the
-  window, the cooldown, the keeper tip, the banks it may deposit into, the one holding its
-  deposit, a reverse order's rebalance order, and a wallet order's collateral bank and max
-  slippage.
+  window, the cooldown, the keeper tip, whether it fills to the account's health, the banks it may
+  deposit into, the one holding its deposit, a reverse order's rebalance order, and a wallet
+  order's collateral bank and max slippage.
 - `BorrowOrderRecord` - the borrow-order fill's ephemeral counterpart to `ExecuteOrderRecord`: opened
   at `StartBorrowOrderOpen` / `StartBorrowOrderClose`, closed at the matching end, never present
   between transactions.
@@ -633,17 +725,19 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   order-init fee and takes a rate reading of the bank. The open and close levels and the open and
   close spreads are all optional, and one trigger is required. With no open trigger it takes over
   the account's borrow in the bank, and the account must already hold a deposit in the bank it
-  names. An order with an open trigger refuses a bank that charges an origination fee.
+  names. An order with an open trigger refuses a bank that charges an origination fee. With
+  `fill_to_health` the amount is ignored, and opens borrow all the account's health admits, less
+  the health buffer.
 - `PlaceWalletBorrowOrder` (user) - The same, for an order that pays what it borrows to the
   wallet. It has no spreads. With a close level it takes the collateral bank as its one remaining
   account, and a max slippage.
 - `PlaceReverseBorrowOrder` (user) - The same, for an order that lists two to eight same-mint banks,
-  passed as remaining accounts, and deposits into the best paying one. Also places the account's
+  passed as remaining accounts, and deposits into the first of them. Also places the account's
   rebalance order for the asset over those banks, with its `min_improvement` and cooldown.
 - `UpdateBorrowOrder` (user) - Change a live order's amount, levels, spreads, window, cooldown, tip
-  or max slippage. Remaining accounts, when passed, replace the banks the order names: its
-  destination banks, or a wallet order's collateral bank. A reverse order passes its rebalance
-  order, which takes the new tip and banks.
+  or max slippage, and turn `fill_to_health` on or off. Remaining accounts, when passed, replace
+  the banks the order names: its destination banks, or a wallet order's collateral bank. A
+  reverse order passes its rebalance order, which takes the new tip and banks.
 - `CancelBorrowOrder` (user) - Remove a borrow order that holds no borrow and reclaim rent. A
   reverse order passes its rebalance order, which closes with it.
 - `CloseBorrowOrder` (user) - Remove a borrow order whatever it holds and reclaim rent. The
@@ -652,8 +746,8 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   bank that charges an origination fee. Checks the bank's realized rate against the open level
   unless the order has an open spread (`EndBorrowOrderOpen` adds the premium and judges the
   spread), then grants the Keeper borrow authority for the transaction. A fill that deposits
-  names the bank it deposits into as `asset_bank`: the bank holding the order's deposit, or any
-  listed bank while the account holds nothing there. Must be followed by the ordinary
+  names the bank it deposits into as `asset_bank`: the bank holding the order's deposit, or the
+  first listed bank while the order holds none. Must be followed by the ordinary
   `LendingAccountBorrow`, and when it deposits by the destination's own deposit instruction
   (`LendingAccountDeposit`, `KaminoDeposit`, `DriftDeposit` or `JuplendDeposit`).
 - `EndBorrowOrderOpen` (Keeper) - Must be last. Proves the rates the banks realized over the window
@@ -663,9 +757,11 @@ An authorized whole-balance rebalance can carry an order tag to the destination 
   bank limit. The spare granule is priced at the premium it would bring. Also proves that an order
   with a destination bank deposited what was borrowed, that the deposit raised the premium on no
   other debt, that no other balance changed, and that the account is healthy over the finished
-  position. A reverse order's fill that picks the destination bank also proves no other listed
-  bank would pay the deposit more. The banks it prices lead the remaining accounts, ahead of the
-  health accounts. Records the fill and pays the tip.
+  position. For an order that fills to the account's health, proves the fill within all the
+  account's health admits, and maximal against it: the most the order may hold with all the
+  account owes a health buffer larger still passing initial and maintenance health. The bank it
+  prices, its destination, leads the remaining accounts, ahead of the health accounts. Records
+  the fill and pays the tip.
 - `StartBorrowOrderClose` (Keeper) - Begin a close. Checks the bank's realized and current rates,
   each plus the premium the debt pays, against the close level, or the spread both leave against
   the close spread, and that the order holds debt. Then grants the Keeper withdraw and repay

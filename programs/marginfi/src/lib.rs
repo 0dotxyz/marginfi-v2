@@ -718,6 +718,9 @@ pub mod marginfi {
     ///   borrow costs, premium included; either trigger opens. Omit or pass zero for none.
     /// * close_below_spread - also repay once that spread falls under this; either trigger
     ///   closes. Omit or pass zero for none.
+    /// * fill_to_health - when true, the `amount` given is ignored. Each open is measured against
+    ///   the most the account may hold with all it owes `BORROW_ORDER_HEALTH_BUFFER` larger, at
+    ///   initial and at maintenance health, and sets `amount` to what the order then holds.
     /// * remaining accounts - the one same-mint bank the funds are deposited into: native, or on
     ///   Kamino, Drift or JupLend. An order with no open trigger needs a deposit there already.
     #[allow(clippy::too_many_arguments)]
@@ -731,6 +734,7 @@ pub mod marginfi {
         keeper_tip: Option<u64>,
         open_above_spread: Option<u32>,
         close_below_spread: Option<u32>,
+        fill_to_health: Option<bool>,
     ) -> MarginfiResult {
         marginfi_account::place_borrow_order(
             ctx,
@@ -742,6 +746,7 @@ pub mod marginfi {
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
         )
     }
 
@@ -764,6 +769,7 @@ pub mod marginfi {
         window_seconds: Option<u32>,
         keeper_tip: Option<u64>,
         max_slippage: Option<u32>,
+        fill_to_health: Option<bool>,
     ) -> MarginfiResult {
         marginfi_account::place_wallet_borrow_order(
             ctx,
@@ -774,19 +780,20 @@ pub mod marginfi {
             window_seconds,
             keeper_tip,
             max_slippage,
+            fill_to_health,
         )
     }
 
-    /// (user) Place a reverse borrow order: one that lists several banks to deposit into. The
-    /// first open deposits into the listed bank that pays the most, later opens join that deposit,
-    /// and a close repays from it. Also places the account's rebalance order for the mint over the
-    /// same banks, which moves the deposit between them while the order holds one. Otherwise the
-    /// same as `place_borrow_order`.
+    /// (user) Place a reverse borrow order: one that lists several banks its deposit may sit in.
+    /// An open deposits into the first listed bank while the order holds no deposit, later opens
+    /// join that deposit, and a close repays from it. Also places the account's rebalance order
+    /// for the mint over the same banks, which moves the deposit to the one that pays most while
+    /// the order holds one. Otherwise the same as `place_borrow_order`.
     /// * keeper_tip - also the rebalance order's tip for moving the whole deposit.
     /// * min_improvement, rebalance_cooldown_seconds - the rebalance order's policy; omitted, a 5%
     ///   improvement and 24 hours.
-    /// * remaining accounts - two to `MAX_BORROW_ORDER_DESTINATIONS` same-mint banks the funds
-    ///   may be deposited into: native, or on Kamino, Drift or JupLend. An order with no open
+    /// * remaining accounts - two to `MAX_BORROW_ORDER_DESTINATIONS` same-mint banks, the one
+    ///   opens deposit into first: native, or on Kamino, Drift or JupLend. An order with no open
     ///   trigger takes the first of them the account holds a deposit in.
     #[allow(clippy::too_many_arguments)]
     pub fn marginfi_account_place_reverse_borrow_order<'info>(
@@ -799,6 +806,7 @@ pub mod marginfi {
         keeper_tip: Option<u64>,
         open_above_spread: Option<u32>,
         close_below_spread: Option<u32>,
+        fill_to_health: Option<bool>,
         min_improvement: Option<WrappedI80F48>,
         rebalance_cooldown_seconds: Option<u64>,
     ) -> MarginfiResult {
@@ -812,13 +820,16 @@ pub mod marginfi {
             keeper_tip,
             open_above_spread,
             close_below_spread,
+            fill_to_health,
             min_improvement,
             rebalance_cooldown_seconds,
         )
     }
 
     /// (user) Modify a live borrow order in place; `None` fields are left unchanged, and a zero
-    /// level or spread removes that trigger.
+    /// level or spread removes that trigger. `fill_to_health` turns filling to the account's
+    /// health on or off: while it is on the `amount` given is ignored, and turning it off keeps the
+    /// amount the order has unless the update gives one.
     /// * `rebalance_order` account - a reverse order's rebalance order, which takes the order's
     ///   tip and banks. Omitted for any other order.
     /// * remaining accounts - when passed, they replace the banks the order names: the one bank
@@ -837,6 +848,7 @@ pub mod marginfi {
         open_above_spread: Option<u32>,
         close_below_spread: Option<u32>,
         max_slippage: Option<u32>,
+        fill_to_health: Option<bool>,
     ) -> MarginfiResult {
         marginfi_account::update_borrow_order(
             ctx,
@@ -849,6 +861,7 @@ pub mod marginfi {
             open_above_spread,
             close_below_spread,
             max_slippage,
+            fill_to_health,
         )
     }
 
@@ -879,7 +892,7 @@ pub mod marginfi {
     /// venue's refresh instructions may appear. `end_borrow_order_open` adds the account's premium
     /// and must be last; CPI is forbidden.
     /// * `asset_bank` account - the bank the fill deposits into: the one holding the order's
-    ///   deposit, or any listed bank while it holds none. Omitted for a wallet order.
+    ///   deposit, or the first listed bank while it holds none. Omitted for a wallet order.
     pub fn marginfi_account_start_borrow_order_open<'info>(
         ctx: Context<'info, StartBorrowOrderFill<'info>>,
     ) -> MarginfiResult {
@@ -891,13 +904,12 @@ pub mod marginfi {
     /// and meet no close trigger, premium included, with no more than a granule to spare (or that
     /// it exhausted the order, the bank's liquidity or a bank limit), that an order with a
     /// destination bank deposited what was borrowed without raising the premium another debt
-    /// pays, and that the account is still healthy. A reverse order's fill that picks the
-    /// destination also proves no other listed bank would pay the deposit more.
-    /// * remaining accounts - the banks the fill prices, each as `[bank (writable)] [JupLend
-    ///   TokenReserve] [reward accounts] [oracles]`: every listed bank in the order's own order
-    ///   for a reverse order's fill that picks the destination, otherwise the destination alone,
-    ///   and none for a wallet order. The reward accounts are passed when the fill picks or the
-    ///   order has a spread. The account's health accounts follow.
+    /// pays, and that the account is still healthy. An order that fills to the account's health
+    /// is judged against all its health admits under the health buffer, at initial and at
+    /// maintenance health, and a fill past that is refused.
+    /// * remaining accounts - the bank the fill deposits into, as `[bank (writable)] [JupLend
+    ///   TokenReserve] [reward accounts] [oracles]`, and none for a wallet order. The reward
+    ///   accounts are passed when the order has a spread. The account's health accounts follow.
     pub fn marginfi_account_end_borrow_order_open<'info>(
         ctx: Context<'info, EndBorrowOrderFill<'info>>,
     ) -> MarginfiResult {

@@ -1,6 +1,6 @@
 use crate::{
     assert_struct_align, assert_struct_size,
-    constants::{discriminators, BORROW_ORDER_FILL_GRANULE_BPS},
+    constants::{discriminators, BORROW_ORDER_FILL_GRANULE_BPS, BORROW_ORDER_HEALTH_BUFFER},
 };
 use fixed::types::I80F48;
 
@@ -34,10 +34,11 @@ pub struct BorrowOrder {
     pub authority: Pubkey,
     /// The bank borrowed from, and whose rate the order watches.
     pub bank: Pubkey,
-    /// Total to borrow across all fills, in native token units. For an order with no open
-    /// trigger, the borrow it took over when it was placed.
+    /// Total to borrow across all fills, in native token units. An order with no open trigger took
+    /// over this much; one that fills to the account's health held this much after its last open.
     pub amount: u64,
-    /// Borrowed so far, or taken over. `amount - filled` is what a further fill may take.
+    /// Borrowed so far, or taken over. `amount - filled` is what a further fill may take, unless
+    /// the order fills to the account's health.
     pub filled: u64,
     /// Unix timestamp (seconds) of the last fill.
     pub last_exec_timestamp: i64,
@@ -53,16 +54,17 @@ pub struct BorrowOrder {
     /// this old is the start of the span.
     pub window_seconds: u32,
     /// Bit 0 (`DESTINATION_WALLET`) - borrowed funds go to the authority's ATA.
+    /// Bit 1 (`FILL_TO_HEALTH`) - opens are measured against the account's health and set `amount`.
     pub flags: u8,
     pub bump: u8,
     /// Number of populated entries in `destination_banks`. Zero when the funds go to the wallet.
     pub destination_bank_count: u8,
     pub _pad0: [u8; 5],
     /// The listed bank holding the order's deposit, which its fills join and its closes withdraw
-    /// from. The first open picks it, and a close that empties the order clears it.
+    /// from. The first open sets it to the first listed bank, and an emptying close clears it.
     pub deposit_bank: Pubkey,
-    /// Same-mint banks the borrowed funds may be deposited into: none for a wallet order, two or
-    /// more for a reverse order, one otherwise. The first `destination_bank_count` are set.
+    /// Same-mint banks the deposit may sit in: none for a wallet order, two or more for a reverse
+    /// order, one otherwise. `destination_bank_count` are set. A first open uses the first.
     pub destination_banks: [Pubkey; MAX_BORROW_ORDER_DESTINATIONS],
     /// Liability shares in `bank` the order's fills hold, net of its closes. Interest included,
     /// this is the most a close may repay.
@@ -94,9 +96,17 @@ impl BorrowOrder {
     pub const DISCRIMINATOR: [u8; 8] = discriminators::BORROW_ORDER;
     /// `flags`: borrowed funds land in the authority's ATA.
     pub const DESTINATION_WALLET: u8 = 1 << 0;
+    /// `flags`: each open is measured against all the account's health admits, less the health
+    /// buffer, and sets `amount` to what the order then holds.
+    pub const FILL_TO_HEALTH: u8 = 1 << 1;
 
     pub fn to_wallet(&self) -> bool {
         self.flags & Self::DESTINATION_WALLET != 0
+    }
+
+    /// Whether each open is measured against the account's health and sets the order's `amount`.
+    pub fn fills_to_health(&self) -> bool {
+        self.flags & Self::FILL_TO_HEALTH != 0
     }
 
     /// Whether borrowed funds are deposited into one of `destination_banks`: any order but a
@@ -121,13 +131,13 @@ impl BorrowOrder {
         self.deposit_bank != Pubkey::default()
     }
 
-    /// Whether a fill may deposit into `bank`: the one holding the order's deposit, or any listed
-    /// bank while none does.
+    /// Whether a fill may deposit into `bank`: the one holding the order's deposit, or the first
+    /// listed bank while none does.
     pub fn may_deposit_into(&self, bank: &Pubkey) -> bool {
         if self.has_deposit_bank() {
             self.deposit_bank == *bank
         } else {
-            self.destinations().contains(bank)
+            self.destinations().first() == Some(bank)
         }
     }
 
@@ -195,11 +205,10 @@ impl BorrowOrder {
         closable.checked_mul(cover_value.checked_div(closable_value)?)
     }
 
-    /// The keeper's tip for an open or close that moved `moved` of the order's `amount`, as far
-    /// as `spendable` lamports go.
-    pub fn tip_for(&self, moved: u64, spendable: u64) -> u64 {
-        let earned =
-            u128::from(self.keeper_tip) * u128::from(moved) / u128::from(self.amount.max(1));
+    /// The keeper's tip for an open or close that moved `moved` of the `total` it is measured
+    /// against, as far as `spendable` lamports go.
+    pub fn tip_for(&self, moved: u64, total: u64, spendable: u64) -> u64 {
+        let earned = u128::from(self.keeper_tip) * u128::from(moved) / u128::from(total.max(1));
         u64::try_from(earned)
             .unwrap_or(u64::MAX)
             .min(self.keeper_tip)
@@ -211,7 +220,7 @@ impl BorrowOrder {
         self.open_above_spread > 0 || self.close_below_spread > 0
     }
 
-    /// Native tokens a further fill may still take.
+    /// Native tokens a further fill may still take, unless the order fills to the account's health.
     pub fn remaining(&self) -> u64 {
         self.amount.saturating_sub(self.filled)
     }
@@ -300,10 +309,60 @@ impl BorrowOrder {
         I80F48::from(self.liability_shares).min(account_shares)
     }
 
-    /// The slack a fill is allowed: `BORROW_ORDER_FILL_GRANULE_BPS` of `amount`, at least one unit.
+    /// The slack a fill is allowed: [`Self::granule_of`] its `amount`.
     pub fn granule(&self) -> u64 {
-        let granule = u128::from(self.amount) * u128::from(BORROW_ORDER_FILL_GRANULE_BPS) / 10_000;
+        Self::granule_of(self.amount)
+    }
+
+    /// The slack a fill measured against `total` is allowed: `BORROW_ORDER_FILL_GRANULE_BPS` of
+    /// it, at least one unit.
+    pub fn granule_of(total: u64) -> u64 {
+        let granule = u128::from(total) * u128::from(BORROW_ORDER_FILL_GRANULE_BPS) / 10_000;
         u64::try_from(granule).unwrap_or(u64::MAX).max(1)
+    }
+
+    /// `value` with the health buffer on top: `value * (1 + BORROW_ORDER_HEALTH_BUFFER)`. `None`
+    /// on overflow.
+    pub fn with_health_buffer(value: I80F48) -> Option<I80F48> {
+        value.checked_mul(I80F48::ONE.checked_add(BORROW_ORDER_HEALTH_BUFFER)?)
+    }
+
+    /// Native tokens a further open could borrow when an open of `opened` took `cost` of health and
+    /// left `health`, both with the buffer on. `None` under zero health, `u64::MAX` at no cost.
+    pub fn room_by_health(opened: u64, health: I80F48, cost: I80F48) -> Option<u64> {
+        if health < I80F48::ZERO {
+            return None;
+        }
+        if cost <= I80F48::ZERO {
+            return Some(u64::MAX);
+        }
+        // Health falls by `cost / opened` a token, so `room = health / (cost / opened)`, which is
+        // `health / cost * opened`.
+        let room = health
+            .saturating_div(cost)
+            .saturating_mul(I80F48::from_num(opened));
+        Some(room.checked_to_num::<u64>().unwrap_or(u64::MAX))
+    }
+
+    /// What an open of `opened` is measured against: `amount`, or for an order that fills to the
+    /// account's health, what it holds with the open plus the `room` its health leaves.
+    pub fn open_total(&self, opened: u64, room: u64) -> u64 {
+        if self.fills_to_health() {
+            self.filled.saturating_add(opened).saturating_add(room)
+        } else {
+            self.amount
+        }
+    }
+
+    /// The least an open measured against `total` may borrow: a granule of it, or all that an
+    /// order with an amount has left.
+    pub fn open_floor(&self, total: u64) -> u64 {
+        let granule = Self::granule_of(total);
+        if self.fills_to_health() {
+            granule
+        } else {
+            granule.min(self.remaining())
+        }
     }
 
     /// The least a close may repay when `reachable` is what the destination can put toward the
@@ -516,19 +575,21 @@ mod tests {
         let mut o = order(500, None);
         o.amount = 10_000;
         o.keeper_tip = 1_000_000;
-        assert_eq!(o.tip_for(10_000, u64::MAX), 1_000_000);
-        assert_eq!(o.tip_for(2_500, u64::MAX), 250_000);
-        assert_eq!(o.tip_for(1, u64::MAX), 100);
-        assert_eq!(o.tip_for(0, u64::MAX), 0);
+        let tip =
+            |o: &BorrowOrder, moved: u64, spendable: u64| o.tip_for(moved, o.amount, spendable);
+        assert_eq!(tip(&o, 10_000, u64::MAX), 1_000_000);
+        assert_eq!(tip(&o, 2_500, u64::MAX), 250_000);
+        assert_eq!(tip(&o, 1, u64::MAX), 100);
+        assert_eq!(tip(&o, 0, u64::MAX), 0);
         // A payment over the amount, premium included, earns the whole tip and no more.
-        assert_eq!(o.tip_for(10_001, u64::MAX), 1_000_000);
-        assert_eq!(o.tip_for(10_000, 400_000), 400_000);
+        assert_eq!(tip(&o, 10_001, u64::MAX), 1_000_000);
+        assert_eq!(tip(&o, 10_000, 400_000), 400_000);
 
         // The largest tip on the largest order does not overflow.
         o.amount = u64::MAX;
         o.keeper_tip = u64::MAX;
-        assert_eq!(o.tip_for(u64::MAX, u64::MAX), u64::MAX);
-        assert_eq!(o.tip_for(u64::MAX / 2, u64::MAX), u64::MAX / 2);
+        assert_eq!(tip(&o, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(tip(&o, u64::MAX / 2, u64::MAX), u64::MAX / 2);
     }
 
     #[test]
@@ -579,6 +640,74 @@ mod tests {
     }
 
     #[test]
+    fn the_room_under_the_health_buffer_is_what_the_health_left_still_pays_for() {
+        let room = |opened: u64, health: i64, cost: i64| {
+            BorrowOrder::room_by_health(opened, I80F48::from_num(health), I80F48::from_num(cost))
+        };
+        // An open of 250 cost 275 of health and left 550: two more of it fit.
+        assert_eq!(room(250, 550, 275), Some(500));
+        // 100 / 33 opens of 100 fit, floored to the unit.
+        assert_eq!(room(100, 100, 33), Some(303));
+        // The open that spends the last of the health leaves none. One past it breaks the buffer.
+        assert_eq!(room(250, 0, 275), Some(0));
+        assert_eq!(room(250, -1, 275), None);
+        assert_eq!(room(0, 550, 275), Some(0));
+        // A larger open that costs no health has no bound.
+        assert_eq!(room(250, 550, 0), Some(u64::MAX));
+        assert_eq!(room(250, 550, -50), Some(u64::MAX));
+        // Room past a u64, and a ratio past the fixed-point range, have none either.
+        assert_eq!(room(u64::MAX, 550, 1), Some(u64::MAX));
+        assert_eq!(
+            BorrowOrder::room_by_health(1, I80F48::MAX, I80F48::DELTA),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn an_order_that_fills_to_health_is_measured_by_what_its_health_admits() {
+        let mut o = order(500, None);
+        o.amount = 7;
+        o.filled = 40_000;
+        assert_eq!(o.open_total(25_000, 35_000), 7);
+        o.flags |= BorrowOrder::FILL_TO_HEALTH;
+        assert!(o.fills_to_health());
+        // An open is measured against what the order holds with it, plus the room left.
+        assert_eq!(o.open_total(25_000, 35_000), 100_000);
+        assert_eq!(BorrowOrder::granule_of(o.open_total(25_000, 35_000)), 1_000);
+        assert_eq!(o.open_total(25_000, u64::MAX), u64::MAX);
+        // Outside an open, against the amount its last open set.
+        o.amount = 40_000;
+        assert_eq!((o.remaining(), o.granule()), (0, 400));
+    }
+
+    #[test]
+    fn the_least_an_open_may_borrow_is_a_granule_or_what_an_amount_has_left() {
+        let mut o = order(500, None);
+        o.amount = 100_000;
+        o.filled = 40_000;
+        assert_eq!(o.open_floor(o.amount), 1_000);
+        o.filled = 99_400;
+        assert_eq!(o.open_floor(o.amount), 600);
+        // An order that fills to health is held to a granule of its total, whatever it holds.
+        o.flags |= BorrowOrder::FILL_TO_HEALTH;
+        assert_eq!(o.open_floor(100_000), 1_000);
+        o.filled = 100_000;
+        assert_eq!(o.open_floor(100_000), 1_000);
+    }
+
+    #[test]
+    fn the_health_buffer_grows_a_value_by_a_tenth() {
+        let buffered = |value: u64| BorrowOrder::with_health_buffer(I80F48::from_num(value));
+        let tenth = BORROW_ORDER_HEALTH_BUFFER;
+        assert_eq!(buffered(0), Some(I80F48::ZERO));
+        assert_eq!(
+            buffered(1_000),
+            Some(I80F48::from_num(1_000) * (I80F48::ONE + tenth))
+        );
+        assert_eq!(BorrowOrder::with_health_buffer(I80F48::MAX), None);
+    }
+
+    #[test]
     fn the_cooldown_gates_from_the_last_fill_only() {
         let mut o = order(500, None);
         o.cooldown_seconds = 600;
@@ -623,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_deposits_into_a_listed_bank_until_one_is_picked_then_only_into_it() {
+    fn a_fill_deposits_into_the_first_listed_bank_until_the_order_holds_a_deposit() {
         let key = |n: u8| -> Pubkey { bytemuck::cast([n; 32]) };
         let mut o = order(500, None);
         // A wallet order lists nothing and deposits nowhere.
@@ -635,7 +764,7 @@ mod tests {
         o.destination_bank_count = 2;
         assert!(o.to_bank() && !o.has_deposit_bank());
         assert_eq!(o.destinations(), [key(1), key(2)]);
-        assert!(o.may_deposit_into(&key(1)) && o.may_deposit_into(&key(2)));
+        assert!(o.may_deposit_into(&key(1)) && !o.may_deposit_into(&key(2)));
         assert!(!o.may_deposit_into(&key(3)));
 
         o.deposit_bank = key(2);

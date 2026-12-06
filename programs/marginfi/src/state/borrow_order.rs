@@ -8,14 +8,14 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             calc_value, check_account_init_health_and_clear_tag, check_account_maint_health,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            get_health_components, run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
         },
         order::{snapshot_balances_outside, verify_balances_outside_unchanged},
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::{OraclePriceFeedAdapter, PriceAdapter},
         rate::{
-            deposit_capacity_of, maybe_realized_supply_apr, rate_at, rate_of, underlying_of,
-            venue_available_liquidity, venue_multiplier, yield_index_of, RewardsAccounts,
+            deposit_capacity_of, maybe_realized_supply_apr, rate_of, underlying_of,
+            venue_available_liquidity, venue_multiplier, yield_index_of,
         },
         rebalance::{accrue_native_bank, parse_rebalance_banks, ParsedBank},
     },
@@ -32,9 +32,10 @@ use marginfi_type_crate::{
         INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS, PREMIUM_ACTIVE,
     },
     types::{
-        u32_to_milli, BalanceSide, Bank, BankOperationalState, BorrowOrder, BorrowOrderRecord,
-        HealthCache, MarginfiAccount, MarginfiGroup, OraclePriceType, PriceBias, RequirementType,
-        ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_BORROW_ORDER_INTERNAL, MAX_BORROW_ORDER_DESTINATIONS,
+        u32_to_milli, BalanceSide, Bank, BorrowOrder, BorrowOrderRecord, HealthCache,
+        HealthPriceMode, MarginfiAccount, MarginfiGroup, OraclePriceType, PriceBias,
+        RequirementType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_BORROW_ORDER_INTERNAL,
+        MAX_BORROW_ORDER_DESTINATIONS,
     },
 };
 
@@ -51,6 +52,7 @@ pub struct BorrowOrderTerms {
     pub open_above_spread: Option<u32>,
     pub close_below_spread: Option<u32>,
     pub max_slippage: Option<u32>,
+    pub fill_to_health: Option<bool>,
 }
 
 /// A bank an order may borrow from: native, the only kind with a borrow leg.
@@ -129,88 +131,6 @@ pub fn validate_collateral_bank<'info>(
         MarginfiError::BorrowOrderNoCollateral
     );
     Ok(*collateral_ai.key)
-}
-
-/// Whether the bank at `candidate_key` would pay `account`'s deposit of `amount` more than `paid`.
-/// A bank that cannot take it all, or whose premium tag costs a debt in `debt_tags` more, does not.
-#[allow(clippy::too_many_arguments)]
-pub fn would_pay_more<'info>(
-    candidate_key: &Pubkey,
-    candidate: &Bank,
-    oracle_ais: &'info [AccountInfo<'info>],
-    token_reserve: Option<&AccountInfo>,
-    rewards: RewardsAccounts<'info>,
-    account: &MarginfiAccount,
-    amount: u64,
-    paid: I80F48,
-    picked_mix_tag: Option<u16>,
-    debt_tags: &[u16],
-    group: &MarginfiGroup,
-    clock: &Clock,
-) -> MarginfiResult<bool> {
-    // A deposit into a bank the account owes would repay that debt first.
-    let owed = account
-        .lending_account
-        .get_balance(candidate_key)
-        .is_some_and(|balance| !balance.is_empty(BalanceSide::Liabilities));
-    let takes_deposit = !owed
-        && candidate.config.operational_state == BankOperationalState::Operational
-        && !candidate.is_cb_halted(clock.unix_timestamp)
-        && DestinationUnits::of(candidate, oracle_ais, clock)?
-            .has_room(candidate, oracle_ais, amount, clock)?;
-    if !takes_deposit
-        || !group.move_cannot_raise_premium(picked_mix_tag, candidate.premium_mix_tag(), debt_tags)
-    {
-        return Ok(false);
-    }
-    Ok(rate_at(candidate, oracle_ais, token_reserve, rewards, amount, clock)? > paid)
-}
-
-/// Refuses a deposit of `deposited` into `picked` that another of the `listed` banks would pay
-/// more for.
-#[inline(never)]
-pub fn check_best_destination<'info>(
-    account: &MarginfiAccount,
-    listed: &[ParsedBank<'info>],
-    picked: &ParsedBank<'info>,
-    deposited: u64,
-    group_loader: &AccountLoader<'info, MarginfiGroup>,
-    premium_scratch: &PremiumScratch,
-    clock: &Clock,
-) -> MarginfiResult {
-    let debt_tags = premium_scratch.premium_active_debt_tags();
-    let (paid, picked_mix_tag) = {
-        let bank = picked.loader.load()?;
-        let paid = rate_of(
-            &bank,
-            picked.oracles,
-            picked.token_reserve,
-            picked.rewards,
-            clock,
-        )?;
-        (paid, bank.premium_mix_tag())
-    };
-    for candidate in listed.iter().filter(|bank| bank.key != picked.key) {
-        accrue_native_bank(candidate, group_loader, clock)?;
-        check!(
-            !would_pay_more(
-                &candidate.key,
-                &*candidate.loader.load()?,
-                candidate.oracles,
-                candidate.token_reserve,
-                candidate.rewards,
-                account,
-                deposited,
-                paid,
-                picked_mix_tag,
-                &debt_tags,
-                &*group_loader.load()?,
-                clock,
-            )?,
-            MarginfiError::BorrowOrderNotBestDestination
-        );
-    }
-    Ok(())
 }
 
 /// A share-derived delta must match its target within `dust`, the rounding of the legs.
@@ -408,21 +328,97 @@ pub fn premium_apr_after_one_more(
     Ok(u32_to_milli(rate))
 }
 
+/// Native tokens a further open could borrow before the health buffer on all the account owes
+/// stops it, at the nearer of initial and maintenance health. `None` when the open breaks it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn room_under_health_buffer<'info>(
+    account: &mut MarginfiAccount,
+    group: &MarginfiGroup,
+    health_obs: &'info [AccountInfo<'info>],
+    debt_bank: &Pubkey,
+    asset_bank: &Pubkey,
+    borrowed_shares: I80F48,
+    deposited_shares: I80F48,
+    opened: u64,
+    initial: (I80F48, I80F48),
+    price_mode: impl Fn() -> HealthPriceMode<'static>,
+) -> MarginfiResult<Option<u64>> {
+    let balances = &account.lending_account;
+    let debt = balances
+        .position_of(debt_bank)
+        .ok_or_else(|| error!(MarginfiError::LendingAccountBalanceNotFound))?;
+    let held_debt: I80F48 = balances.balances[debt].liability_shares.into();
+    let deposit = balances
+        .position_of(asset_bank)
+        .map(|index| (index, I80F48::from(balances.balances[index].asset_shares)));
+    let components = |account: &MarginfiAccount, requirement| {
+        get_health_components(
+            account,
+            group,
+            health_obs,
+            requirement,
+            &mut None,
+            price_mode(),
+            &mut None,
+        )
+    };
+    let maintenance = components(account, RequirementType::Maintenance)?;
+
+    // The open's worth is what one more open of the same size adds to each total.
+    let balances = &mut account.lending_account.balances;
+    balances[debt].liability_shares = held_debt
+        .checked_add(borrowed_shares)
+        .ok_or_else(math_error!())?
+        .into();
+    if let Some((index, held)) = deposit {
+        balances[index].asset_shares = held
+            .checked_add(deposited_shares)
+            .ok_or_else(math_error!())?
+            .into();
+    }
+    let initial_after_one_more = components(account, RequirementType::Initial)?;
+    let maintenance_after_one_more = components(account, RequirementType::Maintenance)?;
+    let balances = &mut account.lending_account.balances;
+    balances[debt].liability_shares = held_debt.into();
+    if let Some((index, held)) = deposit {
+        balances[index].asset_shares = held.into();
+    }
+
+    let buffered = |value: I80F48| BorrowOrder::with_health_buffer(value).ok_or_else(math_error!());
+    let room =
+        |plain: (I80F48, I80F48), one_more: (I80F48, I80F48)| -> MarginfiResult<Option<u64>> {
+            let health = plain
+                .0
+                .checked_sub(buffered(plain.1)?)
+                .ok_or_else(math_error!())?;
+            let deposit_worth = one_more.0.checked_sub(plain.0).ok_or_else(math_error!())?;
+            let debt_worth = one_more.1.checked_sub(plain.1).ok_or_else(math_error!())?;
+            let cost = buffered(debt_worth)?
+                .checked_sub(deposit_worth)
+                .ok_or_else(math_error!())?;
+            Ok(BorrowOrder::room_by_health(opened, health, cost))
+        };
+    match (
+        room(initial, initial_after_one_more)?,
+        room(maintenance, maintenance_after_one_more)?,
+    ) {
+        (Some(by_initial), Some(by_maintenance)) => Ok(Some(by_initial.min(by_maintenance))),
+        _ => Ok(None),
+    }
+}
+
 /// The banks an `end` prices for `record`'s fill, parsed as rebalance blocks off the front of
-/// `remaining`, the health observation set after them, and whether the fill picks its destination.
-#[allow(clippy::type_complexity)]
+/// `remaining`, and the health observation set after them.
 pub fn parse_priced_banks<'info>(
     order: &BorrowOrder,
     record: &BorrowOrderRecord,
     remaining: &'info [AccountInfo<'info>],
     group: &Pubkey,
-) -> MarginfiResult<(Vec<ParsedBank<'info>>, &'info [AccountInfo<'info>], bool)> {
+) -> MarginfiResult<(Vec<ParsedBank<'info>>, &'info [AccountInfo<'info>])> {
     let opens = record.kind == BorrowOrderRecord::RECORD_OPEN;
-    let picks = opens && order.is_reverse() && !order.has_deposit_bank();
     let collateral_close = [order.collateral_bank, order.bank];
-    let expected: &[Pubkey] = if picks {
-        order.destinations()
-    } else if order.to_bank() {
+    let expected: &[Pubkey] = if order.to_bank() {
         core::slice::from_ref(&record.asset_bank)
     } else if !opens {
         &collateral_close
@@ -430,7 +426,7 @@ pub fn parse_priced_banks<'info>(
         &[]
     };
     // A supply rate with a deposit in is read from the venue's reward and rate-model accounts.
-    let prices_deposits = picks || (opens && order.has_spread());
+    let prices_deposits = opens && order.has_spread();
     let (banks, health_obs) = parse_rebalance_banks(
         remaining,
         group,
@@ -445,7 +441,7 @@ pub fn parse_priced_banks<'info>(
             .all(|(bank, key)| bank.key == *key),
         MarginfiError::BorrowOrderDestinationBankMissing
     );
-    Ok((banks, health_obs, picks))
+    Ok((banks, health_obs))
 }
 
 /// The block among `priced` for the bank at `key`.
@@ -663,11 +659,11 @@ pub trait BorrowOrderImpl {
     ) -> MarginfiResult;
 
     /// Write the fields `terms` sets. A wallet order left with no close trigger drops its
-    /// collateral bank.
+    /// collateral bank, and an order that fills to the account's health keeps the amount it has.
     fn apply(&mut self, terms: &BorrowOrderTerms);
 
     /// Reject terms that cannot be acted on: no amount, no trigger, a window out of range, a close
-    /// side with nothing to repay from or overlapping its open side, a list its kind cannot hold.
+    /// side that cannot repay or overlaps the open side, a list or flag its kind cannot use.
     fn validate(&self) -> MarginfiResult;
 
     /// Take over the borrow `account` has in `bank`, up to `amount`, as the order's fill. An order
@@ -677,8 +673,22 @@ pub trait BorrowOrderImpl {
     /// Whether the order holds a borrow that `account` still owes.
     fn holds_borrow(&self, account: &MarginfiAccount) -> bool;
 
-    /// A fill of `amount`, booked as `shares`, that deposited into `destination`: the default key
-    /// for a wallet fill.
+    /// Check that an open of `opened` stays within the health buffer and return the room it leaves,
+    /// reading the initial health `settle_fill` has just stored on the account.
+    #[allow(clippy::too_many_arguments)]
+    fn check_fill_to_health<'info>(
+        &self,
+        account: &mut MarginfiAccount,
+        group: &MarginfiGroup,
+        health_obs: &'info [AccountInfo<'info>],
+        asset_bank: &Pubkey,
+        borrowed_shares: I80F48,
+        deposited_shares: I80F48,
+        opened: u64,
+    ) -> MarginfiResult<u64>;
+
+    /// A fill of `amount`, booked as `shares`, into `destination` (the default key for a wallet
+    /// fill). An order that fills to the account's health takes what it then holds as its amount.
     fn record_fill(
         &mut self,
         amount: u64,
@@ -694,7 +704,7 @@ pub trait BorrowOrderImpl {
     /// A rebalance moved the order's deposit whole into `destination`, a bank the order lists.
     fn follow_deposit(&mut self, destination: Pubkey) -> MarginfiResult;
 
-    /// Clear the picked bank once `account` holds under one share in it.
+    /// Clear the deposit bank once `account` holds under one share in it.
     fn forget_emptied_deposit_bank(&mut self, account: &MarginfiAccount);
 
     /// Replace the banks the order may deposit into. The bank holding its deposit stays listed.
@@ -740,8 +750,16 @@ impl BorrowOrderImpl for BorrowOrder {
             open_above_spread,
             close_below_spread,
             max_slippage,
+            fill_to_health,
         } = *terms;
-        self.amount = amount.unwrap_or(self.amount);
+        match fill_to_health {
+            Some(true) => self.flags |= BorrowOrder::FILL_TO_HEALTH,
+            Some(false) => self.flags &= !BorrowOrder::FILL_TO_HEALTH,
+            None => {}
+        }
+        if !self.fills_to_health() {
+            self.amount = amount.unwrap_or(self.amount);
+        }
         self.open_below_apr = open_below_apr.unwrap_or(self.open_below_apr);
         self.close_above_apr = close_above_apr.unwrap_or(self.close_above_apr);
         self.cooldown_seconds = cooldown_seconds.unwrap_or(self.cooldown_seconds);
@@ -757,9 +775,16 @@ impl BorrowOrderImpl for BorrowOrder {
     }
 
     fn validate(&self) -> MarginfiResult {
-        check!(self.amount > 0, MarginfiError::BorrowOrderInvalidConfig);
+        check!(
+            self.fills_to_health() || self.amount > 0,
+            MarginfiError::BorrowOrderInvalidConfig
+        );
         check!(
             self.has_open_side() || self.has_close_side(),
+            MarginfiError::BorrowOrderInvalidConfig
+        );
+        check!(
+            !self.fills_to_health() || self.has_open_side(),
             MarginfiError::BorrowOrderInvalidConfig
         );
         check!(
@@ -842,6 +867,33 @@ impl BorrowOrderImpl for BorrowOrder {
         self.closable_shares(owed_shares) >= EMPTY_BALANCE_THRESHOLD
     }
 
+    fn check_fill_to_health<'info>(
+        &self,
+        account: &mut MarginfiAccount,
+        group: &MarginfiGroup,
+        health_obs: &'info [AccountInfo<'info>],
+        asset_bank: &Pubkey,
+        borrowed_shares: I80F48,
+        deposited_shares: I80F48,
+        opened: u64,
+    ) -> MarginfiResult<u64> {
+        let stored = &account.health_cache;
+        let initial = (stored.asset_value.into(), stored.liability_value.into());
+        room_under_health_buffer(
+            account,
+            group,
+            health_obs,
+            &self.bank,
+            asset_bank,
+            borrowed_shares,
+            deposited_shares,
+            opened,
+            initial,
+            || HealthPriceMode::Live { liq_cache: None },
+        )?
+        .ok_or_else(|| error!(MarginfiError::BorrowOrderFillBreaksHealthBuffer))
+    }
+
     fn record_fill(
         &mut self,
         amount: u64,
@@ -850,10 +902,13 @@ impl BorrowOrderImpl for BorrowOrder {
         now: i64,
     ) -> MarginfiResult {
         check!(
-            amount > 0 && amount <= self.remaining(),
+            amount > 0 && (self.fills_to_health() || amount <= self.remaining()),
             MarginfiError::BorrowOrderExceedsRemaining
         );
         self.filled = self.filled.checked_add(amount).ok_or_else(math_error!())?;
+        if self.fills_to_health() {
+            self.amount = self.filled;
+        }
         self.liability_shares = I80F48::from(self.liability_shares)
             .checked_add(shares)
             .ok_or_else(math_error!())?
@@ -1152,6 +1207,91 @@ mod tests {
         assert!(place(1_000, milli(500), Some(milli(1_500)), None, &[]).is_err());
         let wallet = place(1_000, milli(500), None, None, &[]).unwrap();
         assert!(wallet.to_wallet() && !wallet.to_bank());
+    }
+
+    /// An order with the given amount, with `fill_to_health` set as asked.
+    fn to_health(amount: u64, fill_to_health: Option<bool>) -> BorrowOrderTerms {
+        BorrowOrderTerms {
+            fill_to_health,
+            ..terms(amount, milli(500), None)
+        }
+    }
+
+    #[test]
+    fn an_order_that_fills_to_health_needs_no_amount_and_ignores_one() {
+        let fixed = place_with(&to_health(1_000, None), &[DST], None, None).unwrap();
+        assert!(!fixed.fills_to_health());
+        assert!(place_with(&to_health(0, None), &[DST], None, None).is_err());
+        assert!(place_with(&to_health(0, Some(false)), &[DST], None, None).is_err());
+
+        let mut o = place_with(&to_health(0, Some(true)), &[DST], None, None).unwrap();
+        assert!(o.fills_to_health() && o.to_bank() && !o.to_wallet());
+        assert_eq!((o.amount, o.remaining()), (0, 0));
+        // The amount it is given is not kept, at placement or on an update.
+        let given = place_with(&to_health(1_000, Some(true)), &[DST], None, None).unwrap();
+        assert_eq!(given.amount, 0);
+        o.apply(&to_health(5_000, None));
+        assert_eq!(o.amount, 0);
+        o.validate().unwrap();
+
+        // Each fill sets the amount to what the order then holds, and a repayment leaves it, so
+        // closes are measured against what the order held after its last fill.
+        o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
+        o.record_repay(I80F48::from_num(100), I80F48::from_num(400), 20)
+            .unwrap();
+        assert_eq!((o.amount, o.filled, o.granule()), (400, 300, 4));
+        o.record_fill(250, I80F48::from_num(250), DST, 30).unwrap();
+        assert_eq!((o.amount, o.filled, o.remaining()), (550, 550, 0));
+
+        // Turned off, the order keeps its amount, or takes the one given.
+        let mut kept = o;
+        kept.apply(&BorrowOrderTerms {
+            fill_to_health: Some(false),
+            ..Default::default()
+        });
+        assert!(!kept.fills_to_health());
+        assert_eq!((kept.amount, kept.remaining()), (550, 0));
+        o.apply(&to_health(900, Some(false)));
+        assert!(!o.fills_to_health());
+        assert_eq!((o.amount, o.remaining()), (900, 350));
+        o.validate().unwrap();
+        // Turned off holding nothing, it needs an amount.
+        let mut empty = place_with(&to_health(0, Some(true)), &[DST], None, None).unwrap();
+        empty.apply(&BorrowOrderTerms {
+            fill_to_health: Some(false),
+            ..Default::default()
+        });
+        assert!(empty.validate().is_err());
+        // The wallet flag is untouched by either switch.
+        let mut wallet = place_with(&to_health(0, Some(true)), &[], None, None).unwrap();
+        assert!(wallet.to_wallet() && wallet.fills_to_health());
+        wallet.apply(&to_health(700, Some(false)));
+        assert!(wallet.to_wallet() && !wallet.fills_to_health());
+    }
+
+    #[test]
+    fn an_order_with_no_open_side_cannot_fill_to_health() {
+        let close_only = BorrowOrderTerms {
+            fill_to_health: Some(true),
+            ..terms(1_000, 0, Some(milli(1_200)))
+        };
+        assert!(place_with(&close_only, &[DST], None, None).is_err());
+        // An update that drops the open side of an order that fills to health is refused too.
+        let mut o = place_with(
+            &BorrowOrderTerms {
+                fill_to_health: Some(true),
+                ..terms(0, milli(500), Some(milli(1_200)))
+            },
+            &[DST],
+            None,
+            None,
+        )
+        .unwrap();
+        o.apply(&BorrowOrderTerms {
+            open_below_apr: Some(0),
+            ..Default::default()
+        });
+        assert!(o.validate().is_err());
     }
 
     #[test]
@@ -1591,7 +1731,7 @@ mod tests {
         assert!(!o.holds_borrow(&MarginfiAccount::zeroed()));
     }
 
-    /// The deposit left the picked bank by hand or in a liquidation. Under one share is nothing.
+    /// The deposit left its bank by hand or in a liquidation. Under one share is nothing.
     #[test]
     fn an_order_forgets_a_destination_the_account_holds_nothing_in() {
         let other = Pubkey::new_from_array([8; 32]);
@@ -1614,7 +1754,7 @@ mod tests {
         assert_eq!(o.deposit_bank, DST);
         o.forget_emptied_deposit_bank(&holding(DST, EMPTY_BALANCE_THRESHOLD - I80F48::DELTA));
         assert_eq!(o.deposit_bank, Pubkey::default());
-        assert!(o.may_deposit_into(&other));
+        assert!(o.may_deposit_into(&DST) && !o.may_deposit_into(&other));
 
         // A balance in another listed bank is not the order's deposit.
         let mut o = filled();
@@ -1626,21 +1766,23 @@ mod tests {
     }
 
     #[test]
-    fn the_first_fill_picks_the_destination_and_a_close_of_everything_clears_it() {
+    fn a_fill_joins_the_deposit_and_a_close_of_everything_frees_the_first_listed_bank() {
         let other = Pubkey::new_from_array([8; 32]);
         let mut o = place(1_000, milli(500), None, None, &[DST, other]).unwrap();
-        o.record_fill(400, I80F48::from_num(400), other, 10)
-            .unwrap();
+        assert!(o.may_deposit_into(&DST) && !o.may_deposit_into(&other));
+        o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
+        // A rebalance moves the deposit, and a fill joins it where it sits.
+        o.follow_deposit(other).unwrap();
         assert_eq!(o.deposit_bank, other);
         assert!(o.may_deposit_into(&other) && !o.may_deposit_into(&DST));
 
-        // A partial repayment leaves the pick in place.
+        // A partial repayment leaves the deposit bank in place.
         o.record_repay(I80F48::from_num(100), I80F48::from_num(400), 20)
             .unwrap();
         assert_eq!(o.deposit_bank, other);
         o.record_repay(I80F48::from_num(300), I80F48::from_num(300), 30)
             .unwrap();
         assert_eq!(o.deposit_bank, Pubkey::default());
-        assert!(o.may_deposit_into(&DST));
+        assert!(o.may_deposit_into(&DST) && !o.may_deposit_into(&other));
     }
 }

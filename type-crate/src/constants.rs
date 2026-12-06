@@ -142,6 +142,10 @@ pub const BORROW_ORDER_FILL_DUST_ATOMS: u64 = 2;
 /// this much room under the level, and a close may stop this short of what the destination covers.
 pub const BORROW_ORDER_FILL_GRANULE_BPS: u64 = 100;
 
+/// The health buffer of a borrow order that fills to the account's health, 1.0 == 100%: an open
+/// stops where it still passes initial and maintenance health with all it owes this much larger.
+pub const BORROW_ORDER_HEALTH_BUFFER: I80F48 = I80F48!(0.1);
+
 /// Default span of carry loss an interest-trigger order will spend to exit: the realized unwind
 /// cost must not exceed what the position would lose to interest over this long.
 pub const INTEREST_DEFAULT_EXIT_BUDGET_SECONDS: u32 = 1_209_600; // 14 days

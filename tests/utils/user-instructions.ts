@@ -973,6 +973,11 @@ export type BorrowOrderPlacementArgs = {
   windowSeconds?: number | null;
   /** Lamports paid to the keeper from the account's fee pool per open and per close. */
   keeperTip?: BN | null;
+  /**
+   * Ignore `amount` and borrow all the account's health admits, less the health buffer, as far
+   * as the triggers allow.
+   */
+  fillToHealth?: boolean | null;
   feeState?: PublicKey;
   globalFeeWallet?: PublicKey;
 };
@@ -1028,6 +1033,7 @@ export const placeWalletBorrowOrderIx = async (
       args.windowSeconds ?? null,
       args.keeperTip ?? null,
       args.maxSlippage ?? null,
+      args.fillToHealth ?? null,
     )
     .accounts(await placeBorrowOrderAccounts(program, args))
     .remainingAccounts(
@@ -1065,6 +1071,7 @@ export const placeBorrowOrderIx = async (
       args.keeperTip ?? null,
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
+      args.fillToHealth ?? null,
     )
     .accounts(await placeBorrowOrderAccounts(program, args))
     .remainingAccounts(bankMetas([args.destinationBank]))
@@ -1083,8 +1090,8 @@ export type PlaceReverseBorrowOrderArgs = BorrowOrderPlacementArgs &
   };
 
 /**
- * A reverse order deposits what it borrows into the best paying of `destinationBanks`, and is
- * placed with the rebalance order that moves the deposit between them.
+ * A reverse order deposits what it borrows into the first of `destinationBanks`, and is placed
+ * with the rebalance order that moves the deposit between them.
  */
 export const placeReverseBorrowOrderIx = async (
   program: Program<Marginfi>,
@@ -1105,6 +1112,7 @@ export const placeReverseBorrowOrderIx = async (
       args.keeperTip ?? null,
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
+      args.fillToHealth ?? null,
       args.minImprovement ?? null,
       args.rebalanceCooldownSeconds ?? null,
     )
@@ -1140,6 +1148,8 @@ export type UpdateBorrowOrderArgs = {
   openAboveSpread?: number | null;
   closeBelowSpread?: number | null;
   maxSlippage?: number | null;
+  /** Turns filling to the account's health on or off. While on, `amount` is ignored. */
+  fillToHealth?: boolean | null;
 };
 
 export const updateBorrowOrderIx = (
@@ -1157,6 +1167,7 @@ export const updateBorrowOrderIx = (
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
       args.maxSlippage ?? null,
+      args.fillToHealth ?? null,
     )
     .accounts({
       marginfiAccount: args.marginfiAccount,
@@ -1293,9 +1304,8 @@ export type EndBorrowOrderFillArgs = {
   assetBank?: PublicKey | null;
   executor: PublicKey;
   /**
-   * The banks the fill prices: every listed bank, in the order's own order, for a reverse order's
-   * open that picks the destination; otherwise the destination alone; none for a wallet order's
-   * open. A close that sells collateral prices the collateral bank, then the borrow bank.
+   * The banks the fill prices: the destination alone, and none for a wallet order's open. A close
+   * that sells collateral prices the collateral bank, then the borrow bank.
    */
   pricedBanks?: PricedBank[];
   /** The post-fill health observation set: [bank, oracle...] per balance the account will hold. */

@@ -4,6 +4,7 @@ mod borrow_order;
 mod borrow_order_close_only;
 mod borrow_order_collateral;
 mod borrow_order_common;
+mod borrow_order_health;
 mod borrow_order_venues;
 mod borrow_order_venues_common;
 mod close_account;

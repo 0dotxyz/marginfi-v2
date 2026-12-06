@@ -173,15 +173,6 @@ impl PremiumScratch {
             .map(|e| (e.value, e.premium_tag))
     }
 
-    /// The premium tags of the debts that pay a premium.
-    pub fn premium_active_debt_tags(&self) -> Vec<u16> {
-        self.entries[..self.count]
-            .iter()
-            .filter(|e| e.is_liability() && e.is_premium_active())
-            .map(|e| e.premium_tag)
-            .collect()
-    }
-
     /// The collateral leg of the balance at `balance_index`.
     fn collateral_at(&self, balance_index: usize) -> Option<&PremiumScratchEntry> {
         self.entries[..self.count]

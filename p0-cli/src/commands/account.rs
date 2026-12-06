@@ -228,6 +228,11 @@ pub enum AccountCommand {
         close_below_spread_bps: Option<u32>,
         #[clap(
             long,
+            help = "Ignore --amount and borrow all the account's health admits, less the health buffer"
+        )]
+        fill_to_health: bool,
+        #[clap(
+            long,
             help = "Same-mint bank the borrowed funds are deposited into: native, or on Kamino, Drift or JupLend"
         )]
         destination_bank: String,
@@ -274,9 +279,14 @@ pub enum AccountCommand {
             help = "Most collateral a close may sell over the worth of what it repays, in basis points of that worth"
         )]
         max_slippage_bps: Option<u32>,
+        #[clap(
+            long,
+            help = "Ignore --amount and borrow all the account's health admits, less the health buffer"
+        )]
+        fill_to_health: bool,
     },
-    /// Place a reverse borrow order: its funds are deposited into the listed bank that pays the
-    /// most, and are repaid from the deposit once the rate rises over the close level
+    /// Place a reverse borrow order: its funds are deposited into the first bank it lists, moved to
+    /// the listed bank that pays most, and repaid once the rate rises over the close level
     PlaceReverseBorrowOrder {
         #[clap(long, help = "Bank to borrow from")]
         bank: String,
@@ -316,6 +326,11 @@ pub enum AccountCommand {
         close_below_spread_bps: Option<u32>,
         #[clap(
             long,
+            help = "Ignore --amount and borrow all the account's health admits, less the health buffer"
+        )]
+        fill_to_health: bool,
+        #[clap(
+            long,
             help = "Supply APR a listed bank must pay over the bank holding the deposit before the deposit moves to it, in basis points (default 500)"
         )]
         min_improvement_bps: Option<u32>,
@@ -327,7 +342,7 @@ pub enum AccountCommand {
         #[clap(
             long,
             required = true,
-            help = "Same-mint bank the borrowed funds may be deposited into (native, or on Kamino, Drift or JupLend); repeat to list 2 to 8"
+            help = "Same-mint bank the deposit may sit in (native, or on Kamino, Drift or JupLend); repeat to list 2 to 8, the one fills deposit into first"
         )]
         destination_bank: Vec<String>,
     },
@@ -361,6 +376,11 @@ pub enum AccountCommand {
         max_slippage_bps: Option<u32>,
         #[clap(
             long,
+            help = "Turn filling to the account's health on or off. While on, the amount is ignored"
+        )]
+        fill_to_health: Option<bool>,
+        #[clap(
+            long,
             help = "Bank that replaces the ones the order names; repeat for a reverse order's whole list (2 to 8). A borrow order names one bank, a wallet order its collateral bank. The bank holding the order's deposit stays listed"
         )]
         bank: Vec<String>,
@@ -380,8 +400,8 @@ pub enum AccountCommand {
         #[clap(long, help = "Recipient of returned rent (defaults to signer)")]
         fee_recipient: Option<Pubkey>,
     },
-    /// Keeper: open (fill) a borrow order in one transaction, borrowing all its triggers admit.
-    /// Deposits into native banks only
+    /// Keeper: open (fill) a borrow order in one transaction, borrowing all its triggers admit, or
+    /// its health buffer when it fills to health. Deposits into native banks only
     FillBorrowOrder {
         #[clap(long)]
         order: Pubkey,
@@ -584,6 +604,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             keeper_tip,
             open_above_spread_bps,
             close_below_spread_bps,
+            fill_to_health,
             destination_bank,
         } => {
             let bank_pk = super::resolve_bank_for_group(&bank, profile.marginfi_group)?;
@@ -601,6 +622,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 keeper_tip,
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),
+                fill_to_health.then_some(true),
                 destination_pk,
             )
         }
@@ -614,6 +636,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             keeper_tip,
             collateral_bank,
             max_slippage_bps,
+            fill_to_health,
         } => {
             let bank_pk = super::resolve_bank_for_group(&bank, profile.marginfi_group)?;
             let collateral_pk = collateral_bank
@@ -631,6 +654,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 keeper_tip,
                 collateral_pk,
                 max_slippage_bps.map(bps_to_centi),
+                fill_to_health.then_some(true),
             )
         }
         AccountCommand::PlaceReverseBorrowOrder {
@@ -643,6 +667,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             keeper_tip,
             open_above_spread_bps,
             close_below_spread_bps,
+            fill_to_health,
             min_improvement_bps,
             rebalance_cooldown_seconds,
             destination_bank,
@@ -664,6 +689,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 keeper_tip,
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),
+                fill_to_health.then_some(true),
                 min_improvement_bps.map(|bps| I80F48::from_num(bps) / I80F48::from_num(10_000)),
                 rebalance_cooldown_seconds,
                 destination_pks,
@@ -680,6 +706,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             open_above_spread_bps,
             close_below_spread_bps,
             max_slippage_bps,
+            fill_to_health,
             bank,
         } => {
             let bank_pks = bank
@@ -699,6 +726,7 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),
                 max_slippage_bps.map(bps_to_centi),
+                fill_to_health,
                 bank_pks,
             )
         }

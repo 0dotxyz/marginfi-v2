@@ -136,17 +136,17 @@ async fn a_reverse_orders_rebalance_order_moves_only_the_orders_deposit() -> any
     let mut fx = setup(reverse()).await?;
     fx.advance(WINDOW).await;
     let (first, other) = listed(&fx);
-    fx.user_tops_up(&first, 50.0).await?;
-    fx.lend_out_with_history(&other, 1_000.0, 500.0).await?;
+    fx.user_tops_up(&other, 50.0).await?;
+    fx.lend_out_with_history(&first, 1_000.0, 500.0).await?;
 
-    let res = fx.rebalance(&first, &other, 50.0).await;
+    let res = fx.rebalance(&other, &first, 50.0).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotReverseDeposit);
 
-    fx.fill_into(&other, 100.0).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, other.key);
-    let res = fx.rebalance(&first, &other, 50.0).await;
+    fx.fill_into(&first, 100.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, first.key);
+    let res = fx.rebalance(&other, &first, 50.0).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotReverseDeposit);
-    assert_eq!(fx.deposited_in(&first).await, I80F48::from_num(usdc(50.0)));
+    assert_eq!(fx.deposited_in(&other).await, I80F48::from_num(usdc(50.0)));
     Ok(())
 }
 
@@ -178,26 +178,24 @@ async fn a_rebalance_moves_a_reverse_orders_deposit_and_the_order_follows() -> a
     Ok(())
 }
 
-/// The borrower withdrew the order's deposit by hand, so the order holds none. Its next fill
-/// picks the listed bank that pays most again.
+/// A rebalance moved the deposit into the second listed bank, and the borrower then withdrew it
+/// by hand, so the order holds none. Its next fill deposits into the first listed bank again.
 #[tokio::test]
-async fn a_fill_picks_again_once_the_deposit_has_left_its_bank() -> anyhow::Result<()> {
+async fn a_fill_uses_the_first_listed_bank_again_once_the_deposit_has_left() -> anyhow::Result<()> {
     let (fx, first, other) = deposited_in_the_bank_that_pays_less(reverse()).await?;
-    fx.user_empties(&first).await?;
-    assert_eq!(fx.order_state().await.deposit_bank, first.key);
+    fx.rebalance(&first, &other, 100.0).await?;
+    fx.user_empties(&other).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, other.key);
     fx.update(Some(usdc(250.0)), None).await?;
 
-    let res = fx.fill_into(&first, 150.0).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderNotBestDestination
-    );
-    fx.fill_into(&other, 150.0).await?;
+    let res = fx.fill_into(&other, 150.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    fx.fill_into(&first, 150.0).await?;
     let order = fx.order_state().await;
-    assert_eq!(order.deposit_bank, other.key);
+    assert_eq!(order.deposit_bank, first.key);
     assert_eq!(order.filled, usdc(250.0));
-    assert_eq!(fx.deposited_in(&other).await, I80F48::from_num(usdc(150.0)));
-    assert_eq!(fx.deposited_in(&first).await, I80F48::ZERO);
+    assert_eq!(fx.deposited_in(&first).await, I80F48::from_num(usdc(150.0)));
+    assert_eq!(fx.deposited_in(&other).await, I80F48::ZERO);
     Ok(())
 }
 
@@ -329,7 +327,6 @@ async fn a_reverse_orders_tip_pays_its_fills_and_the_moves_of_its_deposit() -> a
         ..reverse()
     })
     .await?;
-    let payer = fx.payer();
     let pool = fx.account_f.rebalance_fee_pool_pda();
     let rent_floor = fx
         .test_f
@@ -337,11 +334,7 @@ async fn a_reverse_orders_tip_pays_its_fills_and_the_moves_of_its_deposit() -> a
         .get_rent()
         .await?
         .minimum_balance(0);
-    let top_up = fx
-        .account_f
-        .make_top_up_rebalance_fee_pool_ix(payer.pubkey(), 3 * tip)
-        .await;
-    fx.process(&[top_up], &payer).await?;
+    fx.top_up_fee_pool(3 * tip).await?;
     fx.advance(WINDOW).await;
     let (first, other) = listed(&fx);
 

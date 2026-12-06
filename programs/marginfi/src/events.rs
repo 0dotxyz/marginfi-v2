@@ -347,6 +347,9 @@ pub struct BorrowOrderPlacedEvent {
     /// The bank whose deposit a close sells. Default when a close repays from the destination.
     pub collateral_bank: Pubkey,
     pub max_slippage: u32,
+    /// Each open is measured against all the account's health admits, less the health buffer, and
+    /// sets `amount` to what the order then holds.
+    pub fill_to_health: bool,
 }
 
 impl BorrowOrderPlacedEvent {
@@ -367,6 +370,7 @@ impl BorrowOrderPlacedEvent {
             destination_banks: order.destinations().to_vec(),
             collateral_bank: order.collateral_bank,
             max_slippage: order.max_slippage,
+            fill_to_health: order.fills_to_health(),
         }
     }
 }
@@ -388,6 +392,9 @@ pub struct BorrowOrderUpdatedEvent {
     /// The bank whose deposit a close sells. Default when a close repays from the destination.
     pub collateral_bank: Pubkey,
     pub max_slippage: u32,
+    /// Each open is measured against all the account's health admits, less the health buffer, and
+    /// sets `amount` to what the order then holds.
+    pub fill_to_health: bool,
 }
 
 impl BorrowOrderUpdatedEvent {
@@ -406,6 +413,7 @@ impl BorrowOrderUpdatedEvent {
             destination_banks: order.destinations().to_vec(),
             collateral_bank: order.collateral_bank,
             max_slippage: order.max_slippage,
+            fill_to_health: order.fills_to_health(),
         }
     }
 }
@@ -421,7 +429,8 @@ pub struct BorrowOrderFilledEvent {
     /// This fill's borrowed amount, and the order's cumulative total after it.
     pub amount: u64,
     pub filled: u64,
-    /// Still to borrow after this fill. Zero means the order is fully filled.
+    /// Still to borrow after this fill. Zero means the order is fully filled. For an order that
+    /// fills to the account's health, the room its health left.
     pub remaining: u64,
     /// The realized borrow APR that opened the fill, the spot rate the fill left behind, and the
     /// variable-borrow premium APR the position pays on top of either.
