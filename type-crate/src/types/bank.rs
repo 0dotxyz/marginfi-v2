@@ -257,9 +257,6 @@ pub struct Bank {
     /// first. Orders measure realized rates from it.
     pub rate_readings: [RateReading; BANK_RATE_READINGS],
 
-    /// How much emissions paid at once by `lending_pool_emissions_deposit` have grown
-    /// `asset_share_value` in total, as a fraction (0.25 is 25%). The yield index divides it out.
-    pub emissions_at_once_growth: WrappedI80F48,
     /// Native units deposited by `lending_pool_emissions_deposit_streamed`, held in the liquidity
     /// vault but not yet added to `asset_share_value`.
     pub emissions_stream_pending: WrappedI80F48,
@@ -274,9 +271,10 @@ pub struct Bank {
     /// Yearly rate on the bank's deposits that accrual pays `emissions_target_pending` out at,
     /// encoded via `milli_to_u32` (0-1000%).
     pub emissions_target_apr: u32,
-    pub _pad4: [u8; 12],
+    pub _pad4: [u8; 4],
 
     pub _reserved0: [[u64; 8]; 24],
+    pub _reserved1: [u64; 3],
 }
 
 impl Bank {
@@ -382,19 +380,18 @@ impl Bank {
             .max_by_key(|r| r.timestamp)
     }
 
-    /// Whether a reading taken at `now` would be stored: `now` is set and the newest reading is at
-    /// least `BANK_RATE_READING_SPACING_SECONDS` old.
-    pub fn rate_reading_due(&self, now: i64) -> bool {
-        now > 0
-            && self.newest_rate_reading().is_none_or(|newest| {
-                now.saturating_sub(newest.timestamp) >= BANK_RATE_READING_SPACING_SECONDS
-            })
-    }
-
-    /// Store `reading` over the oldest slot, unless it is not [`Self::rate_reading_due`].
+    /// Store `reading` over the oldest slot, unless the newest reading is under
+    /// `BANK_RATE_READING_SPACING_SECONDS` old.
     pub fn record_rate_reading(&mut self, reading: RateReading) {
-        if !self.rate_reading_due(reading.timestamp) {
+        if reading.timestamp <= 0 {
             return;
+        }
+        if let Some(newest) = self.newest_rate_reading() {
+            if reading.timestamp.saturating_sub(newest.timestamp)
+                < BANK_RATE_READING_SPACING_SECONDS
+            {
+                return;
+            }
         }
         if let Some(oldest) = self.rate_readings.iter_mut().min_by_key(|r| r.timestamp) {
             *oldest = reading;

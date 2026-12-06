@@ -507,18 +507,6 @@ impl RebalanceFixture {
         Ok(())
     }
 
-    /// Deposit `ui` USDC of same-mint emissions into `bank`.
-    pub async fn drop_emissions(&self, bank: &BankFixture, ui: f64) -> anyhow::Result<()> {
-        let funding = self
-            .test_f
-            .usdc_mint
-            .create_token_account_and_mint_to(ui)
-            .await;
-        bank.try_emissions_deposit((ui * 1_000_000.0) as u64, funding.key)
-            .await?;
-        Ok(())
-    }
-
     /// Stream `amount` native USDC units of same-mint emissions into `bank` over `seconds`.
     pub async fn stream_emissions(
         &self,

@@ -46,7 +46,8 @@ use marginfi_type_crate::types::{
     u32_to_milli, Bank, BankConfig, MarginfiGroup, OraclePriceType, RateReading,
 };
 
-/// How many times `EMISSIONS_MIN_RUNWAY_SECONDS` fits in a year.
+/// `SECONDS_PER_YEAR / EMISSIONS_MIN_RUNWAY_SECONDS` (365), divided on the raw bits. Paid over
+/// that runway, `x` pays `x / EMISSIONS_MIN_RUNWAY_SECONDS × SECONDS_PER_YEAR` a year: `x × this`.
 const MIN_RUNWAYS_PER_YEAR: I80F48 =
     I80F48::from_bits(SECONDS_PER_YEAR.to_bits() / EMISSIONS_MIN_RUNWAY_SECONDS as i128);
 
@@ -183,6 +184,8 @@ impl NativeRateModel {
         if self.target_max_per_year == I80F48::ZERO {
             return Ok(I80F48::ZERO);
         }
+        // `target_apr <= target_max_per_year / assets`, times `assets` on both sides, so the
+        // division below runs only when its result is under the APR.
         if self.target_apr.saturating_mul(assets) <= self.target_max_per_year {
             return Ok(self.target_apr);
         }
@@ -293,20 +296,13 @@ pub fn venue_multiplier<'info>(
     Ok(priced.price_multiplier)
 }
 
-/// Monotonic per-share supply index for `bank`: `asset_share_value` times the venue multiplier,
-/// with `emissions_at_once_growth` divided out. Its growth over a window is the realized yield.
+/// Monotonic per-share supply index for `bank`: `asset_share_value` times the venue exchange-rate
+/// multiplier, excluding the oracle spot price. Its growth over a window is the realized yield.
 pub fn yield_index_of(bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
-    let index = I80F48::from(bank.asset_share_value)
+    I80F48::from(bank.asset_share_value)
         .checked_mul(multiplier)
-        .ok_or_else(math_error!())?;
-    let at_once_growth = I80F48::from(bank.emissions_at_once_growth);
-    if at_once_growth == I80F48::ZERO {
-        return Ok(index);
-    }
-    Ok(I80F48::ONE
-        .checked_add(at_once_growth)
-        .and_then(|divisor| index.checked_div(divisor))
-        .ok_or_else(math_error!())?)
+        .ok_or_else(math_error!())
+        .map_err(Into::into)
 }
 
 /// Debt-side counterpart to [`yield_index_of`]: `liability_share_value` times the venue multiplier,
@@ -947,7 +943,10 @@ mod emissions_stream {
         let largest = (MAX_EMISSIONS_ASSET_SHARE_VALUE * min).to_num::<u64>() - 1;
         let mut bank = streaming_bank(min, largest, 1);
         bank.asset_share_value = I80F48::DELTA.into();
-        assert_eq!(rate_at(&bank, 0), I80F48::from_num(365 * largest) << 28);
+        assert_eq!(
+            rate_at(&bank, 0),
+            I80F48::from_num(365 * largest) / (min * I80F48::DELTA)
+        );
     }
 
     #[test]
@@ -988,7 +987,7 @@ mod emissions_target {
     /// Native units of budget in the banks below.
     const DAY_OF_PAY: u64 = 2 << 20;
     /// The largest supply `DAY_OF_PAY` pays `TOP_APR` to for a day: 36.5 times it.
-    const COVERED: u64 = 73 << 20;
+    const COVERED: u64 = DAY_OF_PAY * 365 / 10;
 
     /// A bank of `supply` native units at a share value of 1, with `budget` to pay at `apr`. Its
     /// curve runs linearly from 0 to 100%.
@@ -1275,123 +1274,5 @@ mod realized_rates {
         assert!(realized_apr(I80F48::ZERO, I80F48::ONE, YEAR).is_err());
         assert!(realized_apr(I80F48::ONE, I80F48::ONE, 0).is_err());
         assert!(realized_apr(I80F48::ONE, I80F48::ONE, -1).is_err());
-    }
-}
-
-/// The yield index leaves out what `pay_emissions_at_once` paid. Every figure is exact in I80F48.
-#[cfg(test)]
-mod emissions_at_once {
-    use super::*;
-    use crate::constants::MIN_EMISSIONS_SHARE_SUPPLY;
-    use crate::state::bank::emissions_up_to_share_value_limit;
-    use bytemuck::Zeroable;
-    use marginfi_type_crate::constants::{
-        INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
-    };
-
-    const T0: i64 = 1_700_000_000;
-    const MIN: I80F48 = MIN_EMISSIONS_SHARE_SUPPLY;
-
-    /// A bank of `shares` at a share value of 1 that was never paid at once.
-    fn bank_of(shares: I80F48) -> Bank {
-        let mut bank = Bank::zeroed();
-        bank.asset_share_value = I80F48::ONE.into();
-        bank.total_asset_shares = shares.into();
-        bank
-    }
-
-    /// A deposit of a quarter of the supply lifts the share value to 1.25 and the index not at all,
-    /// under any venue multiplier.
-    #[test]
-    fn a_deposit_paid_at_once_leaves_the_yield_index_where_it_was() {
-        let mut bank = bank_of(MIN * 4);
-        bank.pay_emissions_at_once(MIN.to_num()).unwrap();
-
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(1.25));
-        assert_eq!(yield_index_of(&bank, I80F48::ONE).unwrap(), I80F48::ONE);
-        assert_eq!(
-            yield_index_of(&bank, I80F48::from_num(2)).unwrap(),
-            I80F48::from_num(2)
-        );
-    }
-
-    /// Paid at once, streamed, then paid at once again: the share value goes 1, 2, 3, 6 and the
-    /// index takes in only the stream, going from 1 to 1.5.
-    #[test]
-    fn the_yield_index_takes_in_only_what_is_paid_over_time() {
-        let mut bank = bank_of(MIN);
-        bank.pay_emissions_at_once(MIN.to_num()).unwrap();
-        assert_eq!(yield_index_of(&bank, I80F48::ONE).unwrap(), I80F48::ONE);
-
-        bank.emissions_stream_pending = MIN.into();
-        bank.emissions_stream_seconds = 1_000;
-        bank.pay_streamed_emissions(1_000).unwrap();
-        assert_eq!(
-            yield_index_of(&bank, I80F48::ONE).unwrap(),
-            I80F48::from_num(1.5)
-        );
-
-        bank.pay_emissions_at_once((MIN * 3).to_num()).unwrap();
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(6));
-        assert_eq!(
-            yield_index_of(&bank, I80F48::ONE).unwrap(),
-            I80F48::from_num(1.5)
-        );
-    }
-
-    /// The largest deposit the share value limit lets in, inside the shortest or longest rate
-    /// window, realizes no supply rate.
-    #[test]
-    fn a_deposit_paid_at_once_realizes_no_supply_rate() {
-        for window in [INTEREST_MIN_WINDOW_SECONDS, INTEREST_MAX_WINDOW_SECONDS] {
-            let mut bank = bank_of(MIN);
-            bank.take_rate_reading(I80F48::ONE, T0).unwrap();
-            bank.pay_emissions_at_once(emissions_up_to_share_value_limit() - 1)
-                .unwrap();
-
-            let now = T0 + i64::from(window);
-            let index_now = yield_index_of(&bank, I80F48::ONE).unwrap();
-            assert_eq!(
-                realized_supply_apr(&bank, window, index_now, now).unwrap(),
-                I80F48::ZERO
-            );
-        }
-    }
-
-    #[test]
-    fn a_bank_never_paid_at_once_keeps_its_raw_index() {
-        let mut bank = Bank::zeroed();
-        bank.asset_share_value = I80F48::from_num(1.5).into();
-        assert_eq!(
-            yield_index_of(&bank, I80F48::from_num(2)).unwrap(),
-            I80F48::from_num(3)
-        );
-    }
-
-    /// Each one-unit deposit into the smallest supply rounds the growth down, lifting the index one
-    /// fixed-point step: a thousand read as 0.00000052% a year over the shortest window.
-    #[test]
-    fn repeated_dust_deposits_move_the_yield_index_a_step_each() {
-        let deposits = 1_000;
-        let mut bank = bank_of(MIN);
-        bank.take_rate_reading(I80F48::ONE, T0).unwrap();
-        for _ in 0..deposits {
-            bank.pay_emissions_at_once(1).unwrap();
-        }
-        assert_eq!(
-            I80F48::from(bank.asset_share_value),
-            I80F48::ONE + I80F48::from_num(deposits) / MIN
-        );
-
-        let index = yield_index_of(&bank, I80F48::ONE).unwrap();
-        assert_eq!(
-            index,
-            I80F48::ONE + I80F48::DELTA * I80F48::from_num(deposits)
-        );
-        let now = T0 + i64::from(INTEREST_MIN_WINDOW_SECONDS);
-        assert_eq!(
-            realized_supply_apr(&bank, INTEREST_MIN_WINDOW_SECONDS, index, now).unwrap(),
-            I80F48::DELTA * I80F48::from_num(1_460 * deposits)
-        );
     }
 }

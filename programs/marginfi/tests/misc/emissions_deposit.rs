@@ -1,10 +1,12 @@
 use fixed::types::I80F48;
 use fixtures::{
-    assert_custom_error, bank::BankFixture, marginfi_account::MarginfiAccountFixture, native,
+    assert_custom_error,
+    bank::{BankFixture, Payout},
+    marginfi_account::MarginfiAccountFixture,
+    native,
     prelude::*,
 };
 use marginfi::{
-    assert_eq_with_tolerance,
     constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY},
     prelude::MarginfiError,
     state::bank::{emissions_up_to_share_value_limit, BankImpl},
@@ -32,15 +34,8 @@ const TARGET_HOLD_SECONDS: i64 = 49_275;
 /// limit lets a budget hold.
 const TARGET_PAYOUT_SECONDS: i64 = 100 * 31_536_000;
 
-/// How a test pays same-bank emissions: at once, streamed over `STREAM_SECONDS`, or at a target
-/// of `TARGET_APR` the payer sets as the bank's funder.
-#[derive(Clone, Copy)]
-enum Payout {
-    AtOnce,
-    Streamed,
-    Targeted,
-}
-
+/// Deposits `amount` as `payout`: streamed over `STREAM_SECONDS`, or at a target of `TARGET_APR`
+/// the payer sets as the bank's funder.
 async fn try_emissions_deposit(
     bank: &BankFixture,
     payout: Payout,
@@ -48,7 +43,6 @@ async fn try_emissions_deposit(
     funding_account: Pubkey,
 ) -> Result<(), BanksClientError> {
     match payout {
-        Payout::AtOnce => bank.try_emissions_deposit(amount, funding_account).await,
         Payout::Streamed => {
             bank.try_emissions_deposit_streamed(amount, STREAM_SECONDS, funding_account)
                 .await
@@ -70,7 +64,6 @@ async fn wait_for_payout(
     payout: Payout,
 ) -> anyhow::Result<()> {
     let seconds = match payout {
-        Payout::AtOnce => return Ok(()),
         Payout::Streamed => STREAM_SECONDS as i64,
         Payout::Targeted => TARGET_PAYOUT_SECONDS,
     };
@@ -80,7 +73,6 @@ async fn wait_for_payout(
     Ok(())
 }
 
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -114,7 +106,6 @@ async fn emissions_deposit_fails_when_bank_paused(payout: Payout) -> anyhow::Res
     Ok(())
 }
 
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -149,7 +140,6 @@ async fn emissions_deposit_fails_when_bank_reduce_only(payout: Payout) -> anyhow
 }
 
 /// Only a native bank takes same-bank emissions: one retagged for a venue refuses every deposit.
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -183,7 +173,6 @@ async fn retag_for_kamino(bank: &BankFixture) -> anyhow::Result<()> {
     .await
 }
 
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -221,7 +210,6 @@ async fn emissions_deposit_fails_with_nonzero_transfer_fee(payout: Payout) -> an
 }
 
 #[cfg(feature = "transfer-hook")]
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -257,7 +245,6 @@ async fn emissions_deposit_fails_with_transfer_hook(payout: Payout) -> anyhow::R
     Ok(())
 }
 
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -340,123 +327,7 @@ async fn emissions_deposit_succeeds_with_inactive_t22_extensions(
 }
 
 #[tokio::test]
-async fn emissions_same_bank_deposit_updates_asset_share_value() -> anyhow::Result<()> {
-    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-
-    let emissions_funding = test_f.usdc_mint.create_token_account_and_mint_to(50).await;
-
-    let depositor_a = test_f.create_marginfi_account().await;
-    let depositor_b = test_f.create_marginfi_account().await;
-
-    let depositor_a_usdc = test_f.usdc_mint.create_token_account_and_mint_to(40).await;
-    let depositor_b_usdc = test_f.usdc_mint.create_token_account_and_mint_to(60).await;
-
-    let depositor_a_amount = 40;
-    depositor_a
-        .try_bank_deposit(
-            depositor_a_usdc.key,
-            usdc_bank,
-            depositor_a_amount as f64,
-            None,
-        )
-        .await?;
-
-    let depositor_b_amount = 60;
-    depositor_b
-        .try_bank_deposit(
-            depositor_b_usdc.key,
-            usdc_bank,
-            depositor_b_amount as f64,
-            None,
-        )
-        .await?;
-
-    let bank_before = usdc_bank.load().await;
-    let shares_before = I80F48::from(bank_before.total_asset_shares);
-    let share_value_before = I80F48::from(bank_before.asset_share_value);
-
-    let liquidity_vault_before =
-        TokenAccountFixture::fetch(test_f.context.clone(), bank_before.liquidity_vault)
-            .await
-            .balance()
-            .await;
-
-    let emissions_deposit = 50;
-    usdc_bank
-        .try_emissions_deposit(native!(emissions_deposit, "USDC"), emissions_funding.key)
-        .await?;
-
-    let bank_after = usdc_bank.load().await;
-    let shares_after = I80F48::from(bank_after.total_asset_shares);
-    let share_value_after = I80F48::from(bank_after.asset_share_value);
-
-    let liquidity_vault_after =
-        TokenAccountFixture::fetch(test_f.context.clone(), bank_after.liquidity_vault)
-            .await
-            .balance()
-            .await;
-
-    let asset_shares_value_multiplier =
-        1.0 + emissions_deposit as f64 / (depositor_a_amount + depositor_b_amount) as f64;
-
-    assert_eq!(shares_after, shares_before);
-
-    // Should be equal, zero liabilities are present
-    assert_eq!(
-        share_value_before
-            .checked_mul(I80F48::from_num(asset_shares_value_multiplier))
-            .unwrap(),
-        share_value_after
-    );
-    assert_eq!(
-        liquidity_vault_after - liquidity_vault_before,
-        native!(emissions_deposit, "USDC")
-    );
-    assert_eq!(I80F48::from(bank_after.emissions_remaining), I80F48::ZERO);
-
-    let depositor_a_state = depositor_a.load().await;
-    let depositor_b_state = depositor_b.load().await;
-
-    let depositor_a_shares = depositor_a_state
-        .lending_account
-        .balances
-        .iter()
-        .find(|b| b.is_active() && b.bank_pk == usdc_bank.key)
-        .unwrap()
-        .asset_shares;
-    let depositor_b_shares = depositor_b_state
-        .lending_account
-        .balances
-        .iter()
-        .find(|b| b.is_active() && b.bank_pk == usdc_bank.key)
-        .unwrap()
-        .asset_shares;
-
-    let depositor_a_assets = bank_after
-        .get_asset_amount(I80F48::from(depositor_a_shares))?
-        .to_num::<u64>();
-    let depositor_b_assets = bank_after
-        .get_asset_amount(I80F48::from(depositor_b_shares))?
-        .to_num::<u64>();
-
-    assert_eq_with_tolerance!(
-        depositor_a_assets as i64,
-        native!(60, "USDC") as i64,
-        native!(1, "USDC") as i64
-    );
-    assert_eq_with_tolerance!(
-        depositor_b_assets as i64,
-        native!(90, "USDC") as i64,
-        native!(1, "USDC") as i64
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn emissions_not_same_bank_deposit_updates_asset_share_value() -> anyhow::Result<()> {
+async fn emissions_deposit_fails_with_a_mint_other_than_the_banks() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
 
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
@@ -493,8 +364,9 @@ async fn emissions_not_same_bank_deposit_updates_asset_share_value() -> anyhow::
 
     let emissions_deposit = 50;
     let res = usdc_bank
-        .try_emissions_deposit_with_mint(
+        .try_emissions_deposit_streamed_with_mint(
             native!(emissions_deposit, "USDC"),
+            STREAM_SECONDS,
             emissions_funding.key,
             emissions_mint_fixture.key,
         )
@@ -507,7 +379,6 @@ async fn emissions_not_same_bank_deposit_updates_asset_share_value() -> anyhow::
 
 /// A donation moves `asset_share_value` by `amount / total_asset_shares`, so banks below
 /// `MIN_EMISSIONS_SHARE_SUPPLY` do not accept one.
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -543,7 +414,6 @@ async fn emissions_deposit_fails_below_minimum_share_supply(payout: Payout) -> a
 }
 
 /// The floor is inclusive: a bank sitting exactly on it accepts emissions normally.
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -590,7 +460,6 @@ async fn emissions_deposit_succeeds_at_minimum_share_supply(payout: Payout) -> a
 
 /// A deposit that would take the share value to `MAX_EMISSIONS_ASSET_SHARE_VALUE` is refused
 /// and no token moves. One native unit under it lands.
-#[test_case(Payout::AtOnce; "at once")]
 #[test_case(Payout::Streamed; "streamed")]
 #[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
@@ -652,14 +521,12 @@ async fn deposit_as_a_new_account(
 }
 
 /// A visitor deposits 100 USDC beside the holder's 100 just before a 50 USDC emissions deposit
-/// and withdraws in the same second. Paid at once, the visitor takes half of it; streamed, none.
-#[test_case(Payout::AtOnce, native!(125, "USDC"); "at once")]
-#[test_case(Payout::Streamed, native!(100, "USDC"); "streamed")]
-#[test_case(Payout::Targeted, native!(100, "USDC"); "targeted")]
+/// and withdraws in the same second. It takes none of the deposit.
+#[test_case(Payout::Streamed; "streamed")]
+#[test_case(Payout::Targeted; "targeted")]
 #[tokio::test]
-async fn a_deposit_withdrawn_in_the_second_of_an_emissions_deposit_takes_a_share_only_when_paid_at_once(
+async fn a_deposit_withdrawn_in_the_second_of_an_emissions_deposit_takes_none_of_it(
     payout: Payout,
-    withdrawn: u64,
 ) -> anyhow::Result<()> {
     let (test_f, _) = usdc_bank_with_a_holder(native!(100, "USDC")).await?;
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
@@ -675,24 +542,25 @@ async fn a_deposit_withdrawn_in_the_second_of_an_emissions_deposit_takes_a_share
         .try_bank_withdraw(visitor_usdc.key, usdc_bank, 0, Some(true))
         .await?;
 
-    assert_eq!(visitor_usdc.balance().await, withdrawn);
+    assert_eq!(visitor_usdc.balance().await, native!(100, "USDC"));
     Ok(())
 }
 
-/// A visitor deposits 100 USDC beside the holder's 100 after a 50 USDC emissions deposit. Paid at
-/// once it earns none (its shares round down a unit); streamed, half of 12.5 over `HOLD_SECONDS`.
-#[test_case(Payout::AtOnce, native!(99.999999, "USDC", f64); "at once")]
-#[test_case(Payout::Streamed, native!(106.25, "USDC", f64); "streamed")]
+/// A visitor deposits 100 USDC beside the holder's 100 after a 50 USDC streamed deposit. Over
+/// `HOLD_SECONDS` it earns half of the 12.5 the stream pays.
 #[tokio::test]
-async fn a_deposit_made_after_an_emissions_deposit_earns_from_it_only_when_streamed(
-    payout: Payout,
-    withdrawn: u64,
-) -> anyhow::Result<()> {
+async fn a_deposit_made_after_a_streamed_emissions_deposit_earns_from_it() -> anyhow::Result<()> {
     let (test_f, now) = usdc_bank_with_a_holder(native!(100, "USDC")).await?;
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
 
     let funding = test_f.usdc_mint.create_token_account_and_mint_to(50).await;
-    try_emissions_deposit(usdc_bank, payout, native!(50, "USDC"), funding.key).await?;
+    try_emissions_deposit(
+        usdc_bank,
+        Payout::Streamed,
+        native!(50, "USDC"),
+        funding.key,
+    )
+    .await?;
     let visitor = test_f.create_marginfi_account().await;
     let visitor_usdc = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
     visitor
@@ -705,7 +573,7 @@ async fn a_deposit_made_after_an_emissions_deposit_earns_from_it_only_when_strea
         .try_bank_withdraw(visitor_usdc.key, usdc_bank, 0, Some(true))
         .await?;
 
-    assert_eq!(visitor_usdc.balance().await, withdrawn);
+    assert_eq!(visitor_usdc.balance().await, native!(106.25, "USDC", f64));
     Ok(())
 }
 

@@ -637,25 +637,6 @@ export type EmissionsDepositArgs = {
   amount: BN;
 };
 
-export const lendingPoolEmissionsDeposit = (
-  program: Program<Marginfi>,
-  args: EmissionsDepositArgs,
-) => {
-  const ix = program.methods
-    .lendingPoolEmissionsDeposit(args.amount)
-    .accounts({
-      bank: args.bank,
-      depositor: args.depositor,
-      // mint: args.mint,
-      emissionsFundingAccount: args.fundingAccount,
-      // liquidityVault: args.liquidityVault,
-      tokenProgram: TOKEN_PROGRAM_ID,
-    })
-    .instruction();
-
-  return ix;
-};
-
 export type EmissionsDepositStreamedArgs = EmissionsDepositArgs & {
   seconds: BN;
 };

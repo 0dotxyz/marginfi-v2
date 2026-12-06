@@ -231,7 +231,6 @@ pub trait BankImpl {
     ) -> MarginfiResult<()>;
     fn update_bank_cache(&mut self, group: &MarginfiGroup) -> MarginfiResult<()>;
     fn take_rate_reading(&mut self, multiplier: I80F48, now: i64) -> MarginfiResult;
-    fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult;
     fn stream_emissions(&mut self, amount: u64, seconds: u64) -> MarginfiResult;
     fn pay_streamed_emissions(&mut self, seconds: u64) -> MarginfiResult;
     fn fund_emissions_target(&mut self, amount: u64) -> MarginfiResult;
@@ -886,9 +885,6 @@ impl BankImpl for Bank {
     /// Takes a rate reading at `now` from the bank's indices under the venue `multiplier`. An
     /// index past the encodable range goes unrecorded.
     fn take_rate_reading(&mut self, multiplier: I80F48, now: i64) -> MarginfiResult {
-        if !self.rate_reading_due(now) {
-            return Ok(());
-        }
         if let Some(reading) = RateReading::new(
             yield_index_of(self, multiplier)?,
             debt_index_of(self, multiplier)?,
@@ -896,26 +892,6 @@ impl BankImpl for Bank {
         ) {
             self.record_rate_reading(reading);
         }
-        Ok(())
-    }
-
-    /// Pays depositors `amount` of emissions at once through `asset_share_value` and adds the
-    /// growth to `emissions_at_once_growth`, which the yield index divides out.
-    fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult {
-        let share_value_before = I80F48::from(self.asset_share_value);
-        self.pay_depositors(I80F48::from_num(amount))?;
-        self.check_emissions_under_share_value_limit()?;
-        if share_value_before == I80F48::ZERO {
-            return Ok(());
-        }
-        self.emissions_at_once_growth = I80F48::from(self.asset_share_value)
-            .checked_div(share_value_before)
-            .and_then(|growth| {
-                growth.checked_mul(I80F48::ONE.checked_add(self.emissions_at_once_growth.into())?)
-            })
-            .and_then(|growth| growth.checked_sub(I80F48::ONE))
-            .ok_or_else(math_error!())?
-            .into();
         Ok(())
     }
 
@@ -927,11 +903,19 @@ impl BankImpl for Bank {
             .checked_add(amount)
             .ok_or_else(math_error!())?;
         let left = I80F48::from_num(self.emissions_stream_seconds);
-        self.emissions_stream_seconds = I80F48::from_num(seconds)
+        // `(left × pending + seconds × amount) / total`, with `pending = total - amount`, equals
+        // `left + (seconds - left) × amount / total`: the gap times a ratio of at most one.
+        let ratio = amount.checked_div(total).ok_or_else(math_error!())?;
+        let shift = I80F48::from_num(seconds)
             .checked_sub(left)
-            .and_then(|gap| gap.checked_mul(amount.checked_div(total)?))
-            .and_then(|shift| shift.checked_add(left)?.checked_round()?.checked_to_num())
+            .ok_or_else(math_error!())?
+            .checked_mul(ratio)
             .ok_or_else(math_error!())?;
+        self.emissions_stream_seconds = shift
+            .checked_add(left)
+            .ok_or_else(math_error!())?
+            .round()
+            .to_num();
         self.emissions_stream_pending = total.into();
         self.check_emissions_under_share_value_limit()
     }
@@ -948,12 +932,11 @@ impl BankImpl for Bank {
             pending
         } else {
             emissions_stream_rate(self)?
-                .checked_mul(I80F48::from_num(seconds))
-                .ok_or_else(math_error!())?
+                .saturating_mul(I80F48::from_num(seconds))
                 .min(pending)
         };
         self.pay_depositors(paid)?;
-        self.emissions_stream_pending = (pending - paid).into();
+        self.emissions_stream_pending = pending.checked_sub(paid).ok_or_else(math_error!())?.into();
         self.emissions_stream_seconds = left.saturating_sub(seconds);
         Ok(())
     }
@@ -983,7 +966,7 @@ impl BankImpl for Bank {
             .saturating_mul(I80F48::from_num(seconds))
             .min(pending);
         self.pay_depositors(paid)?;
-        self.emissions_target_pending = (pending - paid).into();
+        self.emissions_target_pending = pending.checked_sub(paid).ok_or_else(math_error!())?.into();
         Ok(())
     }
 
@@ -1024,6 +1007,8 @@ impl BankImpl for Bank {
     /// emissions, streamed and targeted, paid at the current share supply.
     fn emissions_under_share_value_limit(&self) -> MarginfiResult<bool> {
         let shares = I80F48::from(self.total_asset_shares);
+        // `(deposits + pending) / shares < limit`, times `shares` on both sides, which removes the
+        // division: `deposits + pending < limit × shares`.
         Ok(self
             .get_asset_amount(shares)?
             .checked_add(self.emissions_stream_pending.into())
@@ -1554,10 +1539,12 @@ impl BankImpl for Bank {
     /// Raises `asset_share_value` so the current shares hold `amount` more native units.
     fn pay_depositors(&mut self, amount: I80F48) -> MarginfiResult {
         let shares = I80F48::from(self.total_asset_shares);
-        self.asset_share_value = self
+        let assets_after = self
             .get_asset_amount(shares)?
             .checked_add(amount)
-            .and_then(|total| total.checked_div(shares))
+            .ok_or_else(math_error!())?;
+        self.asset_share_value = assets_after
+            .checked_div(shares)
             .ok_or_else(math_error!())?
             .into();
         Ok(())
@@ -3004,7 +2991,7 @@ mod emissions_stream {
     }
 
     /// A deposit is refused when the stream it leaves would take the share value to `LIMIT` if
-    /// paid at once: on the limit alone, and one unit added to a stream one unit under it.
+    /// paid in full: on the limit alone, and one unit added to a stream one unit under it.
     #[test]
     fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
         let on_limit = emissions_up_to_share_value_limit();
@@ -3021,6 +3008,22 @@ mod emissions_stream {
             bank.stream_emissions(1, 100_000).unwrap_err(),
             MarginfiError::EmissionsUpdateError.into()
         );
+    }
+
+    /// A deposit needs `MIN` shares: a step under them is refused, on them and over it is not.
+    #[test]
+    fn a_deposit_needs_the_minimum_share_supply() {
+        assert_eq!(
+            streaming_bank(MIN - I80F48::DELTA, 0, 0)
+                .check_min_emissions_share_supply()
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+        for shares in [MIN, MIN + I80F48::DELTA] {
+            streaming_bank(shares, 0, 0)
+                .check_min_emissions_share_supply()
+                .unwrap();
+        }
     }
 
     /// Past any token supply the limit check never fails: 2^70 shares, where a thousand times the
@@ -3442,7 +3445,7 @@ mod emissions_target {
     }
 
     /// A deposit is refused when the budget it leaves would take the share value to `LIMIT` if
-    /// paid at once: on the limit alone, and one unit added to a budget one unit under it.
+    /// paid in full: on the limit alone, and one unit added to a budget one unit under it.
     #[test]
     fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
         let on_limit = emissions_up_to_share_value_limit();
@@ -3485,28 +3488,18 @@ mod emissions_target {
         assert_eq!(pending(&bank), I80F48::from_num(on_limit - 2));
     }
 
-    /// The budget counts toward the limit of the other deposits: beside one unit of it, a deposit
-    /// one unit under the limit is refused whether paid at once or streamed, and one less lands.
+    /// The budget counts toward the limit of a streamed deposit: beside one unit of it, a stream
+    /// one unit under the limit is refused, and one less lands.
     #[test]
-    fn a_budget_counts_toward_the_limit_of_deposits_paid_at_once_or_streamed() {
+    fn a_budget_counts_toward_the_limit_of_a_streamed_deposit() {
         let on_limit = emissions_up_to_share_value_limit();
         let one_unit_of_budget = || targeting_bank(MIN, 1, TOP_APR);
-        assert_eq!(
-            one_unit_of_budget()
-                .pay_emissions_at_once(on_limit - 1)
-                .unwrap_err(),
-            MarginfiError::EmissionsUpdateError.into()
-        );
         assert_eq!(
             one_unit_of_budget()
                 .stream_emissions(on_limit - 1, 100_000)
                 .unwrap_err(),
             MarginfiError::EmissionsUpdateError.into()
         );
-
-        one_unit_of_budget()
-            .pay_emissions_at_once(on_limit - 2)
-            .unwrap();
         one_unit_of_budget()
             .stream_emissions(on_limit - 2, 100_000)
             .unwrap();
@@ -3518,155 +3511,5 @@ mod emissions_target {
         let mut bank = targeting_bank(I80F48::from_num(1u64 << 56), u64::MAX, TOP_APR);
         bank.fund_emissions_target(u64::MAX).unwrap();
         assert_eq!(pending(&bank), I80F48::from_num(u64::MAX) * 2);
-    }
-}
-
-/// `pay_emissions_at_once` lifts `asset_share_value` and records the growth in
-/// `emissions_at_once_growth`. Every figure is exact in I80F48.
-#[cfg(test)]
-mod emissions_at_once {
-    use super::*;
-    use bytemuck::Zeroable;
-
-    const MIN: I80F48 = MIN_EMISSIONS_SHARE_SUPPLY;
-    const LIMIT: I80F48 = MAX_EMISSIONS_ASSET_SHARE_VALUE;
-
-    /// A bank of `shares` at a share value of 1 that was never paid at once.
-    fn bank_of(shares: I80F48) -> Bank {
-        let mut bank = Bank::zeroed();
-        bank.asset_share_value = I80F48::ONE.into();
-        bank.total_asset_shares = shares.into();
-        bank
-    }
-
-    fn growth(bank: &Bank) -> I80F48 {
-        bank.emissions_at_once_growth.into()
-    }
-
-    /// A deposit needs `MIN` shares: a step under them is refused, on them and over it is not.
-    #[test]
-    fn a_deposit_needs_the_minimum_share_supply() {
-        assert_eq!(
-            bank_of(MIN - I80F48::DELTA)
-                .check_min_emissions_share_supply()
-                .unwrap_err(),
-            MarginfiError::EmissionsUpdateError.into()
-        );
-        for shares in [MIN, MIN + I80F48::DELTA] {
-            bank_of(shares).check_min_emissions_share_supply().unwrap();
-        }
-    }
-
-    /// A quarter of the supply lifts the share value to 1.25 and records a growth of 0.25.
-    #[test]
-    fn a_deposit_lifts_the_share_value_and_records_the_growth() {
-        let mut bank = bank_of(MIN * 4);
-        bank.pay_emissions_at_once(MIN.to_num()).unwrap();
-
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(1.25));
-        assert_eq!(growth(&bank), I80F48::from_num(0.25));
-    }
-
-    /// From a share value of 1.5, a deposit that doubles it records a growth of 1. A second that
-    /// doubles it again leaves a growth of 3.
-    #[test]
-    fn deposits_compound_their_growth() {
-        let mut bank = bank_of(MIN);
-        bank.asset_share_value = I80F48::from_num(1.5).into();
-        bank.pay_emissions_at_once((MIN * I80F48::from_num(1.5)).to_num())
-            .unwrap();
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(3));
-        assert_eq!(growth(&bank), I80F48::ONE);
-
-        bank.pay_emissions_at_once((MIN * 3).to_num()).unwrap();
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(6));
-        assert_eq!(growth(&bank), I80F48::from_num(3));
-    }
-
-    /// A deposit that takes the share value to `LIMIT` is refused. One unit under lands, and
-    /// after it one more unit is refused.
-    #[test]
-    fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
-        let on_limit = emissions_up_to_share_value_limit();
-        let mut bank = bank_of(MIN);
-        assert_eq!(
-            bank.pay_emissions_at_once(on_limit).unwrap_err(),
-            MarginfiError::EmissionsUpdateError.into()
-        );
-
-        let mut bank = bank_of(MIN);
-        bank.pay_emissions_at_once(on_limit - 1).unwrap();
-        assert_eq!(
-            I80F48::from(bank.asset_share_value),
-            LIMIT - I80F48::ONE / MIN
-        );
-        assert_eq!(
-            bank.pay_emissions_at_once(1).unwrap_err(),
-            MarginfiError::EmissionsUpdateError.into()
-        );
-    }
-
-    /// With one unit streaming, a deposit one unit under the limit is refused: the stream would
-    /// then reach it. Two units under lands.
-    #[test]
-    fn a_deposit_is_refused_when_the_stream_would_then_reach_the_limit() {
-        let on_limit = emissions_up_to_share_value_limit();
-        let streaming_one_unit = || {
-            let mut bank = bank_of(MIN);
-            bank.emissions_stream_pending = I80F48::ONE.into();
-            bank.emissions_stream_seconds = 10;
-            bank
-        };
-        assert_eq!(
-            streaming_one_unit()
-                .pay_emissions_at_once(on_limit - 1)
-                .unwrap_err(),
-            MarginfiError::EmissionsUpdateError.into()
-        );
-
-        let mut bank = streaming_one_unit();
-        bank.pay_emissions_at_once(on_limit - 2).unwrap();
-        assert_eq!(
-            I80F48::from(bank.asset_share_value),
-            LIMIT - I80F48::from_num(2) / MIN
-        );
-    }
-
-    #[test]
-    fn a_deposit_that_does_not_move_the_share_value_records_no_growth() {
-        let mut bank = bank_of(I80F48::from_num(1u128 << 50));
-        bank.pay_emissions_at_once(1).unwrap();
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::ONE);
-        assert_eq!(growth(&bank), I80F48::ZERO);
-    }
-
-    /// A bank whose share value a socialized loss took to zero still takes the deposit. There is
-    /// no growth to measure from zero, so none is recorded.
-    #[test]
-    fn a_deposit_into_a_zero_share_value_records_no_growth() {
-        let mut bank = bank_of(MIN);
-        bank.asset_share_value = I80F48::ZERO.into();
-        bank.pay_emissions_at_once(MIN.to_num()).unwrap();
-        assert_eq!(I80F48::from(bank.asset_share_value), I80F48::ONE);
-        assert_eq!(growth(&bank), I80F48::ZERO);
-    }
-
-    /// One plus the growth must stay under I80F48's 2^79 ceiling: a deposit that doubles the share
-    /// value lands when that sum is 2^77 and reverts when it is 2^78.
-    #[test]
-    fn a_deposit_past_the_fixed_point_range_reverts() {
-        let doubled_from = |exponent: u32| {
-            let mut bank = bank_of(MIN);
-            bank.emissions_at_once_growth =
-                (I80F48::from_num(1u128 << exponent) - I80F48::ONE).into();
-            bank.pay_emissions_at_once(MIN.to_num()).map(|()| bank)
-        };
-
-        let bank = doubled_from(77).unwrap();
-        assert_eq!(growth(&bank), I80F48::from_num(1u128 << 78) - I80F48::ONE);
-        assert_eq!(
-            doubled_from(78).unwrap_err(),
-            MarginfiError::MathError.into()
-        );
     }
 }

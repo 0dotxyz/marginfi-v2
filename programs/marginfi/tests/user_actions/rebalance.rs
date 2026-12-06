@@ -1,10 +1,11 @@
 use fixed::types::I80F48;
+use fixtures::bank::Payout;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::{
     assert_custom_error,
     prelude::*,
     rebalance::{
-        drive_rate, drive_utilization, fund_lender, rebalance_move, setup, setup_live,
+        drive_rate, drive_utilization, rebalance_move, setup, setup_live,
         setup_multi_venue_fixture, spike_params, LiveParams, RebalanceFixture, DEPOSIT_NATIVE,
         DEPOSIT_USDC, DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, SPIKE_BORROW, SPIKE_COLLATERAL,
         TEST_WINDOW, VENUE_DEPOSIT_NATIVE,
@@ -125,8 +126,6 @@ async fn assert_settle_pays_the_keeper(f: &RebalanceFixture) -> anyhow::Result<(
     Ok(())
 }
 
-/// An emissions drop of 1/128 of the deposit: the share values it raises stay exact.
-const EMISSIONS_DROP_USDC: f64 = DEPOSIT_USDC / 128.0;
 /// Native USDC units an emissions stream pays over `EMISSIONS_STREAM_MAX_SECONDS`: ten a second,
 /// 31.5% a year of the deposit.
 const EMISSIONS_STREAM_NATIVE: u64 = 25_920_000;
@@ -278,56 +277,6 @@ async fn rebalance_needs_no_history_on_a_bank_no_move_touches() -> anyhow::Resul
     f.process(&ixs).await?;
 
     assert_moved_to_dst(&f).await;
-    Ok(())
-}
-
-/// Emissions paid at once into the idle native source do not hold the deposit there: the drop
-/// lands inside the window and counts for nothing, so the deposit moves to the 7.5% destination.
-#[tokio::test]
-async fn rebalance_leaves_out_a_native_sources_emissions_paid_at_once() -> anyhow::Result<()> {
-    let position = DEPOSIT_USDC + EMISSIONS_DROP_USDC;
-    let f = setup_live(LiveParams::default()).await?;
-    f.drop_emissions(&f.src_bank_f, EMISSIONS_DROP_USDC).await?;
-    f.advance_clock(TEST_WINDOW).await;
-
-    let ixs = f
-        .build_sandwich_moving(f.src_bank_f.key, f.dst_bank_f.key, &[], position)
-        .await;
-    f.process(&ixs).await?;
-
-    assert_position_moved_to_dst(&f, position).await;
-    Ok(())
-}
-
-/// An idle native destination is not worth moving into for emissions paid at once: they went to
-/// the depositors already there, so it still pays nothing.
-#[tokio::test]
-async fn rebalance_leaves_out_a_native_destinations_emissions_paid_at_once() -> anyhow::Result<()> {
-    let f = setup_live(spike_params()).await?;
-    f.drop_emissions(&f.dst_bank_f, EMISSIONS_DROP_USDC).await?;
-    f.advance_clock(TEST_WINDOW).await;
-
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    let res = f.process(&ixs).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
-    Ok(())
-}
-
-/// A keeper that lifts the destination's rate just ahead of its move and donates the deposit's size
-/// into it at once clears the spot gates but not the window: the donation counts for nothing.
-#[tokio::test]
-async fn rebalance_counts_a_donation_paid_at_once_before_the_move_for_nothing() -> anyhow::Result<()>
-{
-    let f = setup_live(spike_params()).await?;
-
-    f.advance_clock(TEST_WINDOW).await;
-    drive_rate(&f.test_f, &f.dst_bank_f, SPIKE_BORROW, SPIKE_COLLATERAL).await?;
-    f.drop_emissions(&f.dst_bank_f, DEPOSIT_USDC).await?;
-    f.advance_clock(600).await;
-
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    let res = f.process(&ixs).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
     Ok(())
 }
 
@@ -658,24 +607,27 @@ async fn rebalance_settle_counts_a_native_destinations_target() -> anyhow::Resul
 
 /// While a bank pays a stream or a target the move would earn more from, passing over it is
 /// rejected. Emptied, it has them paused and counts for nothing: the move goes past, not into it.
-#[test_case(false; "a stream")]
-#[test_case(true; "a target")]
+#[test_case(Payout::Streamed; "a stream")]
+#[test_case(Payout::Targeted; "a target")]
 #[tokio::test]
 async fn rebalance_counts_a_banks_emissions_only_while_it_pays_them(
-    targeted: bool,
+    payout: Payout,
 ) -> anyhow::Result<()> {
     let f = setup_live(LiveParams::default()).await?;
     let (other, lender, lender_usdc) = f.add_bank_with_its_lender().await?;
-    if targeted {
-        f.target_emissions(&other, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
-            .await?;
-    } else {
-        f.stream_emissions(
-            &other,
-            EMISSIONS_STREAM_NATIVE,
-            EMISSIONS_STREAM_MAX_SECONDS,
-        )
-        .await?;
+    match payout {
+        Payout::Streamed => {
+            f.stream_emissions(
+                &other,
+                EMISSIONS_STREAM_NATIVE,
+                EMISSIONS_STREAM_MAX_SECONDS,
+            )
+            .await?
+        }
+        Payout::Targeted => {
+            f.target_emissions(&other, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+                .await?
+        }
     }
     f.advance_clock(TEST_WINDOW).await;
 
@@ -773,10 +725,8 @@ async fn rebalance_enforces_cooldown() -> anyhow::Result<()> {
 /// The keeper tip is escrowed at `end_rebalance` and paid at settlement only when the destination
 /// realized more yield than the source over the window. Here the idle source (rate 0) is out-yielded
 /// by the borrow-carrying destination, so the escrow is paid to the keeper (the pool is not refunded).
-#[test_case(false; "no donation")]
-#[test_case(true; "a donation paid at once into the source")]
 #[tokio::test]
-async fn rebalance_settle_pays_keeper_on_realized_yield(donation: bool) -> anyhow::Result<()> {
+async fn rebalance_settle_pays_keeper_on_realized_yield() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let tip = 200_000u64;
     f.set_keeper_tip(tip).await?;
@@ -794,11 +744,6 @@ async fn rebalance_settle_pays_keeper_on_realized_yield(donation: bool) -> anyho
         pending_tip,
         "escrow out of the pool equals the record's pending tip"
     );
-    if donation {
-        // The move emptied the source, and emissions need depositors to pay.
-        fund_lender(&f.test_f, &f.src_bank_f).await?;
-        f.drop_emissions(&f.src_bank_f, DEPOSIT_USDC).await?;
-    }
 
     f.advance_clock(601).await; // settle delay = clamp(0, 600, 3600) = 600
     let record_lamports = f.lamports_of(f.record_pda).await;
@@ -830,10 +775,8 @@ async fn rebalance_settle_pays_keeper_on_realized_yield(donation: bool) -> anyho
 /// When the move did not realize its promised improvement (here the source is driven to out-yield the
 /// destination over the window, standing in for a manipulated advantage that did not hold), settlement
 /// refunds the escrowed tip to the fee pool instead of paying the keeper.
-#[test_case(false; "no donation")]
-#[test_case(true; "a donation paid at once into the destination")]
 #[tokio::test]
-async fn rebalance_settle_refunds_pool_when_not_realized(donation: bool) -> anyhow::Result<()> {
+async fn rebalance_settle_refunds_pool_when_not_realized() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let tip = 200_000u64;
     f.set_keeper_tip(tip).await?;
@@ -857,9 +800,6 @@ async fn rebalance_settle_refunds_pool_when_not_realized(donation: bool) -> anyh
         .set_pyth_oracle_timestamp(PYTH_SOL_FEED, BASE_TS)
         .await;
     drive_utilization(&f.test_f, &f.src_bank_f, 900.0, 300.0).await?;
-    if donation {
-        f.drop_emissions(&f.dst_bank_f, DEPOSIT_USDC).await?;
-    }
 
     f.advance_clock(601).await;
     let record_lamports = f.lamports_of(f.record_pda).await;

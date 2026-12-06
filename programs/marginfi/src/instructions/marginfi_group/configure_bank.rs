@@ -222,35 +222,6 @@ pub struct LendingPoolConfigureBankGov<'info> {
     pub instruction_sysvar: UncheckedAccount<'info>,
 }
 
-/// Permissionlessly deposit same-mint emissions directly into the bank liquidity vault,
-/// increasing depositor value through asset share value, all at once.
-pub fn lending_pool_emissions_deposit(
-    ctx: Context<LendingPoolEmissionsDeposit>,
-    amount: u64,
-) -> MarginfiResult {
-    if amount == 0 {
-        return Ok(());
-    }
-
-    let clock = Clock::get()?;
-    let mut bank = ctx.accounts.bank.load_mut()?;
-    let group = ctx.accounts.group.load()?;
-
-    ctx.accounts
-        .receive_emissions(&mut bank, &group, amount, &clock)?;
-
-    bank.pay_emissions_at_once(amount)?;
-
-    bank.update_bank_cache(&group)?;
-
-    msg!(
-        "Deposited {} same-bank emissions into liquidity vault",
-        amount
-    );
-
-    Ok(())
-}
-
 /// Permissionlessly deposit same-mint emissions into the bank liquidity vault. They are added to
 /// asset share value only as accrual pays them out over the next `seconds`.
 pub fn lending_pool_emissions_deposit_streamed(

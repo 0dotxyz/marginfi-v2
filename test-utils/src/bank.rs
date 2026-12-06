@@ -25,6 +25,13 @@ use solana_program_test::ProgramTestContext;
 use solana_sdk::{signature::Keypair, signer::Signer, transaction::Transaction};
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
+/// How a test pays same-bank emissions: streamed, or at the bank's emissions target APR.
+#[derive(Clone, Copy)]
+pub enum Payout {
+    Streamed,
+    Targeted,
+}
+
 #[derive(Clone)]
 pub struct BankFixture {
     ctx: Rc<RefCell<ProgramTestContext>>,
@@ -183,27 +190,6 @@ impl BankFixture {
         Ok(())
     }
 
-    pub async fn try_emissions_deposit(
-        &self,
-        amount: u64,
-        funding_account: Pubkey,
-    ) -> Result<(), BanksClientError> {
-        let bank = self.load().await;
-        self.try_emissions_deposit_with_mint(amount, funding_account, bank.mint)
-            .await
-    }
-
-    pub async fn try_emissions_deposit_with_mint(
-        &self,
-        amount: u64,
-        funding_account: Pubkey,
-        mint: Pubkey,
-    ) -> Result<(), BanksClientError> {
-        let data = marginfi::instruction::LendingPoolEmissionsDeposit { amount }.data();
-        self.try_emissions_deposit_ix(data, funding_account, mint)
-            .await
-    }
-
     pub async fn try_emissions_deposit_streamed(
         &self,
         amount: u64,
@@ -211,9 +197,20 @@ impl BankFixture {
         funding_account: Pubkey,
     ) -> Result<(), BanksClientError> {
         let bank = self.load().await;
+        self.try_emissions_deposit_streamed_with_mint(amount, seconds, funding_account, bank.mint)
+            .await
+    }
+
+    pub async fn try_emissions_deposit_streamed_with_mint(
+        &self,
+        amount: u64,
+        seconds: u64,
+        funding_account: Pubkey,
+        mint: Pubkey,
+    ) -> Result<(), BanksClientError> {
         let data =
             marginfi::instruction::LendingPoolEmissionsDepositStreamed { amount, seconds }.data();
-        self.try_emissions_deposit_ix(data, funding_account, bank.mint)
+        self.try_emissions_deposit_ix(data, funding_account, mint)
             .await
     }
 
@@ -284,12 +281,16 @@ impl BankFixture {
         if signer.pubkey() != payer.pubkey() {
             signers.push(signer);
         }
-        let tx = Transaction::new_signed_with_payer(
-            &[ix],
-            Some(&payer.pubkey()),
-            &signers,
-            latest_blockhash(&self.ctx).await,
-        );
+        // Setting the same APR or funder again builds a byte-identical message; a forced-fresh
+        // blockhash keeps its signature distinct.
+        let blockhash = self
+            .ctx
+            .borrow_mut()
+            .get_new_latest_blockhash()
+            .await
+            .unwrap();
+        let tx =
+            Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &signers, blockhash);
 
         self.ctx
             .borrow_mut()

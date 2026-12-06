@@ -40,7 +40,6 @@ import { deriveLiquidityVault } from "../../utils/pdas";
 import {
   configureBank,
   configureBankOracle,
-  lendingPoolEmissionsDeposit,
   lendingPoolEmissionsDepositStreamed,
   lendingPoolSetEmissionsTargetApr,
   lendingPoolSetEmissionsTargetFunder,
@@ -61,7 +60,6 @@ import {
   ORACLE_SETUP_PYTH_PUSH,
   u32_MAX,
 } from "../../utils/types";
-import { wrappedI80F48toBigNumber } from "@mrgnlabs/mrgn-common";
 import { BankrunProvider } from "../../utils/litesvm";
 import { createMintBankrun } from "../../utils/mocks";
 import {
@@ -74,36 +72,6 @@ import { accountInit } from "../../utils/user-instructions";
 import { dummyIx } from "../../utils/bankrunConnection";
 import { nativeToI80Scaled, toI80Scaled } from "../../utils/bn-utils";
 import { nameEmissionsTargetFunder } from "../../utils/emissions-target";
-
-function assertSameBankDeposit(
-  sharesBefore: { value: number[] },
-  sharesAfter: { value: number[] },
-  shareValueBefore: { value: number[] },
-  shareValueAfter: { value: number[] },
-  liquidityVaultBefore: number,
-  liquidityVaultAfter: number,
-  emissionsDepositAmount: number
-) {
-  const beforeVal = wrappedI80F48toBigNumber(shareValueBefore).toNumber();
-  const totalDeposited =
-    wrappedI80F48toBigNumber(sharesBefore).toNumber() * beforeVal;
-  assert.equal(
-    wrappedI80F48toBigNumber(sharesAfter).toString(),
-    wrappedI80F48toBigNumber(sharesBefore).toString(),
-    "total asset shares should be unchanged"
-  );
-  // Should be roughly equal. If at all interest accrual happens, time barely passes between
-  // this and the last one.
-  assert.approximately(
-    wrappedI80F48toBigNumber(shareValueAfter).toNumber(),
-    beforeVal * (1 + emissionsDepositAmount / totalDeposited),
-    beforeVal * 10 ** -10
-  );
-  assert.equal(
-    liquidityVaultAfter - liquidityVaultBefore,
-    emissionsDepositAmount
-  );
-}
 
 describe("Same-bank deposit", () => {
   let program: Program<Marginfi>;
@@ -129,74 +97,6 @@ describe("Same-bank deposit", () => {
   after(async () => {
     await setBankState(operationalState);
     await setEmissionsDirect(provider, bankKeypairA.publicKey, emissionsMint);
-  });
-
-  it("deposit same-mint emissions updates share value", async () => {
-    // Mint 50 Token A to ATA owned by the bankrun payer
-    const depositorAmount = 50;
-    const fundingAta = getAssociatedTokenAddressSync(
-      ecosystem.tokenAMint.publicKey,
-      depositor
-    );
-
-    let fundTx = new Transaction();
-    fundTx.add(
-      createMintToInstruction(
-        ecosystem.tokenAMint.publicKey,
-        fundingAta,
-        depositor,
-        BigInt(depositorAmount * 10 ** ecosystem.tokenADecimals)
-      )
-    );
-    await provider.sendAndConfirm(fundTx);
-
-    // Snapshot bank and liquidity vault
-    const bankBefore = await program.account.bank.fetch(bankKeypairA.publicKey);
-    const [sharesBefore, shareValueBefore] = [
-      bankBefore.totalAssetShares,
-      bankBefore.assetShareValue,
-    ];
-    const [liquidityVault] = deriveLiquidityVault(
-      program.programId,
-      bankKeypairA.publicKey
-    );
-    const liquidityVaultBefore = await getTokenBalance(
-      provider,
-      liquidityVault
-    );
-
-    // Emissions deposit of 50 Token A from bankrun payer into liquidity vault
-    const emissionsDepositAmount =
-      depositorAmount * 10 ** ecosystem.tokenADecimals;
-    const ix = await lendingPoolEmissionsDeposit(program, {
-      bank: bankKeypairA.publicKey,
-      mint: bankBefore.mint,
-      fundingAccount: fundingAta,
-      depositor: depositor,
-      liquidityVault: liquidityVault,
-      amount: new BN(emissionsDepositAmount),
-    });
-    let tx = new Transaction().add(ix);
-    await provider.sendAndConfirm(tx);
-
-    // Fetch after state
-    const bankAfter = await program.account.bank.fetch(bankKeypairA.publicKey);
-    const [sharesAfter, shareValueAfter] = [
-      bankAfter.totalAssetShares,
-      bankAfter.assetShareValue,
-    ];
-
-    const liquidityVaultAfter = await getTokenBalance(provider, liquidityVault);
-
-    assertSameBankDeposit(
-      sharesBefore,
-      sharesAfter,
-      shareValueBefore,
-      shareValueAfter,
-      liquidityVaultBefore,
-      liquidityVaultAfter,
-      emissionsDepositAmount
-    );
   });
 
   const setBankState = async (
@@ -255,7 +155,7 @@ describe("Same-bank deposit", () => {
     await setBankState({ paused: undefined });
     const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
 
-    const ix = await lendingPoolEmissionsDeposit(program, {
+    const ix = await lendingPoolEmissionsDepositStreamed(program, {
       bank: bankKeypairA.publicKey,
       mint: bank.mint,
       fundingAccount: getAssociatedTokenAddressSync(
@@ -265,6 +165,7 @@ describe("Same-bank deposit", () => {
       depositor,
       liquidityVault: bank.liquidityVault,
       amount: new BN(2),
+      seconds: new BN(EMISSIONS_STREAM_MIN_SECONDS),
     });
 
     await expectFailedTxWithError(
@@ -285,7 +186,7 @@ describe("Same-bank deposit", () => {
     await setBankState({ reduceOnly: undefined });
     const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
 
-    const ix = await lendingPoolEmissionsDeposit(program, {
+    const ix = await lendingPoolEmissionsDepositStreamed(program, {
       bank: bankKeypairA.publicKey,
       mint: bank.mint,
       fundingAccount: getAssociatedTokenAddressSync(
@@ -295,6 +196,7 @@ describe("Same-bank deposit", () => {
       depositor,
       liquidityVault: bank.liquidityVault,
       amount: new BN(3),
+      seconds: new BN(EMISSIONS_STREAM_MIN_SECONDS),
     });
     await expectFailedTxWithError(
       async () => {
@@ -328,7 +230,10 @@ describe("Same-bank deposit", () => {
     const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
 
     const ix = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(4))
+      .lendingPoolEmissionsDepositStreamed(
+        new BN(4),
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
       .accountsStrict({
         group: marginfiGroup.publicKey,
         bank: bankKeypairA.publicKey,
@@ -357,62 +262,15 @@ describe("Same-bank deposit", () => {
     );
   });
 
-  it("emissions deposit succeeds even if legacy emissions_mint differs", async () => {
-    await setBankState({ operational: undefined });
-    const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
-    const legacyEmissionsMint = Keypair.generate().publicKey;
-    const previousEmissionsMint = await setEmissionsDirect(
-      provider,
-      bankKeypairA.publicKey,
-      legacyEmissionsMint
-    );
-
-    try {
-      const fundingAccount = getAssociatedTokenAddressSync(
-        ecosystem.tokenAMint.publicKey,
-        depositor
-      );
-      const amount = new BN(5);
-      await provider.sendAndConfirm(
-        new Transaction().add(
-          createMintToInstruction(
-            ecosystem.tokenAMint.publicKey,
-            fundingAccount,
-            depositor,
-            BigInt(amount.toNumber())
-          )
-        )
-      );
-
-      const ix = await lendingPoolEmissionsDeposit(program, {
-        bank: bankKeypairA.publicKey,
-        mint: bank.mint,
-        fundingAccount,
-        depositor,
-        liquidityVault: bank.liquidityVault,
-        amount,
-      });
-      await provider.sendAndConfirm(
-        new Transaction().add(
-          ix,
-          dummyIx(provider.wallet.publicKey, users[0].wallet.publicKey)
-        )
-      );
-    } finally {
-      await setEmissionsDirect(
-        provider,
-        bankKeypairA.publicKey,
-        previousEmissionsMint
-      );
-    }
-  });
-
   it("emissions deposit fails with wrong liquidity vault", async () => {
     await setBankState({ operational: undefined });
     const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
 
     const ix = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(6))
+      .lendingPoolEmissionsDepositStreamed(
+        new BN(6),
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
       .accountsStrict({
         group: marginfiGroup.publicKey,
         bank: bankKeypairA.publicKey,
@@ -441,13 +299,14 @@ describe("Same-bank deposit", () => {
   it("emissions deposit fails when protocol is paused", async () => {
     await setBankState({ operational: undefined });
     const bank = await program.account.bank.fetch(bankKeypairA.publicKey);
-    const ix = await lendingPoolEmissionsDeposit(program, {
+    const ix = await lendingPoolEmissionsDepositStreamed(program, {
       bank: bankKeypairA.publicKey,
       mint: bank.mint,
       fundingAccount: bank.feeVault,
       depositor,
       liquidityVault: bank.liquidityVault,
       amount: new BN(7),
+      seconds: new BN(EMISSIONS_STREAM_MIN_SECONDS),
     });
 
     await setProtocolPaused(true);
@@ -628,7 +487,7 @@ describe("Same-bank deposit - T22", () => {
     depositor = bankrunContext.payer.publicKey;
   });
 
-  it("emissions deposit succeeds with inactive T22 extensions (fee=0, hook=null)", async () => {
+  it("streamed emissions deposit with inactive T22 extensions (fee=0, hook=null) waits to be paid out", async () => {
     await createT22MintWithExtensions(t22Mint, T22_DECIMALS, {
       transferFee: { feeBasisPoints: 0, maxFee: BigInt(0) },
       transferHook: { hookProgramId: PublicKey.default },
@@ -683,7 +542,7 @@ describe("Same-bank deposit - T22", () => {
           t22Mint.publicKey,
           ata,
           depositor,
-          BigInt(200 * 10 ** T22_DECIMALS),
+          BigInt(150 * 10 ** T22_DECIMALS),
           [],
           TOKEN_2022_PROGRAM_ID
         )
@@ -724,55 +583,6 @@ describe("Same-bank deposit - T22", () => {
       t22Mint.publicKey
     );
 
-    const bankKey = t22BankKeypair.publicKey;
-    const bankBefore = await program.account.bank.fetch(bankKey);
-
-    const [sharesBefore, shareValueBefore] = [
-      bankBefore.totalAssetShares,
-      bankBefore.assetShareValue,
-    ];
-
-    const [liquidityVault] = deriveLiquidityVault(program.programId, bankKey);
-    const liquidityVaultBefore = await getTokenBalance(
-      provider,
-      liquidityVault
-    );
-
-    const depositorAmount = 50;
-    const emissionsDepositAmount = depositorAmount * 10 ** T22_DECIMALS;
-
-    const emissionsIx = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(emissionsDepositAmount))
-      .accounts({
-        bank: bankKey,
-        depositor: depositor,
-        emissionsFundingAccount: ata,
-        tokenProgram: TOKEN_2022_PROGRAM_ID,
-      })
-      .instruction();
-
-    await provider.sendAndConfirm(new Transaction().add(emissionsIx));
-
-    // Fetch after state
-    const bankAfter = await program.account.bank.fetch(bankKey);
-    const [sharesAfter, shareValueAfter] = [
-      bankAfter.totalAssetShares,
-      bankAfter.assetShareValue,
-    ];
-    const liquidityVaultAfter = await getTokenBalance(provider, liquidityVault);
-
-    assertSameBankDeposit(
-      sharesBefore,
-      sharesAfter,
-      shareValueBefore,
-      shareValueAfter,
-      liquidityVaultBefore,
-      liquidityVaultAfter,
-      emissionsDepositAmount
-    );
-  });
-
-  it("streamed emissions deposit waits to be paid out", async () => {
     const bankKey = t22BankKeypair.publicKey;
     const [liquidityVault] = deriveLiquidityVault(program.programId, bankKey);
     const bankBefore = await program.account.bank.fetch(bankKey);
@@ -816,6 +626,45 @@ describe("Same-bank deposit - T22", () => {
       bankAfter.emissionsStreamSeconds,
       EMISSIONS_STREAM_MIN_SECONDS
     );
+  });
+
+  it("emissions deposit succeeds even if legacy emissions_mint differs", async () => {
+    const bankKey = t22BankKeypair.publicKey;
+    const previousEmissionsMint = await setEmissionsDirect(
+      provider,
+      bankKey,
+      Keypair.generate().publicKey
+    );
+
+    try {
+      const amount = new BN(5);
+      await provider.sendAndConfirm(
+        new Transaction().add(
+          createMintToInstruction(
+            t22Mint.publicKey,
+            t22FundingAccount(),
+            depositor,
+            BigInt(amount.toNumber()),
+            [],
+            TOKEN_2022_PROGRAM_ID
+          ),
+          await program.methods
+            .lendingPoolEmissionsDepositStreamed(
+              amount,
+              new BN(EMISSIONS_STREAM_MIN_SECONDS)
+            )
+            .accounts({
+              bank: bankKey,
+              depositor,
+              emissionsFundingAccount: t22FundingAccount(),
+              tokenProgram: TOKEN_2022_PROGRAM_ID,
+            })
+            .instruction()
+        )
+      );
+    } finally {
+      await setEmissionsDirect(provider, bankKey, previousEmissionsMint);
+    }
   });
 
   it("targeted emissions deposit fails while the bank has no target APR", async () => {
@@ -944,7 +793,10 @@ describe("Same-bank deposit - T22", () => {
     await setEmissionsDirect(provider, feeBank.publicKey, feeMint.publicKey);
 
     const ix = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(8))
+      .lendingPoolEmissionsDepositStreamed(
+        new BN(8),
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
       .accounts({
         bank: feeBank.publicKey,
         depositor,
@@ -977,7 +829,10 @@ describe("Same-bank deposit - T22", () => {
     await setEmissionsDirect(provider, hookBank.publicKey, hookMint.publicKey);
 
     const ix = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(9))
+      .lendingPoolEmissionsDepositStreamed(
+        new BN(9),
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
       .accounts({
         bank: hookBank.publicKey,
         depositor,
@@ -1033,7 +888,10 @@ describe("Same-bank deposit - T22", () => {
     );
 
     const ix = await program.methods
-      .lendingPoolEmissionsDeposit(new BN(10))
+      .lendingPoolEmissionsDepositStreamed(
+        new BN(10),
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
       .accounts({
         bank: emptyBank.publicKey,
         depositor,

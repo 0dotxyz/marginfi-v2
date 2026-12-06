@@ -40,10 +40,8 @@ Emissions in a bank's own token can also be paid on-chain, with no airdrop. The 
 into the bank's liquidity vault and raise the value of every lender's deposit, the way interest
 does. Lenders claim nothing: the tokens are part of what they withdraw.
 
-Anyone can make such a deposit into a native bank, in one of three ways:
+Anyone can make such a deposit into a native bank, in one of two ways:
 
-- **At once** (`lending_pool_emissions_deposit`): the whole amount is shared pro-rata by the
-  lenders in the bank at that moment.
 - **Streamed** (`lending_pool_emissions_deposit_streamed`): the amount is paid evenly over a period
   the depositor picks, from 1 to 30 days. Each second's part is shared pro-rata by the lenders in
   the bank during that second. A deposit into a running stream joins it: the time left becomes the
@@ -75,9 +73,6 @@ is left of the budget stays in the bank until a new funder sets a rate.
 
 Interest triggers and rebalance orders measure a bank's yield from the growth of its share value
 over a window. Streamed and targeted emissions are part of that growth and count as they are paid.
-Emissions paid at once are left out: one payment says nothing about the rate ahead. A bank that
-pays lenders only through at-once deposits reads as paying its lending rate alone, so an issuer
-that wants its yield to count should stream it or pay it at a target.
 
 A rebalance order also prices each bank it could move into, by what the bank is paying at that
 moment:

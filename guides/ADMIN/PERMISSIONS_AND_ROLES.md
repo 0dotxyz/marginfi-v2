@@ -299,8 +299,9 @@ Some instructions can be called by anyone:
   liquidation of an unhealthy account.
 - **`HandleBankruptcy`** - Only permissionless if the bank has the
   `PERMISSIONLESS_BAD_DEBT_SETTLEMENT` flag set.
-- **`LendingPoolEmissionsDeposit`** - Anyone can deposit emissions in a native bank's own token:
-  paid at once, streamed over 1 to 30 days, or added to the budget of the bank's emissions target.
+- **`LendingPoolEmissionsDepositStreamed`** and **`LendingPoolEmissionsDepositTargeted`** - Anyone
+  can deposit emissions in a native bank's own token: streamed over 1 to 30 days, or added to the
+  budget of the bank's emissions target.
 - **Interest accrual** - Happens automatically when any user interacts with a bank.
 
 ## Special Account States
@@ -345,7 +346,7 @@ For more details see the [Receivership Liquidation Guide](../RISK_AND_LIQUIDATOR
 | Settle deleverage withdraw batches | `delegate_flow_admin` |
 | Name a bank's emissions target funder | `delegate_emissions_admin` |
 | Set a bank's emissions target APR | The bank's `emissions_target_funder` |
-| Deposit same-bank emissions (at once, streamed or targeted) | Anyone |
+| Deposit same-bank emissions (streamed or targeted) | Anyone |
 | Configure e-mode / same-asset e-mode | `governance_admin` |
 | Configure variable-borrow premiums | `admin` |
 | Clear a tripped circuit breaker | `admin` or `risk_admin` |

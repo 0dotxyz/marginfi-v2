@@ -62,12 +62,6 @@ Set `min_negative_apr` to that yield. With a 5% staking yield, a setting of 5% f
 once the loss measured here is deeper than what the token earns. Native staked collateral is the
 exception: its pool value is part of the measurement.
 
-Emissions paid through the bank count when they are streamed or paid at a target APR, as lenders
-receive them. Emissions deposited at once are left out: one payment says nothing about the rate
-ahead. A bank that pays 1% interest and another 8% through weekly at-once deposits reads as 1%
-here. Treat that yield like a token's own and set `min_negative_apr` to it. See the
-[Emissions Guide](EMISSIONS.md).
-
 These settings are yours to choose. Together they decide how much it takes to trigger an exit and
 what one can cost. A longer `window_seconds` and a higher `min_negative_apr` ask for more before the
 Order fires. `exit_budget_seconds` and `max_slippage` cap what a Keeper may spend.
@@ -92,8 +86,7 @@ Three things follow.
 - **The history is the bank's, not the Order's.** It is shared by every Order on the bank. A Keeper
   cannot shorten your window, reset it, or pick a flattering starting point.
 - **The measurement is exact.** It reads accrued share value, not a rate at an instant. Whatever the
-  bank actually charged or paid over the window is what the Order sees, apart from emissions
-  deposited at once.
+  bank actually charged or paid over the window is what the Order sees.
 
 If a bank has been quiet for longer than your window, the nearest older reading is used, so the
 measured span can be longer than you asked for, never shorter.

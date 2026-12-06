@@ -147,46 +147,6 @@ async fn an_index_past_the_reading_range_is_skipped_without_blocking_pricing() -
     Ok(())
 }
 
-/// An emissions deposit paid at once stays out of a native bank's readings. A drop of a quarter of
-/// the supply lifts the share value to 1.25 while every reading after it stays at 1.
-#[tokio::test]
-async fn an_emissions_deposit_paid_at_once_stays_out_of_the_readings() -> anyhow::Result<()> {
-    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let usdc = test_f.get_bank(&BankMint::Usdc);
-    let group = &test_f.marginfi_group;
-    pin_clock(&test_f, BASE_TS).await;
-
-    let depositor = test_f.create_marginfi_account().await;
-    let depositor_usdc = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to(3_456.0)
-        .await;
-    depositor
-        .try_bank_deposit(depositor_usdc.key, usdc, 3_456.0, None)
-        .await?;
-    let funding = test_f
-        .usdc_mint
-        .create_token_account_and_mint_to(864.0)
-        .await;
-    usdc.try_emissions_deposit(864_000_000, funding.key).await?;
-
-    for now in [BASE_TS, BASE_TS + BANK_RATE_READING_SPACING_SECONDS] {
-        pin_clock(&test_f, now).await;
-        group.try_pulse_bank_price_cache(usdc).await?;
-        assert_eq!(
-            *usdc.load().await.newest_rate_reading().unwrap(),
-            RateReading::new(I80F48::ONE, I80F48::ONE, now).unwrap()
-        );
-    }
-    let bank = usdc.load().await;
-    assert_eq!(I80F48::from(bank.asset_share_value), I80F48::from_num(1.25));
-    assert_eq!(
-        I80F48::from(bank.emissions_at_once_growth),
-        I80F48::from_num(0.25)
-    );
-    Ok(())
-}
-
 /// A native bank's readings take in streamed emissions as they are paid: 864 USDC streamed over ten
 /// days into 3_456 USDC of supply lifts the share value by an eighth every five days, then stops.
 #[tokio::test]
