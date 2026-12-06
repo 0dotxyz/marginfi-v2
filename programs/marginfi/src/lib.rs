@@ -629,10 +629,10 @@ pub mod marginfi {
         marginfi_account::lending_account_transfer_liability_position(ctx, transfer_amount)
     }
 
-    /// (source authority) Move part of a deposit into an escrow for `receiver_authority` to accept.
-    /// The source must hold no debts. Each memo has its own escrow. The fee payer pays its rent and
-    /// gets it back when the escrow closes. Each send restarts the expiry. Asking for more than the
-    /// deposit moves all of it. The amount moved must be worth at least
+    /// (source authority) Move part of a deposit into a new escrow for `receiver_authority` to
+    /// accept. The source must hold no debts. Fails while an escrow with the same bank, receiver
+    /// and memo is open. The fee payer pays its rent and gets it back when the escrow closes.
+    /// Asking for more than the deposit moves all of it. The amount moved must be worth at least
     /// `position_transfer_min_value_usd_cents` in the fee state.
     pub fn lending_account_escrow_position<'info>(
         ctx: Context<'info, LendingAccountEscrowPosition<'info>>,

@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves up to `amount` of the source's deposit in `bank` into an escrow for `receiver_authority`,
-/// checked only at accept. Remaining accounts: the bank and its oracles.
+/// Moves up to `amount` of the source's deposit in `bank` into a new escrow for
+/// `receiver_authority`, checked only at accept. Remaining accounts: the bank and its oracles.
 pub fn lending_account_escrow_position<'info>(
     ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
     amount: u64,
@@ -43,23 +43,17 @@ pub fn lending_account_escrow_position<'info>(
     let clock = Clock::get()?;
     let bank_key = ctx.accounts.bank.key();
     let mut source_account = ctx.accounts.source_marginfi_account.load_mut()?;
-    // `load_init` succeeds only on the first send, before Anchor writes the discriminator.
-    let mut escrow = match ctx.accounts.position_escrow.load_init() {
-        Ok(mut escrow) => {
-            escrow.initialize(
-                bank_key,
-                ctx.accounts.source_marginfi_account.key(),
-                receiver_account,
-                receiver_authority,
-                memo,
-                ctx.accounts.fee_payer.key(),
-                ctx.bumps.position_escrow,
-            );
-            source_account.increment_active_position_escrows()?;
-            escrow
-        }
-        Err(_) => ctx.accounts.position_escrow.load_mut()?,
-    };
+    let mut escrow = ctx.accounts.position_escrow.load_init()?;
+    escrow.initialize(
+        bank_key,
+        ctx.accounts.source_marginfi_account.key(),
+        receiver_account,
+        receiver_authority,
+        memo,
+        ctx.accounts.fee_payer.key(),
+        ctx.bumps.position_escrow,
+    );
+    source_account.increment_active_position_escrows()?;
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
@@ -104,10 +98,7 @@ pub fn lending_account_escrow_position<'info>(
     BankAccountWrapper::find(&bank_key, &mut bank, &mut source_account.lending_account)?
         .transfer_shares(BalanceSide::Assets, -share_amount)?;
     bank.change_escrowed_asset_shares(share_amount)?;
-    let escrow_shares = I80F48::from(escrow.asset_shares)
-        .checked_add(share_amount)
-        .ok_or_else(math_error!())?;
-    escrow.asset_shares = escrow_shares.into();
+    escrow.asset_shares = share_amount.into();
     escrow.expires_at = clock
         .unix_timestamp
         .checked_add(POSITION_ESCROW_EXPIRY_SECONDS)
@@ -136,7 +127,6 @@ pub fn lending_account_escrow_position<'info>(
         mint: bank.mint,
         amount: amount.checked_to_num().ok_or_else(math_error!())?,
         share_amount: share_amount.into(),
-        escrow_shares: escrow_shares.into(),
         expires_at: escrow.expires_at,
         protocol_fee_lamports: position_transfer_fee,
     });
@@ -282,7 +272,7 @@ pub struct LendingAccountEscrowPosition<'info> {
     pub source_marginfi_account: AccountLoader<'info, MarginfiAccount>,
 
     #[account(
-        init_if_needed,
+        init,
         payer = fee_payer,
         seeds = [
             POSITION_ESCROW_SEED.as_bytes(),

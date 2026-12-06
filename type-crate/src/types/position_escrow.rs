@@ -24,8 +24,7 @@ pub struct PositionEscrow {
     pub bank: Pubkey,
     /// The sending account. Returned shares go back here.
     pub source_account: Pubkey,
-    /// The account the opening send named as the one the shares are for. Kept for accounting, not
-    /// checked.
+    /// The account the send named as the one the shares are for. Kept for accounting, not checked.
     pub receiver_account: Pubkey,
     /// Accepts into any of its accounts, or declines.
     pub receiver_authority: Pubkey,

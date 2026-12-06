@@ -285,8 +285,6 @@ pub struct LendingAccountEscrowPositionEvent {
     pub mint: Pubkey,
     pub amount: u64,
     pub share_amount: WrappedI80F48,
-    /// Shares the escrow holds after this send.
-    pub escrow_shares: WrappedI80F48,
     pub expires_at: i64,
     pub protocol_fee_lamports: u32,
 }

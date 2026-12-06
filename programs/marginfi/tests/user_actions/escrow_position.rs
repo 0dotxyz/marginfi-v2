@@ -10,7 +10,7 @@ use fixtures::transfer_position::{
     user_with_usdc_deposit, USDC_AROUND_MINIMUM,
 };
 use fixtures::utils::find_position_escrow_pda;
-use fixtures::{assert_custom_error, prelude::*};
+use fixtures::{assert_anchor_error, assert_custom_error, prelude::*};
 use marginfi::constants::POSITION_ESCROW_EXPIRY_SECONDS;
 use marginfi::prelude::*;
 use marginfi_type_crate::types::{
@@ -20,6 +20,7 @@ use marginfi_type_crate::types::{
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
 use solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer};
+use solana_system_interface::error::SystemError;
 
 /// Escrowed shares leave the source but stay in the bank's totals, where the bank also counts them
 /// as escrowed, and the receiver accepts them into an account of its choice.
@@ -89,7 +90,8 @@ async fn position_escrow_reaches_a_wallet_with_no_account() -> anyhow::Result<()
     Ok(())
 }
 
-/// Each memo opens its own escrow, and a repeat memo adds to the escrow it opened.
+/// Each memo opens its own escrow. A repeat memo fails while its escrow is open, and opens a new
+/// escrow once that one closes.
 #[tokio::test]
 async fn position_escrow_opens_one_escrow_per_memo() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -97,7 +99,7 @@ async fn position_escrow_opens_one_escrow_per_memo() -> anyhow::Result<()> {
     let source = usdc_depositor(&test_f).await;
     let (receiver_key, receiver) = empty_receiver(&test_f).await;
     let payer = test_f.payer_keypair();
-    for (memo, ui) in [([1; 16], 100.0), ([2; 16], 30.0), ([1; 16], 50.0)] {
+    for (memo, ui) in [([1; 16], 100.0), ([2; 16], 30.0)] {
         source
             .try_escrow_position_with_memo(
                 receiver_key.pubkey(),
@@ -109,14 +111,50 @@ async fn position_escrow_opens_one_escrow_per_memo() -> anyhow::Result<()> {
             )
             .await?;
     }
+    let res = source
+        .try_escrow_position_with_memo(
+            receiver_key.pubkey(),
+            receiver.key,
+            usdc_bank_f,
+            50.0,
+            [1; 16],
+            &payer,
+        )
+        .await;
+    assert_anchor_error!(res.unwrap_err(), SystemError::AccountAlreadyInUse);
 
-    for (memo, ui) in [([1; 16], 150), ([2; 16], 30)] {
+    for (memo, ui) in [([1; 16], 100), ([2; 16], 30)] {
         let escrow =
             find_position_escrow_pda(&usdc_bank_f.key, &receiver_key.pubkey(), &source.key, &memo)
                 .0;
         let escrow_account = test_f.load_and_deserialize::<PositionEscrow>(&escrow).await;
         assert_eq!(I80F48::from(escrow_account.asset_shares), usdc_shares(ui));
     }
+    assert_eq!(source.load().await.active_position_escrows, 2);
+    assert_eq!(asset_shares(&source, usdc_bank_f).await, usdc_shares(370));
+
+    let escrow = find_position_escrow_pda(
+        &usdc_bank_f.key,
+        &receiver_key.pubkey(),
+        &source.key,
+        &[1; 16],
+    )
+    .0;
+    receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    source
+        .try_escrow_position_with_memo(
+            receiver_key.pubkey(),
+            receiver.key,
+            usdc_bank_f,
+            40.0,
+            [1; 16],
+            &payer,
+        )
+        .await?;
+    let escrow_account = test_f.load_and_deserialize::<PositionEscrow>(&escrow).await;
+    assert_eq!(I80F48::from(escrow_account.asset_shares), usdc_shares(40));
     assert_eq!(source.load().await.active_position_escrows, 2);
     Ok(())
 }
@@ -223,30 +261,6 @@ async fn position_escrow_returns_to_the_source_after_expiry() -> anyhow::Result<
         .await?;
     assert_eq!(asset_shares(&source, usdc_bank_f).await, usdc_shares(500));
     assert!(test_f.try_load(&escrow).await?.is_none());
-    Ok(())
-}
-
-/// Each send adds to the escrow and restarts its expiry.
-#[tokio::test]
-async fn position_escrow_send_restarts_the_expiry() -> anyhow::Result<()> {
-    let test_f = premium_test_fixture().await;
-    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
-    let source = usdc_depositor(&test_f).await;
-    let (_receiver_key, receiver) = empty_receiver(&test_f).await;
-    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
-
-    advance_clock(&test_f, 1_000).await;
-    let payer = test_f.payer_keypair();
-    source
-        .try_escrow_position(&receiver, usdc_bank_f, 50.0, &payer)
-        .await?;
-
-    let escrow_account = test_f.load_and_deserialize::<PositionEscrow>(&escrow).await;
-    assert_eq!(I80F48::from(escrow_account.asset_shares), usdc_shares(150));
-    assert_eq!(
-        escrow_account.expires_at,
-        test_f.get_clock().await.unix_timestamp + POSITION_ESCROW_EXPIRY_SECONDS
-    );
     Ok(())
 }
 
@@ -446,15 +460,14 @@ async fn position_escrow_frozen_receiver_takes_claims_only_from_the_admin() -> a
 }
 
 /// An open escrow keeps the source from closing, by its owner or by `admin_close_account`, and from
-/// migrating. Repeat sends into the same escrow count once.
+/// migrating.
 #[tokio::test]
 async fn position_escrow_keeps_the_source_open() -> anyhow::Result<()> {
     let test_f = premium_test_fixture().await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
     let source = usdc_depositor(&test_f).await;
     let (receiver_key, receiver) = empty_receiver(&test_f).await;
-    let escrow = escrow_usdc(&test_f, &source, &receiver, 200.0).await?;
-    escrow_usdc(&test_f, &source, &receiver, 300.0).await?;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 500.0).await?;
 
     let res = source.try_close_account(0).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::IllegalAction);
