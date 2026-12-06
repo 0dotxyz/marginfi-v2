@@ -15,11 +15,11 @@ import {
   claimPositionEscrowIx,
   depositIx,
   escrowPositionIx,
-  lendingAccountTransferAssetPositionIx,
-  lendingAccountTransferLiabilityPositionIx,
   returnPositionEscrowIx,
   setAccountFreezeIx,
   setPositionTransferFlagsIx,
+  transferAssetPositionIx,
+  transferLiabilityPositionIx,
 } from "../../utils/user-instructions";
 import { editGlobalFeeState } from "../../utils/group-instructions";
 import {
@@ -143,7 +143,7 @@ describe("Position transfer", () => {
     signer: MockUser = source,
   ) =>
     sendTransfer(
-      await lendingAccountTransferAssetPositionIx(bankrunProgram, {
+      await transferAssetPositionIx(bankrunProgram, {
         ...(await transferArgs(source, destination, bank, amount, consenting, signer)),
         remaining: await buildHealthRemainingAccounts(account(source)),
       }),
@@ -160,7 +160,7 @@ describe("Position transfer", () => {
     consenting?: MockUser,
   ) =>
     sendTransfer(
-      await lendingAccountTransferLiabilityPositionIx(bankrunProgram, {
+      await transferLiabilityPositionIx(bankrunProgram, {
         ...(await transferArgs(source, destination, bank, amount, consenting, source)),
         remaining: await buildHealthRemainingAccounts(account(destination), {
           includedBankPks: [bank],
@@ -253,7 +253,6 @@ describe("Position transfer", () => {
     const result = await transfer(users[0], users[1], collateralBank, lst);
     assert.isNull(result.result);
 
-    // With no borrows in this bank, one share is one native unit.
     assert.equal(
       toI80Scaled((await balance(users[0], collateralBank)).assetShares),
       sourceBefore - nativeToI80Scaled(lst),
@@ -299,7 +298,6 @@ describe("Position transfer", () => {
       groupAdmin,
     );
     assert.isNull(result.result);
-    // With no borrows in this bank, one share is one native unit.
     assert.equal(
       toI80Scaled((await balance(users[0], collateralBank)).assetShares),
       sourceBefore - nativeToI80Scaled(lst),
@@ -403,7 +401,7 @@ describe("Position transfer", () => {
 
   const noMemo = new Array(16).fill(0);
 
-  /** Sends `amount` from user 1 into its escrow for `receiver` in the collateral bank */
+  /** Sends `amount` from user 1 into a new escrow for `receiver` in the collateral bank */
   const escrow = async (receiver: MockUser, amount: BN) => {
     const bank = await bankrunProgram.account.bank.fetch(collateralBank);
     const tx = new Transaction().add(
@@ -458,7 +456,6 @@ describe("Position transfer", () => {
       (await balance(users[1], collateralBank)).assetShares,
     );
     await escrow(users[3], lst);
-    // With no borrows in this bank, one share is one native unit.
     assert.equal(
       toI80Scaled((await balance(users[1], collateralBank)).assetShares),
       sourceBefore - nativeToI80Scaled(lst),

@@ -1,6 +1,5 @@
 use crate::{
     check,
-    constants::POSITION_ESCROW_EXPIRY_SECONDS,
     events::{AccountEventHeader, LendingAccountEscrowPositionEvent, PositionEscrowReleasedEvent},
     math_error,
     prelude::*,
@@ -30,7 +29,7 @@ use marginfi_type_crate::{
 };
 
 /// Moves up to `amount` of the source's deposit in `bank` into a new escrow for
-/// `receiver_authority`, checked only at accept. Remaining accounts: the bank and its oracles.
+/// `receiver_authority`. Remaining accounts: the bank and its oracles.
 pub fn lending_account_escrow_position<'info>(
     ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
     amount: u64,
@@ -43,17 +42,6 @@ pub fn lending_account_escrow_position<'info>(
     let clock = Clock::get()?;
     let bank_key = ctx.accounts.bank.key();
     let mut source_account = ctx.accounts.source_marginfi_account.load_mut()?;
-    let mut escrow = ctx.accounts.position_escrow.load_init()?;
-    escrow.initialize(
-        bank_key,
-        ctx.accounts.source_marginfi_account.key(),
-        receiver_account,
-        receiver_authority,
-        memo,
-        ctx.accounts.fee_payer.key(),
-        ctx.bumps.position_escrow,
-    );
-    source_account.increment_active_position_escrows()?;
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
@@ -98,11 +86,20 @@ pub fn lending_account_escrow_position<'info>(
     BankAccountWrapper::find(&bank_key, &mut bank, &mut source_account.lending_account)?
         .transfer_shares(BalanceSide::Assets, -share_amount)?;
     bank.change_escrowed_asset_shares(share_amount)?;
-    escrow.asset_shares = share_amount.into();
-    escrow.expires_at = clock
-        .unix_timestamp
-        .checked_add(POSITION_ESCROW_EXPIRY_SECONDS)
-        .ok_or_else(math_error!())?;
+
+    let mut escrow = ctx.accounts.position_escrow.load_init()?;
+    escrow.initialize(
+        bank_key,
+        ctx.accounts.source_marginfi_account.key(),
+        receiver_account,
+        receiver_authority,
+        memo,
+        ctx.accounts.fee_payer.key(),
+        share_amount,
+        ctx.bumps.position_escrow,
+        clock.unix_timestamp,
+    )?;
+    source_account.increment_active_position_escrows()?;
 
     source_account.last_update = clock.unix_timestamp as u64;
     source_account.lending_account.sort_balances();
@@ -226,14 +223,12 @@ fn release_position_escrow(ctx: Context<ReleasePositionEscrow>, returned: bool) 
     )?;
 
     let amount = bank.get_asset_amount(escrow_shares)?;
-    if escrow_shares > I80F48::ZERO {
-        bank.change_escrowed_asset_shares(-escrow_shares)?;
-        BankAccountWrapper::find_or_create(&bank_key, &mut bank, &mut destination.lending_account)?
-            .transfer_shares(BalanceSide::Assets, escrow_shares)?;
-        destination.last_update = clock.unix_timestamp as u64;
-        destination.lending_account.sort_balances();
-        destination.sync_indexer_flags();
-    }
+    bank.change_escrowed_asset_shares(-escrow_shares)?;
+    BankAccountWrapper::find_or_create(&bank_key, &mut bank, &mut destination.lending_account)?
+        .transfer_shares(BalanceSide::Assets, escrow_shares)?;
+    destination.last_update = clock.unix_timestamp as u64;
+    destination.lending_account.sort_balances();
+    destination.sync_indexer_flags();
     bank.update_bank_cache(&group)?;
 
     emit!(PositionEscrowReleasedEvent {

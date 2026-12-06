@@ -233,7 +233,7 @@ pub async fn accrued_usdc_source(
     Ok((source_account_f, dest_account_f))
 }
 
-/// The escrow `source` sends into for `receiver_authority` with an empty memo.
+/// The escrow `source` opens for `receiver_authority` with an empty memo.
 pub fn escrow_pda(
     bank: &BankFixture,
     receiver_authority: &Pubkey,
@@ -242,7 +242,7 @@ pub fn escrow_pda(
     find_position_escrow_pda(&bank.key, receiver_authority, &source.key, &[0; 16]).0
 }
 
-/// Sends `ui` USDC from `source` into its escrow for `receiver`.
+/// Sends `ui` USDC from `source` into a new escrow for `receiver`.
 pub async fn escrow_usdc(
     test_f: &TestFixture,
     source: &MarginfiAccountFixture,

@@ -13,10 +13,7 @@ use fixtures::utils::find_position_escrow_pda;
 use fixtures::{assert_anchor_error, assert_custom_error, prelude::*};
 use marginfi::constants::POSITION_ESCROW_EXPIRY_SECONDS;
 use marginfi::prelude::*;
-use marginfi_type_crate::types::{
-    BankOperationalState, PositionEscrow, ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED,
-    SECONDS_PER_DAY,
-};
+use marginfi_type_crate::types::{BankOperationalState, PositionEscrow, SECONDS_PER_DAY};
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
 use solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer};
@@ -244,12 +241,13 @@ async fn position_escrow_returns_to_the_source_after_expiry() -> anyhow::Result<
     let (_receiver_key, receiver) = empty_receiver(&test_f).await;
     let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
 
+    advance_clock(&test_f, POSITION_ESCROW_EXPIRY_SECONDS - 1).await;
     let res = source
         .try_return_position_escrow(escrow, usdc_bank_f, None)
         .await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::PositionEscrowNotExpired);
 
-    advance_clock(&test_f, POSITION_ESCROW_EXPIRY_SECONDS).await;
+    advance_clock(&test_f, 1).await;
     let (_stranger_key, stranger) = empty_receiver(&test_f).await;
     let res = stranger
         .try_return_position_escrow(escrow, usdc_bank_f, None)
@@ -273,9 +271,9 @@ async fn position_escrow_receive_opt_out_blocks_claims_not_sends() -> anyhow::Re
     let source = usdc_depositor(&test_f).await;
     let (receiver_key, receiver) = user_with_usdc_deposit(&test_f).await;
     let receiver_other = account_of(&test_f, &receiver_key).await;
-    let mut receiver_account = receiver.load().await;
-    receiver_account.account_flags |= ACCOUNT_POSITION_TRANSFER_RECEIVE_DISABLED;
-    receiver.set_account(&receiver_account).await?;
+    receiver
+        .try_set_position_transfer_flags(true, &receiver_key)
+        .await?;
     let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
 
     let res = receiver
@@ -689,6 +687,32 @@ async fn position_escrow_return_rejects_a_source_in_debt_to_the_bank() -> anyhow
 }
 
 #[tokio::test]
+async fn position_escrow_protocol_pause_blocks_sends_claims_and_returns() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let (_other_key, other) = empty_receiver(&test_f).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+    test_f.marginfi_group.try_panic_pause().await?;
+    test_f.marginfi_group.try_propagate_fee_state().await?;
+
+    let res = source
+        .try_escrow_position(&other, usdc_bank_f, 100.0, &test_f.payer_keypair())
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::ProtocolPaused);
+    let res = receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::ProtocolPaused);
+    let res = source
+        .try_return_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::ProtocolPaused);
+    Ok(())
+}
+
+#[tokio::test]
 async fn position_escrow_paused_bank_blocks_claims_and_returns() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
@@ -712,6 +736,31 @@ async fn position_escrow_paused_bank_blocks_claims_and_returns() -> anyhow::Resu
         .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
         .await?;
     assert_eq!(asset_shares(&receiver, usdc_bank_f).await, usdc_shares(100));
+    assert!(test_f.try_load(&escrow).await?.is_none());
+    Ok(())
+}
+
+/// During a circuit-breaker halt a claim lands only in an account that already holds a balance in
+/// the bank.
+#[tokio::test]
+async fn position_escrow_halted_bank_claim_needs_an_existing_balance() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = user_with_usdc_deposit(&test_f).await;
+    let receiver_other = account_of(&test_f, &receiver_key).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+    enable_cb_and_trip_halt(&test_f, usdc_bank_f, PYTH_USDC_FEED, 1_000_000).await?;
+
+    let res = receiver_other
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankCircuitBreakerHalted);
+
+    receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(asset_shares(&receiver, usdc_bank_f).await, usdc_shares(110));
     assert!(test_f.try_load(&escrow).await?.is_none());
     Ok(())
 }

@@ -34,7 +34,7 @@ pub struct PositionEscrow {
     /// The sender's tag, such as a distribution ID. Part of the PDA, so each memo has its own
     /// escrow.
     pub memo: [u8; 16],
-    /// Unix timestamp after which anyone may return the shares to the sender.
+    /// Unix timestamp from which anyone may return the shares to the sender.
     pub expires_at: i64,
     pub bump: u8,
     pub _pad0: [u8; 7],

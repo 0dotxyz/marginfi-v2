@@ -481,7 +481,6 @@ pub fn is_integration_asset_tag(asset_tag: u8) -> bool {
 
 /// Errors if `amount` of the bank's token is worth less than the configured minimum, then charges
 /// the flat fee from `fee_payer`. Returns the fee in lamports.
-#[allow(clippy::too_many_arguments)]
 pub fn charge_position_transfer<'info>(
     fee_state: &FeeState,
     group: &MarginfiGroup,

@@ -1055,7 +1055,7 @@ export const endExecuteOrderIx = (
     .instruction();
 };
 
-export type LendingAccountTransferPositionArgs = {
+export type TransferPositionArgs = {
   group: PublicKey;
   sourceMarginfiAccount: PublicKey;
   destinationMarginfiAccount: PublicKey;
@@ -1073,7 +1073,7 @@ export type LendingAccountTransferPositionArgs = {
   remaining: PublicKey[];
 };
 
-const transferPositionAccounts = (args: LendingAccountTransferPositionArgs) => ({
+const transferPositionAccounts = (args: TransferPositionArgs) => ({
   group: args.group,
   sourceMarginfiAccount: args.sourceMarginfiAccount,
   destinationMarginfiAccount: args.destinationMarginfiAccount,
@@ -1085,39 +1085,35 @@ const transferPositionAccounts = (args: LendingAccountTransferPositionArgs) => (
   // feeState = deriveGlobalFeeState(id)
 });
 
-const readonlyMeta = (pubkey: PublicKey): AccountMeta => ({
-  pubkey,
-  isSigner: false,
-  isWritable: false,
-});
-
 /**
  * Move part of a deposit to another account that holds no debt in the bank.
  * `destinationAuthority` signs to consent to a new position; `feePayer` pays the flat fee.
  */
-export const lendingAccountTransferAssetPositionIx = (
+export const transferAssetPositionIx = (
   program: Program<Marginfi>,
-  args: LendingAccountTransferPositionArgs,
-) =>
-  program.methods
+  args: TransferPositionArgs,
+) => {
+  return program.methods
     .lendingAccountTransferAssetPosition(args.transferAmount)
     .accounts(transferPositionAccounts(args))
-    .remainingAccounts(args.remaining.map(readonlyMeta))
+    .remainingAccounts(toAccountMetas(args.remaining, false))
     .instruction();
+};
 
 /**
  * Move part of a debt to another account that holds no deposit in the bank.
  * `destinationAuthority` signs to consent; `feePayer` pays the flat fee.
  */
-export const lendingAccountTransferLiabilityPositionIx = (
+export const transferLiabilityPositionIx = (
   program: Program<Marginfi>,
-  args: LendingAccountTransferPositionArgs,
-) =>
-  program.methods
+  args: TransferPositionArgs,
+) => {
+  return program.methods
     .lendingAccountTransferLiabilityPosition(args.transferAmount)
     .accounts(transferPositionAccounts(args))
-    .remainingAccounts(args.remaining.map(readonlyMeta))
+    .remainingAccounts(toAccountMetas(args.remaining, false))
     .instruction();
+};
 
 export type EscrowPositionArgs = {
   group: PublicKey;
@@ -1131,7 +1127,7 @@ export type EscrowPositionArgs = {
   bank: PublicKey;
   /** The source account's authority */
   authority: PublicKey;
-  /** Pays the escrow rent on the first send and the flat fee on each send */
+  /** Pays the escrow rent and the flat fee */
   feePayer: PublicKey;
   globalFeeWallet: PublicKey;
   amount: BN;
@@ -1139,7 +1135,7 @@ export type EscrowPositionArgs = {
   remaining: PublicKey[];
 };
 
-/** Send part of the source's deposit into its escrow for the receiver, opening it on the first send. */
+/** Send part of the source's deposit into a new escrow for the receiver. */
 export const escrowPositionIx = (
   program: Program<Marginfi>,
   args: EscrowPositionArgs,
@@ -1161,13 +1157,7 @@ export const escrowPositionIx = (
       // positionEscrow = derivePositionEscrow(id, bank, receiverAuthority, source, memo)
       // feeState = deriveGlobalFeeState(id)
     })
-    .remainingAccounts(
-      args.remaining.map((pubkey) => ({
-        pubkey,
-        isSigner: false,
-        isWritable: false,
-      })),
-    )
+    .remainingAccounts(toAccountMetas(args.remaining, false))
     .instruction();
 };
 

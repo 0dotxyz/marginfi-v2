@@ -1877,7 +1877,8 @@ pub fn check_account_init_health_and_clear_tag<'info>(
     Ok(())
 }
 
-/// Non-inlined so each account's `PremiumScratch` gets its own frame within the SBF stack budget.
+/// Runs the init health check on `account`, saves its health cache and refreshes its premium
+/// snapshots. `#[inline(never)]` keeps `PremiumScratch` in its own SBF frame.
 #[inline(never)]
 pub fn check_health_and_refresh_premium<'info>(
     account: &mut MarginfiAccount,

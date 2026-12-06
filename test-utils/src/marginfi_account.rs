@@ -378,6 +378,26 @@ impl MarginfiAccountFixture {
             .await
     }
 
+    pub async fn try_set_position_transfer_flags(
+        &self,
+        disable_receive: bool,
+        authority: &Keypair,
+    ) -> anyhow::Result<(), BanksClientError> {
+        let ix = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::SetPositionTransferFlags {
+                marginfi_account: self.key,
+                authority: authority.pubkey(),
+            }
+            .to_account_metas(Some(true)),
+            data: marginfi::instruction::MarginfiAccountSetPositionTransferFlags {
+                disable_receive,
+            }
+            .data(),
+        };
+        self.send_signed(ix, Some(authority)).await
+    }
+
     pub async fn make_withdraw_ix_with_authority<T: Into<f64>>(
         &self,
         destination_account: Pubkey,
@@ -2898,7 +2918,7 @@ impl MarginfiAccountFixture {
             .await
     }
 
-    /// Sends `ui_amount` of this account's deposit in `bank` into its escrow for `receiver`'s
+    /// Sends `ui_amount` of this account's deposit in `bank` into a new escrow for `receiver`'s
     /// authority, naming `receiver` as the account and leaving the memo empty.
     pub async fn try_escrow_position<T: Into<f64> + Copy>(
         &self,
@@ -2919,7 +2939,7 @@ impl MarginfiAccountFixture {
         .await
     }
 
-    /// Sends `ui_amount` of this account's deposit in `bank` into its escrow for
+    /// Sends `ui_amount` of this account's deposit in `bank` into a new escrow for
     /// `receiver_authority` under `memo`.
     pub async fn try_escrow_position_with_memo<T: Into<f64> + Copy>(
         &self,

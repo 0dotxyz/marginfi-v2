@@ -49,7 +49,7 @@ use solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer};
 
 const TAG_STABLE: u16 = 100;
 const TAG_SOL: u16 = 200;
-const YEAR: i64 = 365 * 24 * 60 * 60;
+pub(super) const YEAR: i64 = 365 * 24 * 60 * 60;
 
 fn entry(collateral_tag: u16, liability_tag: u16, percent: f64) -> PremiumEntry {
     PremiumEntry {
@@ -173,7 +173,7 @@ async fn advance_clock_with_feeds(test_f: &TestFixture, seconds: i64, feeds: &[P
     }
 }
 
-fn usdc_balance<'a>(account: &'a MarginfiAccount, usdc_bank: &Pubkey) -> &'a Balance {
+pub(super) fn usdc_balance<'a>(account: &'a MarginfiAccount, usdc_bank: &Pubkey) -> &'a Balance {
     account
         .lending_account
         .balances
