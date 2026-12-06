@@ -610,7 +610,8 @@ pub mod marginfi {
     /// (source authority) Move part of a deposit in one bank to another account that holds no debt
     /// there. Without the receiver's consent (shared authority or `destination_authority`) it only
     /// tops up a deposit the receiver holds outside any order. An over-ask moves all of the
-    /// deposit.
+    /// deposit. The amount that moves must be worth at least the minimum value in the fee state,
+    /// so a position worth less cannot move.
     pub fn lending_account_transfer_asset_position<'info>(
         ctx: Context<'info, LendingAccountTransferPosition<'info>>,
         transfer_amount: u64,
@@ -619,7 +620,8 @@ pub mod marginfi {
     }
 
     /// (source authority, receiver's consent) Move part of a debt in one bank to another account
-    /// that holds no deposit there. An over-ask moves all of the debt.
+    /// that holds no deposit there. An over-ask moves all of the debt. The amount that moves must
+    /// be worth at least the minimum value in the fee state, so a position worth less cannot move.
     pub fn lending_account_transfer_liability_position<'info>(
         ctx: Context<'info, LendingAccountTransferPosition<'info>>,
         transfer_amount: u64,
@@ -630,7 +632,8 @@ pub mod marginfi {
     /// (source authority) Move part of a deposit into an escrow for `receiver_authority` to accept.
     /// The source must hold no debts. Each memo has its own escrow. The fee payer pays its rent and
     /// gets it back when the escrow closes. Each send restarts the expiry. An over-ask moves all of
-    /// the deposit.
+    /// the deposit. The amount that moves must be worth at least the minimum value in the fee
+    /// state, so a position worth less cannot move.
     pub fn lending_account_escrow_position<'info>(
         ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
         amount: u64,

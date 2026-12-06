@@ -76,8 +76,9 @@ pub struct FeeState {
     /// Flat fee in lamports the fee payer pays the global fee wallet per position transfer. A
     /// stored 0 means "use the default" (`DEFAULT_POSITION_TRANSFER_FEE_LAMPORTS`).
     pub position_transfer_fee: u32,
-    /// Smallest position a transfer may move, in USD cents. A stored 0 means "use the default"
-    /// (`DEFAULT_POSITION_TRANSFER_MIN_VALUE_USD_CENTS`).
+    /// Smallest value, in USD cents, that one position transfer or escrow may move. A request
+    /// above the position is capped at the position before this check. A stored 0 means "use the
+    /// default" (`DEFAULT_POSITION_TRANSFER_MIN_VALUE_USD_CENTS`).
     pub position_transfer_min_value_usd_cents: u32,
     /// Reserved for future use. Accounts created before the struct grew to this size are
     /// v1-sized (`8 + V1_LEN` bytes) and must be grown via `resize_global_fee_state` before
