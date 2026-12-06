@@ -677,6 +677,70 @@ export const lendingPoolEmissionsDepositStreamed = (
   return ix;
 };
 
+export const lendingPoolEmissionsDepositTargeted = (
+  program: Program<Marginfi>,
+  args: EmissionsDepositArgs,
+) => {
+  const ix = program.methods
+    .lendingPoolEmissionsDepositTargeted(args.amount)
+    .accounts({
+      bank: args.bank,
+      depositor: args.depositor,
+      emissionsFundingAccount: args.fundingAccount,
+      tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction();
+
+  return ix;
+};
+
+export type SetEmissionsTargetFunderArgs = {
+  bank: PublicKey;
+  funder: PublicKey;
+  delegateEmissionsAdmin?: PublicKey;
+};
+
+export const lendingPoolSetEmissionsTargetFunder = (
+  program: Program<Marginfi>,
+  args: SetEmissionsTargetFunderArgs,
+) => {
+  const accounts: Record<string, PublicKey> = {
+    bank: args.bank,
+    delegateEmissionsAdmin:
+      args.delegateEmissionsAdmin ||
+      (program.provider as AnchorProvider).wallet.publicKey,
+  };
+
+  return program.methods
+    .lendingPoolSetEmissionsTargetFunder(args.funder)
+    .accounts(accounts)
+    .instruction();
+};
+
+export type SetEmissionsTargetAprArgs = {
+  bank: PublicKey;
+  /** A %, as u32, out of 1000%, e.g. 100% = 0.1 * u32_MAX */
+  apr: number;
+  emissionsTargetFunder?: PublicKey;
+};
+
+export const lendingPoolSetEmissionsTargetApr = (
+  program: Program<Marginfi>,
+  args: SetEmissionsTargetAprArgs,
+) => {
+  const accounts: Record<string, PublicKey> = {
+    bank: args.bank,
+    emissionsTargetFunder:
+      args.emissionsTargetFunder ||
+      (program.provider as AnchorProvider).wallet.publicKey,
+  };
+
+  return program.methods
+    .lendingPoolSetEmissionsTargetApr(args.apr)
+    .accounts(accounts)
+    .instruction();
+};
+
 // ************* Below this line, not yet included in package ****************
 
 export type InitGlobalFeeStateArgs = {

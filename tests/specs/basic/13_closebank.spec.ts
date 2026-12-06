@@ -21,11 +21,15 @@ import {
   defaultBankConfig,
   EMISSIONS_STREAM_MIN_SECONDS,
   ORACLE_SETUP_PYTH_PUSH,
+  u32_MAX,
 } from "../../utils/types";
 import {
   addBankWithSeed,
   lendingPoolEmissionsDepositStreamed,
+  lendingPoolEmissionsDepositTargeted,
+  lendingPoolSetEmissionsTargetApr,
 } from "../../utils/group-instructions";
+import { nameEmissionsTargetFunder } from "../../utils/emissions-target";
 import {
   composeRemainingAccounts,
   depositIx,
@@ -224,6 +228,43 @@ describe("Close bank", () => {
       nativeToI80Scaled(oneTokenA)
     );
     await expectCloseToFail(streamingBank);
+  });
+
+  it("bank cannot close with a target budget left to pay", async () => {
+    const targetedBank = await addTokenABank(seed.addn(2));
+    await depositInto(targetedBank);
+    const [liquidityVault] = deriveLiquidityVault(
+      program.programId,
+      targetedBank
+    );
+    await nameEmissionsTargetFunder(targetedBank, users[0].wallet.publicKey);
+    await users[0].mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await lendingPoolSetEmissionsTargetApr(users[0].mrgnProgram, {
+          bank: targetedBank,
+          apr: u32_MAX,
+        }),
+        await lendingPoolEmissionsDepositTargeted(users[0].mrgnProgram, {
+          bank: targetedBank,
+          mint: ecosystem.tokenAMint.publicKey,
+          fundingAccount: users[0].tokenAAccount,
+          depositor: users[0].wallet.publicKey,
+          liquidityVault,
+          amount: oneTokenA,
+        })
+      )
+    );
+
+    // Withdrawn in the same second, the budget has paid nothing and has no one left to pay.
+    await withdrawAllFrom(targetedBank);
+    const bank = await program.account.bank.fetch(targetedBank);
+    assert.equal(bank.lendingPositionCount, 0);
+    assert.equal(toI80Scaled(bank.totalAssetShares), 0n);
+    assert.equal(
+      toI80Scaled(bank.emissionsTargetPending),
+      nativeToI80Scaled(oneTokenA)
+    );
+    await expectCloseToFail(targetedBank);
   });
 
   // Uses a real mainnet fixture: the legacy staked bank Hco1P3dGRXz3ZGFvMkbDgghZQy47Tp7vp7koSYRvP6nm

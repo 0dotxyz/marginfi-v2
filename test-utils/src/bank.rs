@@ -22,7 +22,7 @@ use marginfi_type_crate::types::{
 use solana_commitment_config::CommitmentLevel;
 use solana_program_test::BanksClientError;
 use solana_program_test::ProgramTestContext;
-use solana_sdk::{signer::Signer, transaction::Transaction};
+use solana_sdk::{signature::Keypair, signer::Signer, transaction::Transaction};
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
 #[derive(Clone)]
@@ -214,6 +214,87 @@ impl BankFixture {
         let data =
             marginfi::instruction::LendingPoolEmissionsDepositStreamed { amount, seconds }.data();
         self.try_emissions_deposit_ix(data, funding_account, bank.mint)
+            .await
+    }
+
+    pub async fn try_emissions_deposit_targeted(
+        &self,
+        amount: u64,
+        funding_account: Pubkey,
+    ) -> Result<(), BanksClientError> {
+        let bank = self.load().await;
+        let data = marginfi::instruction::LendingPoolEmissionsDepositTargeted { amount }.data();
+        self.try_emissions_deposit_ix(data, funding_account, bank.mint)
+            .await
+    }
+
+    /// Names the payer the bank's emissions target funder and sets its target APR to `apr`.
+    pub async fn try_set_emissions_target(&self, apr: u32) -> Result<(), BanksClientError> {
+        let payer = self.ctx.borrow().payer.insecure_clone();
+        self.try_set_emissions_target_funder(&payer, payer.pubkey())
+            .await?;
+        self.try_set_emissions_target_apr(&payer, apr).await
+    }
+
+    pub async fn try_set_emissions_target_funder(
+        &self,
+        emissions_admin: &Keypair,
+        funder: Pubkey,
+    ) -> Result<(), BanksClientError> {
+        let ix = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::LendingPoolSetEmissionsTargetFunder {
+                group: self.load().await.group,
+                delegate_emissions_admin: emissions_admin.pubkey(),
+                bank: self.key,
+                instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+            }
+            .to_account_metas(Some(true)),
+            data: marginfi::instruction::LendingPoolSetEmissionsTargetFunder { funder }.data(),
+        };
+        self.process_signed_by(ix, emissions_admin).await
+    }
+
+    pub async fn try_set_emissions_target_apr(
+        &self,
+        funder: &Keypair,
+        apr: u32,
+    ) -> Result<(), BanksClientError> {
+        let ix = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::LendingPoolSetEmissionsTargetApr {
+                group: self.load().await.group,
+                bank: self.key,
+                emissions_target_funder: funder.pubkey(),
+            }
+            .to_account_metas(Some(true)),
+            data: marginfi::instruction::LendingPoolSetEmissionsTargetApr { apr }.data(),
+        };
+        self.process_signed_by(ix, funder).await
+    }
+
+    /// Sends `ix` paid for by the payer and signed by `signer` too.
+    async fn process_signed_by(
+        &self,
+        ix: Instruction,
+        signer: &Keypair,
+    ) -> Result<(), BanksClientError> {
+        let payer = self.ctx.borrow().payer.insecure_clone();
+        let mut signers = vec![&payer];
+        if signer.pubkey() != payer.pubkey() {
+            signers.push(signer);
+        }
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&payer.pubkey()),
+            &signers,
+            latest_blockhash(&self.ctx).await,
+        );
+
+        self.ctx
+            .borrow_mut()
+            .banks_client
+            .process_transaction(tx)
             .await
     }
 

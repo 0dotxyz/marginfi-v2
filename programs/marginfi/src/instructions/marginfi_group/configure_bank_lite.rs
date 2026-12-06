@@ -2,12 +2,13 @@ use crate::ix_utils;
 use crate::set_if_some;
 use crate::state::bank::BankImpl;
 use crate::state::interest_rate::InterestRateConfigImpl;
+use crate::state::marginfi_group::MarginfiGroupImpl;
 use crate::{MarginfiError, MarginfiResult};
 use anchor_lang::prelude::*;
 use marginfi_type_crate::constants::{TOKENLESS_REPAYMENTS_ALLOWED, TOKENLESS_REPAYMENTS_COMPLETE};
 use marginfi_type_crate::{
     constants::FREEZE_SETTINGS,
-    types::{Bank, InterestRateConfigOpt, MarginfiGroup},
+    types::{is_marginfi_asset_tag, Bank, InterestRateConfigOpt, MarginfiGroup},
 };
 
 pub fn lending_pool_configure_bank_interest_only(
@@ -104,6 +105,60 @@ pub struct LendingPoolConfigureBankLimitsOnly<'info> {
     #[account(
         mut,
         has_one = group @ MarginfiError::InvalidGroup,
+    )]
+    pub bank: AccountLoader<'info, Bank>,
+
+    /// CHECK: instruction sysvar
+    #[account(address = solana_instructions_sysvar::id())]
+    pub instruction_sysvar: UncheckedAccount<'info>,
+}
+
+pub fn lending_pool_set_emissions_target_funder(
+    ctx: Context<LendingPoolSetEmissionsTargetFunder>,
+    funder: Pubkey,
+) -> MarginfiResult {
+    ix_utils::check_no_durable_nonce(&ctx.accounts.instruction_sysvar)?;
+
+    let mut bank = ctx.accounts.bank.load_mut()?;
+    msg!(
+        "Set emissions target funder from {:?} to {:?}",
+        bank.emissions_target_funder,
+        funder
+    );
+    bank.emissions_target_funder = funder;
+
+    // A bank with no funder has no target.
+    if funder == Pubkey::default() {
+        let group = ctx.accounts.group.load()?;
+        bank.set_emissions_target_apr(
+            0,
+            Clock::get()?.unix_timestamp,
+            &group,
+            #[cfg(not(feature = "client"))]
+            ctx.accounts.bank.key(),
+        )?;
+    }
+
+    Ok(())
+}
+
+#[derive(Accounts)]
+pub struct LendingPoolSetEmissionsTargetFunder<'info> {
+    #[account(
+        has_one = delegate_emissions_admin @ MarginfiError::Unauthorized,
+        constraint = (
+            !group.load()?.is_protocol_paused()
+        ) @ MarginfiError::ProtocolPaused
+    )]
+    pub group: AccountLoader<'info, MarginfiGroup>,
+
+    pub delegate_emissions_admin: Signer<'info>,
+
+    #[account(
+        mut,
+        has_one = group @ MarginfiError::InvalidGroup,
+        constraint = is_marginfi_asset_tag(bank.load()?.config.asset_tag)
+            @ MarginfiError::WrongAssetTagForStandardInstructions,
     )]
     pub bank: AccountLoader<'info, Bank>,
 

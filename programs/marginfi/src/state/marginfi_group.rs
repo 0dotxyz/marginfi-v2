@@ -17,7 +17,6 @@ pub trait MarginfiGroupImpl {
     fn update_curve_admin(&mut self, new_curve_admin: Pubkey);
     fn update_limit_admin(&mut self, new_limit_admin: Pubkey);
     fn update_flow_admin(&mut self, new_flow_admin: Pubkey);
-    /// DEPRECATED: updates stored emissions-admin metadata only; currently grants no authority.
     fn update_emissions_admin(&mut self, new_emissions_admin: Pubkey);
     fn update_metadata_admin(&mut self, new_metadata_admin: Pubkey);
     fn update_risk_admin(&mut self, new_risk_admin: Pubkey);
@@ -399,7 +398,11 @@ mod tests {
         assert_eq!(offset_of!(Bank, emissions_at_once_growth), 2264);
         assert_eq!(offset_of!(Bank, emissions_stream_pending), 2280);
         assert_eq!(offset_of!(Bank, emissions_stream_seconds), 2296);
-        assert_eq!(offset_of!(Bank, _reserved0), 2304);
+        assert_eq!(offset_of!(Bank, emissions_target_pending), 2304);
+        assert_eq!(offset_of!(Bank, emissions_target_funder), 2320);
+        assert_eq!(offset_of!(Bank, emissions_target_apr), 2352);
+        assert_eq!(offset_of!(Bank, _pad4), 2356);
+        assert_eq!(offset_of!(Bank, _reserved0), 2368);
     }
 
     /// The premium fields must occupy exactly the bytes that were `_pad0: [u8; 4]` and

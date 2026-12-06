@@ -34,6 +34,72 @@ Want your emissions delivered somewhere specific? Set up an `emissions_destinati
 
 This is highly recommended for PDA account authorities.
 
+## Emissions Paid Through The Bank
+
+Emissions in a bank's own token can also be paid on-chain, with no airdrop. The tokens are deposited
+into the bank's liquidity vault and raise the value of every lender's deposit, the way interest
+does. Lenders claim nothing: the tokens are part of what they withdraw.
+
+Anyone can make such a deposit into a native bank, in one of three ways:
+
+- **At once** (`lending_pool_emissions_deposit`): the whole amount is shared pro-rata by the
+  lenders in the bank at that moment.
+- **Streamed** (`lending_pool_emissions_deposit_streamed`): the amount is paid evenly over a period
+  the depositor picks, from 1 to 30 days. Each second's part is shared pro-rata by the lenders in
+  the bank during that second. A deposit into a running stream joins it: the time left becomes the
+  average of the stream's time left and the deposit's period, weighted by their amounts.
+- **At a target APR** (`lending_pool_emissions_deposit_targeted`): the amount joins a budget that
+  pays every lender a set yearly rate on their deposit until it runs out.
+
+### Target APR
+
+A target suits a token whose backing earns yield off-chain: the issuer can pay that yield to the
+token's lenders at a steady rate. The rate is set by the bank's emissions target funder, a key the
+group's emissions admin names for that bank, typically the issuer. Only the funder sets the rate.
+Anyone can add to the budget, and a deposit never changes the rate.
+
+For example, a bank holds 1,000,000 tokens and its funder sets a 5% target. Lenders earn 5% a year
+on top of the lending rate, and the budget pays out about 137 tokens a day. If deposits double,
+lenders still earn 5%, and the budget pays out twice as fast.
+
+When the budget runs out the payments stop. The rate stays set, so the next deposit resumes them.
+The budget cannot be withdrawn.
+
+The funder decides how fast the budget is paid, and it is paid on every deposit in the bank, the
+funder's own included. A funder that holds most of a bank's deposits can raise the rate and collect
+most of the budget. Add to a target's budget only if you trust its funder and the group's emissions
+admin, which can replace the funder. If the admin clears the funder, the rate goes to zero and what
+is left of the budget stays in the bank until a new funder sets a rate.
+
+### How Orders Read These Emissions
+
+Interest triggers and rebalance orders measure a bank's yield from the growth of its share value
+over a window. Streamed and targeted emissions are part of that growth and count as they are paid.
+Emissions paid at once are left out: one payment says nothing about the rate ahead. A bank that
+pays lenders only through at-once deposits reads as paying its lending rate alone, so an issuer
+that wants its yield to count should stream it or pay it at a target.
+
+A rebalance order also prices each bank it could move into, by what the bank is paying at that
+moment:
+
+- A stream counts at its pace and a target at its rate.
+- Neither counts for more than what is left of it would pay over one day. A stream in its last
+  hours, or a budget that is nearly spent, counts for less.
+- Emissions that are paused (see Limits) count for nothing until the bank pays them again.
+
+### Limits
+
+- No emissions deposit is accepted while a bank holds under 2^20 shares (about one token for a
+  6-decimal mint), and streamed and targeted emissions are paused while it does.
+- Emissions cannot lift a bank's share value to 1000 or more. A deposit that would is refused, and
+  streamed and targeted emissions are paused while paying them all would cross that line.
+- Streamed and targeted emissions do not accrue while a bank's circuit breaker has it halted.
+- A target set to a rate of zero pays nothing and keeps its budget.
+- A bank cannot be closed while it holds streamed or targeted emissions that are not yet paid.
+  They are paid only to lenders, so the bank must hold deposits until they are: a stream for the
+  time it has left, and a target for as long as its budget lasts at a rate above zero.
+- Mints with a transfer fee or an active transfer hook are not supported.
+
 
 ## FAQ
 
@@ -54,7 +120,8 @@ Contact support if you think you should have gotten a drop and didn't!
 <details>
 <summary> Do emissions always come in the same token as the Bank?</summary>
 
-No, they could be in any asset, or even several!
+No, airdropped emissions could be in any asset, or even several! Emissions paid through the bank
+are always in the bank's own token.
 </details>
 
 

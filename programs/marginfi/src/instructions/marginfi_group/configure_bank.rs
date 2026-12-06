@@ -1,4 +1,3 @@
-use crate::constants::MIN_EMISSIONS_SHARE_SUPPLY;
 use crate::events::{
     GroupEventHeader, LendingPoolBankConfigureEvent, LendingPoolBankConfigureFrozenEvent,
 };
@@ -237,7 +236,8 @@ pub fn lending_pool_emissions_deposit(
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
-    receive_emissions(ctx.accounts, &mut bank, &group, amount, &clock)?;
+    ctx.accounts
+        .receive_emissions(&mut bank, &group, amount, &clock)?;
 
     bank.pay_emissions_at_once(amount)?;
 
@@ -271,7 +271,8 @@ pub fn lending_pool_emissions_deposit_streamed(
     let mut bank = ctx.accounts.bank.load_mut()?;
     let group = ctx.accounts.group.load()?;
 
-    receive_emissions(ctx.accounts, &mut bank, &group, amount, &clock)?;
+    ctx.accounts
+        .receive_emissions(&mut bank, &group, amount, &clock)?;
     bank.stream_emissions(amount, seconds)?;
 
     bank.update_bank_cache(&group)?;
@@ -285,60 +286,71 @@ pub fn lending_pool_emissions_deposit_streamed(
     Ok(())
 }
 
-/// Checks `bank` can take same-mint emissions, accrues it, and moves `amount` from the funding
-/// account into the liquidity vault.
-fn receive_emissions(
-    accounts: &LendingPoolEmissionsDeposit,
-    bank: &mut Bank,
-    group: &MarginfiGroup,
+/// Permissionlessly deposit same-mint emissions into the bank liquidity vault. Accrual adds them
+/// to asset share value at the bank's emissions target APR on its deposits, until they run out.
+pub fn lending_pool_emissions_deposit_targeted(
+    ctx: Context<LendingPoolEmissionsDeposit>,
     amount: u64,
-    clock: &Clock,
 ) -> MarginfiResult {
-    utils::validate_bank_state(
-        bank,
-        utils::InstructionKind::FailsIfPausedOrReduceState,
-        true,
-    )?;
+    if amount == 0 {
+        return Ok(());
+    }
 
-    // Reject mints with non-zero transfer fees or active transfer hooks.
-    let mint_ai = accounts.mint.to_account_info();
-    check!(
-        !utils::nonzero_fee(mint_ai.clone(), clock.epoch)?,
-        MarginfiError::InvalidTransfer
-    );
-    check!(
-        !utils::has_transfer_hook(mint_ai)?,
-        MarginfiError::InvalidTransfer
-    );
+    let clock = Clock::get()?;
+    let mut bank = ctx.accounts.bank.load_mut()?;
+    let group = ctx.accounts.group.load()?;
 
-    // Emissions raise the share value by `amount / total_asset_shares`, so a floor on the supply
-    // bounds how far any caller can move it. See `MIN_EMISSIONS_SHARE_SUPPLY`.
-    check!(
-        I80F48::from(bank.total_asset_shares) >= MIN_EMISSIONS_SHARE_SUPPLY,
-        MarginfiError::EmissionsUpdateError,
-        "Bank share supply is too small to accept emissions"
+    ctx.accounts
+        .receive_emissions(&mut bank, &group, amount, &clock)?;
+    bank.fund_emissions_target(amount)?;
+
+    bank.update_bank_cache(&group)?;
+
+    msg!(
+        "Deposited {} same-bank emissions to pay at the target APR",
+        amount
     );
 
-    bank.accrue_interest(
+    Ok(())
+}
+
+/// Sets the yearly rate the bank's emissions target budget is paid at.
+pub fn lending_pool_set_emissions_target_apr(
+    ctx: Context<LendingPoolSetEmissionsTargetApr>,
+    apr: u32,
+) -> MarginfiResult {
+    let clock = Clock::get()?;
+    let mut bank = ctx.accounts.bank.load_mut()?;
+    let group = ctx.accounts.group.load()?;
+
+    bank.set_emissions_target_apr(
+        apr,
         clock.unix_timestamp,
-        group,
+        &group,
         #[cfg(not(feature = "client"))]
-        accounts.bank.key(),
-    )?;
-
-    transfer_checked(
-        CpiContext::new(
-            accounts.token_program.key(),
-            TransferChecked {
-                from: accounts.emissions_funding_account.to_account_info(),
-                to: accounts.liquidity_vault.to_account_info(),
-                authority: accounts.depositor.to_account_info(),
-                mint: accounts.mint.to_account_info(),
-            },
-        ),
-        amount,
-        accounts.mint.decimals,
+        ctx.accounts.bank.key(),
     )
+}
+
+#[derive(Accounts)]
+pub struct LendingPoolSetEmissionsTargetApr<'info> {
+    #[account(
+        constraint = (
+            !group.load()?.is_protocol_paused()
+        ) @ MarginfiError::ProtocolPaused
+    )]
+    pub group: AccountLoader<'info, MarginfiGroup>,
+
+    #[account(
+        mut,
+        has_one = group @ MarginfiError::InvalidGroup,
+        has_one = emissions_target_funder @ MarginfiError::Unauthorized,
+        constraint = is_marginfi_asset_tag(bank.load()?.config.asset_tag)
+            @ MarginfiError::WrongAssetTagForStandardInstructions,
+    )]
+    pub bank: AccountLoader<'info, Bank>,
+
+    pub emissions_target_funder: Signer<'info>,
 }
 
 #[derive(Accounts)]
@@ -375,4 +387,56 @@ pub struct LendingPoolEmissionsDeposit<'info> {
     pub liquidity_vault: Box<InterfaceAccount<'info, TokenAccount>>,
 
     pub token_program: Interface<'info, TokenInterface>,
+}
+
+impl<'info> LendingPoolEmissionsDeposit<'info> {
+    /// Checks `bank` can take same-mint emissions, accrues it, and moves `amount` from the funding
+    /// account into the liquidity vault.
+    fn receive_emissions(
+        &self,
+        bank: &mut Bank,
+        group: &MarginfiGroup,
+        amount: u64,
+        clock: &Clock,
+    ) -> MarginfiResult {
+        utils::validate_bank_state(
+            bank,
+            utils::InstructionKind::FailsIfPausedOrReduceState,
+            true,
+        )?;
+
+        // Reject mints with non-zero transfer fees or active transfer hooks.
+        let mint_ai = self.mint.to_account_info();
+        check!(
+            !utils::nonzero_fee(mint_ai.clone(), clock.epoch)?,
+            MarginfiError::InvalidTransfer
+        );
+        check!(
+            !utils::has_transfer_hook(mint_ai)?,
+            MarginfiError::InvalidTransfer
+        );
+
+        bank.check_min_emissions_share_supply()?;
+
+        bank.accrue_interest(
+            clock.unix_timestamp,
+            group,
+            #[cfg(not(feature = "client"))]
+            self.bank.key(),
+        )?;
+
+        transfer_checked(
+            CpiContext::new(
+                self.token_program.key(),
+                TransferChecked {
+                    from: self.emissions_funding_account.to_account_info(),
+                    to: self.liquidity_vault.to_account_info(),
+                    authority: self.depositor.to_account_info(),
+                    mint: self.mint.to_account_info(),
+                },
+            ),
+            amount,
+            self.mint.decimals,
+        )
+    }
 }

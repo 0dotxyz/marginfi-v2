@@ -31,6 +31,7 @@ use solana_sdk::{
 };
 
 pub const DEPOSIT_USDC: f64 = 1_000.0;
+pub const DEPOSIT_NATIVE: u64 = (DEPOSIT_USDC * 1_000_000.0) as u64;
 
 /// The cooldown, and so the rate window, a live-history fixture sets by default.
 pub const TEST_WINDOW: i64 = INTEREST_MAX_WINDOW_SECONDS as i64;
@@ -115,7 +116,12 @@ pub async fn fund_keeper_for_fees(test_f: &TestFixture, keeper: &Keypair) -> any
     Ok(())
 }
 
-pub async fn fund_lender(test_f: &TestFixture, bank: &BankFixture) -> anyhow::Result<()> {
+/// Deposit 1_000 USDC into `bank` from a new lender. Returns the lender's account and the token
+/// account it deposited from.
+pub async fn fund_lender(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+) -> anyhow::Result<(MarginfiAccountFixture, TokenAccountFixture)> {
     let lender = test_f.create_marginfi_account().await;
     let lender_usdc = test_f
         .usdc_mint
@@ -124,7 +130,7 @@ pub async fn fund_lender(test_f: &TestFixture, bank: &BankFixture) -> anyhow::Re
     lender
         .try_bank_deposit(lender_usdc.key, bank, 1_000.0, None)
         .await?;
-    Ok(())
+    Ok((lender, lender_usdc))
 }
 
 /// Open a USDC borrow from `bank` against fresh SOL collateral, pushing its utilization (and so its
@@ -455,6 +461,14 @@ impl RebalanceFixture {
     /// Add a same-mint bank holding 1_000 USDC of lender liquidity and no rate reading, and extend
     /// the allowlist to `[src, dst, bank]`.
     pub async fn add_bank_without_history(&self) -> anyhow::Result<BankFixture> {
+        Ok(self.add_bank_with_its_lender().await?.0)
+    }
+
+    /// [`Self::add_bank_without_history`], also returning the lender's account and the token
+    /// account it deposited from.
+    pub async fn add_bank_with_its_lender(
+        &self,
+    ) -> anyhow::Result<(BankFixture, MarginfiAccountFixture, TokenAccountFixture)> {
         let bank = self
             .test_f
             .marginfi_group
@@ -465,7 +479,7 @@ impl RebalanceFixture {
                 105,
             )
             .await?;
-        fund_lender(&self.test_f, &bank).await?;
+        let (lender, lender_usdc) = fund_lender(&self.test_f, &bank).await?;
 
         let payer = self.test_f.context.borrow().payer.pubkey();
         let update_ix = self
@@ -481,7 +495,7 @@ impl RebalanceFixture {
             )
             .await;
         self.process_as_payer(&[update_ix]).await?;
-        Ok(bank)
+        Ok((bank, lender, lender_usdc))
     }
 
     /// Price `bank` through the permissionless pulse, which also takes a rate reading.
@@ -518,6 +532,24 @@ impl RebalanceFixture {
             .create_token_account_and_mint_to(amount as f64 / 1_000_000.0)
             .await;
         bank.try_emissions_deposit_streamed(amount, seconds, funding.key)
+            .await?;
+        Ok(())
+    }
+
+    /// Fund `bank`'s emissions target with `amount` native USDC units, to pay at `apr`.
+    pub async fn target_emissions(
+        &self,
+        bank: &BankFixture,
+        amount: u64,
+        apr: u32,
+    ) -> anyhow::Result<()> {
+        let funding = self
+            .test_f
+            .usdc_mint
+            .create_token_account_and_mint_to(amount as f64 / 1_000_000.0)
+            .await;
+        bank.try_set_emissions_target(apr).await?;
+        bank.try_emissions_deposit_targeted(amount, funding.key)
             .await?;
         Ok(())
     }

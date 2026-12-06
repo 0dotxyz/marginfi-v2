@@ -234,6 +234,54 @@ async fn streamed_emissions_enter_the_readings_as_they_are_paid() -> anyhow::Res
     Ok(())
 }
 
+/// A native bank's readings take in targeted emissions as they are paid: at 1000% a year the supply
+/// grows an eighth every 394,200 seconds until the 837.675 USDC budget runs out, then stops.
+#[tokio::test]
+async fn targeted_emissions_enter_the_readings_as_they_are_paid() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc = test_f.get_bank(&BankMint::Usdc);
+    let group = &test_f.marginfi_group;
+    pin_clock(&test_f, BASE_TS).await;
+
+    let depositor = test_f.create_marginfi_account().await;
+    let depositor_usdc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(3_153.6)
+        .await;
+    depositor
+        .try_bank_deposit(depositor_usdc.key, usdc, 3_153.6, None)
+        .await?;
+    let funding = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(837.675)
+        .await;
+    usdc.try_set_emissions_target(u32::MAX).await?;
+    usdc.try_emissions_deposit_targeted(837_675_000, funding.key)
+        .await?;
+
+    let eighth = 394_200;
+    for (now, index) in [
+        (BASE_TS, I80F48::ONE),
+        (BASE_TS + eighth, I80F48::from_num(1.125)),
+        (BASE_TS + 2 * eighth, I80F48::from_num(1.265625)),
+        (BASE_TS + 3 * eighth, I80F48::from_num(1.265625)),
+    ] {
+        pin_clock(&test_f, now).await;
+        group.try_pulse_bank_price_cache(usdc).await?;
+        let bank = usdc.load().await;
+        assert_eq!(I80F48::from(bank.asset_share_value), index);
+        assert_eq!(
+            *bank.newest_rate_reading().unwrap(),
+            RateReading::new(index, I80F48::ONE, now).unwrap()
+        );
+    }
+    assert_eq!(
+        I80F48::from(usdc.load().await.emissions_target_pending),
+        I80F48::ZERO
+    );
+    Ok(())
+}
+
 /// The Drift and JupLend fixtures boot at timestamp 0, which a reading treats as never written.
 /// Their venue state is stale once it falls behind the clock, so the mocks are stamped to match.
 const VENUE_READING_TS: i64 = 1;

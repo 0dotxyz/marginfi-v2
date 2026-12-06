@@ -137,11 +137,15 @@ demand, without exposing other configuration.
 
 ### Delegate Emissions Admin
 
-A deprecated scoped admin role retained for backward compatibility.
+A scoped admin that names who sets a bank's emissions target APR.
 
 **Can do:**
-- Nothing on-chain today. This role is currently a no-op.
-- The pubkey can still be set/stored via group configuration for compatibility.
+- Name the `emissions_target_funder` of any native bank, or clear it (via
+  `lending_pool_set_emissions_target_funder`). Clearing it sets the bank's target APR to zero.
+
+No instruction lets it set a target APR above zero, but it can name any key as funder, its own
+included. Treat it as holding the funder's powers over every native bank in the group. See
+[Emissions Target Funder](#emissions-target-funder).
 
 ### Metadata Admin
 
@@ -182,6 +186,31 @@ the `global_fee_admin`.
 - Set or clear other admins
 - Manually unpause before the pause auto-expires
 
+## Emissions Target Funder
+
+The `emissions_target_funder` is stored on each native `Bank` and named by the group's
+`delegate_emissions_admin`. It is intended for the party that pays the bank's emissions target,
+such as the token's issuer.
+
+**Can do:**
+- Set the bank's `emissions_target_apr`, from 0 to 1000% (via
+  `lending_pool_set_emissions_target_apr`). Durable-nonce transactions are accepted.
+
+**Cannot do:**
+- Move the target's budget anywhere but to the bank's depositors. No instruction withdraws it.
+
+The funder decides how fast the budget is paid, and it is paid on every deposit in the bank, the
+funder's own included. A funder that holds most of a bank's deposits can raise the APR and collect
+most of the budget, whoever funded it. For example, a bank holds 1,000,000 tokens and a budget of
+100,000. A funder that deposits 9,000,000 and sets 1000% is paid 90% of that budget in under nine
+hours. Anyone adding to a budget relies on the bank's funder, and on the group's
+`delegate_emissions_admin`, which can replace the funder.
+
+A new funder takes over the APR as it is set. A bank with no funder has no target: clearing the
+funder sets the APR to zero, and targeted deposits are refused while it is zero. A budget left
+unpaid stays in the bank until a funder sets an APR again.
+See the [Emissions Guide](../USER/EMISSIONS.md).
+
 ## Protocol Panic-Pause
 
 When the `global_fee_admin` or `pause_delegate_admin` invokes `panic_pause`, the protocol enters a
@@ -202,6 +231,8 @@ All normal user flows are disabled:
   with the `PERMISSIONLESS_BAD_DEBT_SETTLEMENT` flag)
 - Bank configuration changes (`LendingPoolConfigureBank` and
   `LendingPoolConfigureBankGov`)
+- Same-bank emissions deposits, emissions target APR changes and naming a bank's emissions target
+  funder
 
 ### Permitted while paused (admin exceptions)
 
@@ -268,6 +299,8 @@ Some instructions can be called by anyone:
   liquidation of an unhealthy account.
 - **`HandleBankruptcy`** - Only permissionless if the bank has the
   `PERMISSIONLESS_BAD_DEBT_SETTLEMENT` flag set.
+- **`LendingPoolEmissionsDeposit`** - Anyone can deposit emissions in a native bank's own token:
+  paid at once, streamed over 1 to 30 days, or added to the budget of the bank's emissions target.
 - **Interest accrual** - Happens automatically when any user interacts with a bank.
 
 ## Special Account States
@@ -310,7 +343,9 @@ For more details see the [Receivership Liquidation Guide](../RISK_AND_LIQUIDATOR
 | Configure deleverage withdraw daily limit | `admin` or `delegate_limit_admin` |
 | Settle group rate limiter batches | `delegate_flow_admin` |
 | Settle deleverage withdraw batches | `delegate_flow_admin` |
-| Configure emissions | Deprecated / no-op (no active authority path) |
+| Name a bank's emissions target funder | `delegate_emissions_admin` |
+| Set a bank's emissions target APR | The bank's `emissions_target_funder` |
+| Deposit same-bank emissions (at once, streamed or targeted) | Anyone |
 | Configure e-mode / same-asset e-mode | `governance_admin` |
 | Configure variable-borrow premiums | `admin` |
 | Clear a tripped circuit breaker | `admin` or `risk_admin` |

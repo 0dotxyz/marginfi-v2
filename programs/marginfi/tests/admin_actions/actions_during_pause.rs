@@ -217,6 +217,35 @@ async fn accrue_bank_interest_blocked_during_pause() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// While the protocol is paused a bank's funder cannot change its emissions target APR, and the
+/// emissions admin cannot name another funder or clear it.
+#[tokio::test]
+async fn emissions_target_changes_blocked_during_pause() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    usdc_bank.try_set_emissions_target(u32::MAX).await?;
+
+    test_f.marginfi_group.try_panic_pause().await?;
+    test_f.marginfi_group.try_propagate_fee_state().await?;
+
+    // The payer is both the group's emissions admin and the bank's funder.
+    let payer = test_f.payer_keypair();
+    let result = usdc_bank.try_set_emissions_target_apr(&payer, 0).await;
+    assert_custom_error!(result.unwrap_err(), MarginfiError::ProtocolPaused);
+    for new_funder in [Pubkey::new_unique(), Pubkey::default()] {
+        let result = usdc_bank
+            .try_set_emissions_target_funder(&payer, new_funder)
+            .await;
+        assert_custom_error!(result.unwrap_err(), MarginfiError::ProtocolPaused);
+    }
+
+    let bank = usdc_bank.load().await;
+    assert_eq!(bank.emissions_target_apr, u32::MAX);
+    assert_eq!(bank.emissions_target_funder, payer.pubkey());
+
+    Ok(())
+}
+
 /// Permissionless liquidation still fails during pause.
 #[tokio::test]
 async fn liquidation_still_blocked_during_pause() -> anyhow::Result<()> {

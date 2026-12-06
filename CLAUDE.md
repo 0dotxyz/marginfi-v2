@@ -1,15 +1,19 @@
 ## Build Notes
 
-- Toolchain: Rust `1.90.0` (`rust-toolchain.toml`), Anchor CLI `1.0.2`
-  (`Anchor.toml`), Agave/Solana CLI `3.1.13`, Node `24.15.0`, Yarn `4.14.1`.
+- Toolchain: Rust `1.95.0` (`rust-toolchain.toml`), Anchor CLI `1.2.2`
+  (`Anchor.toml`), Agave/Solana CLI `4.1.2`, Node `24.15.0`, Yarn `4.14.1`. CI pins the same
+  versions in `.github/workflows/test.yaml`.
+- Every `anchor build` takes `--arch v3` (sBPF v3), as in CI. `error: unexpected argument '--arch'` means the shell's Anchor CLI is older than `1.2.2`.
 - Quick `cargo check` of the program: `cargo check -p marginfi --no-default-features --features custom-heap`
-- Full SBF build for TS tests: `anchor build -p marginfi -- --no-default-features --features custom-heap` (produces `target/deploy/marginfi.so` with the **localnet** program ID and refreshes `target/idl/marginfi.json` + `target/types/marginfi.ts`)
-- The TS test runner also needs the mocks IDL: `anchor build -p mocks --ignore-keys` (run once, or after touching `programs/mocks`)
+- Full SBF build for TS tests: `anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap` (produces `target/deploy/marginfi.so` with the **localnet** program ID and refreshes `target/idl/marginfi.json` + `target/types/marginfi.ts`)
+- The TS test runner also needs the mocks IDL: `anchor build --arch v3 -p mocks --ignore-keys` (run once, or after touching `programs/mocks`)
+- It also loads the transfer hook program: `anchor build --arch v3 -p test_transfer_hook --no-idl` (run once, or after touching `programs/test_transfer_hook`)
+- If `rootHooks` fails with `Failed to add program: invalid account data for instruction`, a `.so` in `target/deploy` was built without `--arch v3`, or `node_modules` holds a LiteSVM older than the `1.6.1` in `yarn.lock`: rebuild, and run `yarn install --immutable`.
 - If `anchor build` fails with `found invalid metadata files for crate juplend_mocks`, delete the stale rlib and rebuild:
   ```sh
   find target/debug/deps -name "libjuplend_mocks*" -delete
-  anchor build -p mocks --ignore-keys
-  anchor build -p marginfi -- --no-default-features --features custom-heap
+  anchor build --arch v3 -p mocks --ignore-keys
+  anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap
   ```
 
 ## Test Notes
@@ -19,10 +23,10 @@ There are two distinct test stacks. They require **two separate `.so` builds** b
 ### TypeScript / anchor tests (LiteSVM, `tests/*.spec.ts`)
 
 - Expects the **localnet** program ID (`2jGhuVUuy3umdzByFx8sNWUAaf5vaeuDm78RDPEnhrMr`) baked into `target/deploy/marginfi.so`.
-- Build with: `anchor build -p marginfi -- --no-default-features --features custom-heap` (Build B above).
+- Build with: `anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap` (Build B above).
 - Run a slice: `anchor run basic-tests` (or `kamino-tests` / `drift-tests` / `solend-tests` / `juplend-tests` / `emode-tests` / `pyth-tests` / `limits-tests` / `staked-tests` / `bankruptcy-tests` / `all-tests` — see `Anchor.toml [scripts]`).
 - Run a single spec: `RUST_LOG= yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/16_orders.spec.ts --exit --require tests/rootHooks.ts`
-- If a TS test fails in `AccountsResolver.resolve` with *"Unresolved accounts: ..."*, the on-disk IDL is stale — rerun `anchor build -p marginfi` to regenerate `target/idl/marginfi.json` and `target/types/marginfi.ts`.
+- If a TS test fails in `AccountsResolver.resolve` with *"Unresolved accounts: ..."*, the on-disk IDL is stale: rerun `anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap` to regenerate `target/idl/marginfi.json` and `target/types/marginfi.ts`.
 - **CI-only `BigInt` failure (Linux V8).** `BigInt(someBN.toString())` and BN `.toString()` on multi-word values get miscompiled by V8 on the CI Linux runner, emitting a corrupt string like `"1000000000NaN"` (→ `SyntaxError: Cannot convert 1000000000NaN to a BigInt`). It is **invisible on macOS**, so it only ever surfaces in CI. Convert BNs with `bnToBigIntSafe` / `bnToDecimalStringSafe` from `tests/utils/bn-utils.ts` (they read the BN bytes directly, bypassing base-10 `toString()`); never feed `bn.toString()` into `BigInt()` or compare a BN's `.toString()` in assertions. Smaller (single-word) BNs don't trip it, so passing specs are still latent risks.
 - **CI-only silent hang (Linux V8 + bignumber.js).** A bignumber.js operation on a value with a long fractional expansion — typically anything out of `wrappedI80F48toBigNumber`, which carries 48 fractional bits — gets compiled into an uninterruptible loop by V8 on the CI Linux runner. Confirmed for `.times()` (k08, `f702dfa4`) and `.div()` (`01_rebalanceOrders.spec.ts`). It blocks the event loop, so there is **no exception, no mocha timeout, and no further output**; the job runs to its `timeout-minutes` cap and the log stops mid-suite, which reads like a hang in whatever ran last. Invisible on macOS, and not reproducible under Rosetta (no AVX) — it needs a real x86-64 Linux runner. Do fixed-point test math in `bigint` via `tests/utils/bn-utils.ts` (`toI80Scaled`, `nativeToI80Scaled`, `mulI80`, `divI80`) and compare bigints directly; don't route I80F48 values through bignumber.js.
 - **Reading a hung CI log.** Node writes stdout synchronously to a tty but asynchronously to a pipe, and the LiteSVM step pipes through `tee`. When the event loop blocks, everything still queued in that pipe is lost, so the last visible line can be well before the code that actually wedged — do not trust it. To get the real trace, run the suite under a pty (`script -q -e -c "<cmd>" /dev/null`), which makes writes synchronous. Bisecting the wedge with `console.log` checkpoints only works once output is synchronous.
@@ -73,8 +77,9 @@ These don't need a `.so` and don't hit either of the two stacks above.
 ```sh
 # 1. Build both targets
 ./scripts/build-workspace.sh                                          # mainnet ID → target/sbf/deploy
-anchor build -p mocks --ignore-keys
-anchor build -p marginfi -- --no-default-features --features custom-heap   # localnet ID → target/deploy
+anchor build --arch v3 -p mocks --ignore-keys
+anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap   # localnet ID → target/deploy
+anchor build --arch v3 -p test_transfer_hook --no-idl
 
 # 2. Run both stacks
 ./scripts/test-program.sh all   # Rust integration

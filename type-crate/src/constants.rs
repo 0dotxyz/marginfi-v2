@@ -135,6 +135,8 @@ const _: () = assert!(
 pub const EMISSIONS_STREAM_MIN_SECONDS: u64 = 86_400; // 1 day
 /// Longest period a streamed emissions deposit can be paid over.
 pub const EMISSIONS_STREAM_MAX_SECONDS: u64 = 2_592_000; // 30 days
+/// Shortest runway at which rate checks count streamed and targeted emissions at their whole rate.
+pub const EMISSIONS_MIN_RUNWAY_SECONDS: u64 = 86_400; // 1 day
 
 /// Default seconds between fills on a borrow order, used when the user does not set one.
 pub const BORROW_ORDER_DEFAULT_COOLDOWN_SECONDS: u32 = 3_600; // 1 hour

@@ -32,6 +32,7 @@ import {
 import { assert } from "chai";
 import {
   assertBNEqual,
+  assertKeysEqual,
   getTokenBalance,
   expectFailedTxWithError,
 } from "../../utils/genericTests";
@@ -41,6 +42,8 @@ import {
   configureBankOracle,
   lendingPoolEmissionsDeposit,
   lendingPoolEmissionsDepositStreamed,
+  lendingPoolSetEmissionsTargetApr,
+  lendingPoolSetEmissionsTargetFunder,
   panicPause,
   panicUnpause,
   propagateFeeState,
@@ -56,6 +59,7 @@ import {
   EMISSIONS_STREAM_MIN_SECONDS,
   ORACLE_CONF_INTERVAL,
   ORACLE_SETUP_PYTH_PUSH,
+  u32_MAX,
 } from "../../utils/types";
 import { wrappedI80F48toBigNumber } from "@mrgnlabs/mrgn-common";
 import { BankrunProvider } from "../../utils/litesvm";
@@ -69,6 +73,7 @@ import {
 import { accountInit } from "../../utils/user-instructions";
 import { dummyIx } from "../../utils/bankrunConnection";
 import { nativeToI80Scaled, toI80Scaled } from "../../utils/bn-utils";
+import { nameEmissionsTargetFunder } from "../../utils/emissions-target";
 
 function assertSameBankDeposit(
   sharesBefore: { value: number[] },
@@ -596,6 +601,27 @@ describe("Same-bank deposit - T22", () => {
     );
   };
 
+  const targetBudget = new BN(10 * 10 ** T22_DECIMALS);
+
+  const t22FundingAccount = () =>
+    getAssociatedTokenAddressSync(
+      t22Mint.publicKey,
+      depositor,
+      false,
+      TOKEN_2022_PROGRAM_ID
+    );
+
+  const depositT22Targeted = (amount: BN) =>
+    program.methods
+      .lendingPoolEmissionsDepositTargeted(amount)
+      .accounts({
+        bank: t22BankKeypair.publicKey,
+        depositor,
+        emissionsFundingAccount: t22FundingAccount(),
+        tokenProgram: TOKEN_2022_PROGRAM_ID,
+      })
+      .instruction();
+
   before(async () => {
     program = bankrunProgram;
     provider = bankRunProvider;
@@ -643,12 +669,7 @@ describe("Same-bank deposit - T22", () => {
       )
     );
 
-    const ata = getAssociatedTokenAddressSync(
-      t22Mint.publicKey,
-      depositor,
-      false,
-      TOKEN_2022_PROGRAM_ID
-    );
+    const ata = t22FundingAccount();
     await provider.sendAndConfirm(
       new Transaction().add(
         createAssociatedTokenAccountInstruction(
@@ -771,12 +792,7 @@ describe("Same-bank deposit - T22", () => {
           .accounts({
             bank: bankKey,
             depositor,
-            emissionsFundingAccount: getAssociatedTokenAddressSync(
-              t22Mint.publicKey,
-              depositor,
-              false,
-              TOKEN_2022_PROGRAM_ID
-            ),
+            emissionsFundingAccount: t22FundingAccount(),
             tokenProgram: TOKEN_2022_PROGRAM_ID,
           })
           .instruction()
@@ -799,6 +815,122 @@ describe("Same-bank deposit - T22", () => {
     assertBNEqual(
       bankAfter.emissionsStreamSeconds,
       EMISSIONS_STREAM_MIN_SECONDS
+    );
+  });
+
+  it("targeted emissions deposit fails while the bank has no target APR", async () => {
+    // The deposits above spent the depositor's balance.
+    await provider.sendAndConfirm(
+      new Transaction().add(
+        createMintToInstruction(
+          t22Mint.publicKey,
+          t22FundingAccount(),
+          depositor,
+          BigInt(targetBudget.toNumber()),
+          [],
+          TOKEN_2022_PROGRAM_ID
+        )
+      )
+    );
+    const ix = await depositT22Targeted(targetBudget);
+
+    await expectFailedTxWithError(
+      async () => {
+        await provider.sendAndConfirm(new Transaction().add(ix));
+      },
+      "EmissionsUpdateError",
+      6034
+    );
+  });
+
+  it("(user) names the emissions target funder - should fail", async () => {
+    await expectFailedTxWithError(
+      async () => {
+        await users[0].mrgnProgram.provider.sendAndConfirm(
+          new Transaction().add(
+            await lendingPoolSetEmissionsTargetFunder(users[0].mrgnProgram, {
+              bank: t22BankKeypair.publicKey,
+              funder: users[0].wallet.publicKey,
+            })
+          )
+        );
+      },
+      "Unauthorized",
+      6042
+    );
+  });
+
+  it("only the funder the emissions admin names sets the target APR", async () => {
+    const bankKey = t22BankKeypair.publicKey;
+    await nameEmissionsTargetFunder(bankKey, depositor);
+
+    await expectFailedTxWithError(
+      async () => {
+        await users[0].mrgnProgram.provider.sendAndConfirm(
+          new Transaction().add(
+            await lendingPoolSetEmissionsTargetApr(users[0].mrgnProgram, {
+              bank: bankKey,
+              apr: u32_MAX,
+            })
+          )
+        );
+      },
+      "Unauthorized",
+      6042
+    );
+
+    await provider.sendAndConfirm(
+      new Transaction().add(
+        await lendingPoolSetEmissionsTargetApr(program, {
+          bank: bankKey,
+          apr: u32_MAX,
+        })
+      )
+    );
+    const bank = await program.account.bank.fetch(bankKey);
+    assertKeysEqual(bank.emissionsTargetFunder, depositor);
+    assert.equal(bank.emissionsTargetApr, u32_MAX);
+  });
+
+  it("targeted emissions deposit waits to be paid at the target APR", async () => {
+    const bankKey = t22BankKeypair.publicKey;
+    const [liquidityVault] = deriveLiquidityVault(program.programId, bankKey);
+    const bankBefore = await program.account.bank.fetch(bankKey);
+    const liquidityVaultBefore = await getTokenBalance(
+      provider,
+      liquidityVault
+    );
+
+    await provider.sendAndConfirm(
+      new Transaction().add(await depositT22Targeted(targetBudget))
+    );
+
+    const bankAfter = await program.account.bank.fetch(bankKey);
+    assert.equal(
+      (await getTokenBalance(provider, liquidityVault)) - liquidityVaultBefore,
+      targetBudget.toNumber()
+    );
+    assert.equal(
+      toI80Scaled(bankAfter.assetShareValue),
+      toI80Scaled(bankBefore.assetShareValue)
+    );
+    assert.equal(
+      toI80Scaled(bankAfter.emissionsTargetPending),
+      nativeToI80Scaled(targetBudget)
+    );
+    assert.equal(bankAfter.emissionsTargetApr, u32_MAX);
+  });
+
+  it("clearing the emissions target funder sets the target APR to zero", async () => {
+    const bankKey = t22BankKeypair.publicKey;
+    await nameEmissionsTargetFunder(bankKey, PublicKey.default);
+
+    const bank = await program.account.bank.fetch(bankKey);
+    assertKeysEqual(bank.emissionsTargetFunder, PublicKey.default);
+    assert.equal(bank.emissionsTargetApr, 0);
+    assert.equal(
+      toI80Scaled(bank.emissionsTargetPending),
+      nativeToI80Scaled(targetBudget)
     );
   });
 

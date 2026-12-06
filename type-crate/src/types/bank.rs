@@ -265,8 +265,18 @@ pub struct Bank {
     pub emissions_stream_pending: WrappedI80F48,
     /// Seconds of accrual left to pay `emissions_stream_pending` over.
     pub emissions_stream_seconds: u64,
+    /// Native units deposited by `lending_pool_emissions_deposit_targeted`, held in the liquidity
+    /// vault but not yet added to `asset_share_value`.
+    pub emissions_target_pending: WrappedI80F48,
+    /// The key that sets `emissions_target_apr`, named by the group's `delegate_emissions_admin`.
+    /// While it is the default key, that APR is zero.
+    pub emissions_target_funder: Pubkey,
+    /// Yearly rate on the bank's deposits that accrual pays `emissions_target_pending` out at,
+    /// encoded via `milli_to_u32` (0-1000%).
+    pub emissions_target_apr: u32,
+    pub _pad4: [u8; 12],
 
-    pub _reserved0: [[u64; 8]; 25],
+    pub _reserved0: [[u64; 8]; 24],
 }
 
 impl Bank {

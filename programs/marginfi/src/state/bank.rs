@@ -16,7 +16,7 @@ use crate::{
             InterestRateStateChanges,
         },
         price::OraclePriceWithMultiplier,
-        rate::{debt_index_of, emissions_stream_rate, yield_index_of},
+        rate::{debt_index_of, emissions_stream_rate, emissions_target_rate, yield_index_of},
     },
     utils::is_integration_asset_tag,
 };
@@ -234,8 +234,19 @@ pub trait BankImpl {
     fn pay_emissions_at_once(&mut self, amount: u64) -> MarginfiResult;
     fn stream_emissions(&mut self, amount: u64, seconds: u64) -> MarginfiResult;
     fn pay_streamed_emissions(&mut self, seconds: u64) -> MarginfiResult;
+    fn fund_emissions_target(&mut self, amount: u64) -> MarginfiResult;
+    fn pay_targeted_emissions(&mut self, seconds: u64) -> MarginfiResult;
+    fn set_emissions_target_apr(
+        &mut self,
+        apr: u32,
+        current_timestamp: i64,
+        group: &MarginfiGroup,
+        #[cfg(not(feature = "client"))] bank: Pubkey,
+    ) -> MarginfiResult;
+    fn emissions_paused(&self) -> MarginfiResult<bool>;
     fn emissions_under_share_value_limit(&self) -> MarginfiResult<bool>;
     fn check_emissions_under_share_value_limit(&self) -> MarginfiResult;
+    fn check_min_emissions_share_supply(&self) -> MarginfiResult;
     fn update_cache_price(
         &mut self,
         oracle_price: Option<OraclePriceWithMultiplier>,
@@ -736,6 +747,7 @@ impl BankImpl for Bank {
             return Ok(());
         }
         self.pay_streamed_emissions(time_delta)?;
+        self.pay_targeted_emissions(time_delta)?;
 
         let total_assets = self.get_asset_amount(self.total_asset_shares.into())?;
         let total_liabilities = self.get_liability_amount(self.total_liability_shares.into())?;
@@ -928,10 +940,7 @@ impl BankImpl for Bank {
     /// pauses under `MIN_EMISSIONS_SHARE_SUPPLY` shares and while it is over the share value limit.
     fn pay_streamed_emissions(&mut self, seconds: u64) -> MarginfiResult {
         let left = self.emissions_stream_seconds;
-        if left == 0
-            || I80F48::from(self.total_asset_shares) < MIN_EMISSIONS_SHARE_SUPPLY
-            || !self.emissions_under_share_value_limit()?
-        {
+        if left == 0 || self.emissions_paused()? {
             return Ok(());
         }
         let pending = I80F48::from(self.emissions_stream_pending);
@@ -949,13 +958,76 @@ impl BankImpl for Bank {
         Ok(())
     }
 
-    /// True if the share value stays under `MAX_EMISSIONS_ASSET_SHARE_VALUE` with the whole
-    /// emissions stream paid at the current share supply.
+    /// Adds `amount` to the budget `emissions_target_apr` is paid from.
+    fn fund_emissions_target(&mut self, amount: u64) -> MarginfiResult {
+        check!(
+            self.emissions_target_apr != 0,
+            MarginfiError::EmissionsUpdateError,
+            "Bank has no emissions target APR"
+        );
+        self.emissions_target_pending = I80F48::from(self.emissions_target_pending)
+            .checked_add(I80F48::from_num(amount))
+            .ok_or_else(math_error!())?
+            .into();
+        self.check_emissions_under_share_value_limit()
+    }
+
+    /// Pays depositors `seconds` of `emissions_target_apr` on the bank's deposits through
+    /// `asset_share_value`, until the budget runs out. It pauses where the emissions stream does.
+    fn pay_targeted_emissions(&mut self, seconds: u64) -> MarginfiResult {
+        let pending = I80F48::from(self.emissions_target_pending);
+        if pending == I80F48::ZERO || self.emissions_target_apr == 0 || self.emissions_paused()? {
+            return Ok(());
+        }
+        let paid = emissions_target_rate(self)?
+            .saturating_mul(I80F48::from_num(seconds))
+            .min(pending);
+        self.pay_depositors(paid)?;
+        self.emissions_target_pending = (pending - paid).into();
+        Ok(())
+    }
+
+    /// Sets the yearly rate the emissions target's budget is paid at. It accrues first, so what
+    /// accrued before the change is paid at the rate it accrued under.
+    fn set_emissions_target_apr(
+        &mut self,
+        apr: u32,
+        current_timestamp: i64,
+        group: &MarginfiGroup,
+        #[cfg(not(feature = "client"))] bank: Pubkey,
+    ) -> MarginfiResult {
+        self.accrue_interest(
+            current_timestamp,
+            group,
+            #[cfg(not(feature = "client"))]
+            bank,
+        )?;
+        msg!(
+            "Set emissions target APR from {} to {} (u32, out of 1000%)",
+            self.emissions_target_apr,
+            apr
+        );
+        self.emissions_target_apr = apr;
+        self.update_bank_cache(group)
+    }
+
+    /// True while streamed and targeted emissions are paused: the bank is under
+    /// `MIN_EMISSIONS_SHARE_SUPPLY` shares, or over the share value limit.
+    fn emissions_paused(&self) -> MarginfiResult<bool> {
+        Ok(
+            I80F48::from(self.total_asset_shares) < MIN_EMISSIONS_SHARE_SUPPLY
+                || !self.emissions_under_share_value_limit()?,
+        )
+    }
+
+    /// True if the share value stays under `MAX_EMISSIONS_ASSET_SHARE_VALUE` with all pending
+    /// emissions, streamed and targeted, paid at the current share supply.
     fn emissions_under_share_value_limit(&self) -> MarginfiResult<bool> {
         let shares = I80F48::from(self.total_asset_shares);
         Ok(self
             .get_asset_amount(shares)?
             .checked_add(self.emissions_stream_pending.into())
+            .and_then(|paid| paid.checked_add(self.emissions_target_pending.into()))
             .is_some_and(|paid| paid < MAX_EMISSIONS_ASSET_SHARE_VALUE.saturating_mul(shares)))
     }
 
@@ -964,6 +1036,17 @@ impl BankImpl for Bank {
             self.emissions_under_share_value_limit()?,
             MarginfiError::EmissionsUpdateError,
             "Emissions would raise asset share value to or above the limit"
+        );
+        Ok(())
+    }
+
+    /// Fails for a bank under `MIN_EMISSIONS_SHARE_SUPPLY` shares. An emissions deposit raises the
+    /// share value by `amount / total_asset_shares`, which this floor bounds.
+    fn check_min_emissions_share_supply(&self) -> MarginfiResult {
+        check!(
+            I80F48::from(self.total_asset_shares) >= MIN_EMISSIONS_SHARE_SUPPLY,
+            MarginfiError::EmissionsUpdateError,
+            "Bank share supply is too small to accept emissions"
         );
         Ok(())
     }
@@ -1468,12 +1551,6 @@ impl BankImpl for Bank {
         Ok(())
     }
 
-    /// Socialize a loss of `loss_amount` among depositors, the `total_deposit_shares` stays the
-    /// same, but total value of deposits is reduced by `loss_amount`;
-    ///
-    /// In cases where assets < liabilities, the asset share value will be set to zero, but cannot
-    /// go negative. Effectively, depositors forfeit their entire deposit AND all earned interest in
-    /// this case.
     /// Raises `asset_share_value` so the current shares hold `amount` more native units.
     fn pay_depositors(&mut self, amount: I80F48) -> MarginfiResult {
         let shares = I80F48::from(self.total_asset_shares);
@@ -1486,6 +1563,12 @@ impl BankImpl for Bank {
         Ok(())
     }
 
+    /// Socialize a loss of `loss_amount` among depositors, the `total_deposit_shares` stays the
+    /// same, but total value of deposits is reduced by `loss_amount`;
+    ///
+    /// In cases where assets < liabilities, the asset share value will be set to zero, but cannot
+    /// go negative. Effectively, depositors forfeit their entire deposit AND all earned interest in
+    /// this case.
     fn socialize_loss(&mut self, loss_amount: I80F48) -> MarginfiResult<bool> {
         let mut kill_bank = false;
         let total_asset_shares: I80F48 = self.total_asset_shares.into();
@@ -1619,6 +1702,12 @@ impl BankImpl for Bank {
             }
         }
     }
+}
+
+/// Emissions that lift `MIN_EMISSIONS_SHARE_SUPPLY` shares from a share value of 1 to exactly
+/// `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
+pub fn emissions_up_to_share_value_limit() -> u64 {
+    ((MAX_EMISSIONS_ASSET_SHARE_VALUE - I80F48::ONE) * MIN_EMISSIONS_SHARE_SUPPLY).to_num()
 }
 
 #[cfg(test)]
@@ -2796,13 +2885,6 @@ mod cb_tests {
     }
 }
 
-/// Emissions that lift `MIN_EMISSIONS_SHARE_SUPPLY` shares from a share value of 1 to exactly
-/// `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
-#[cfg(test)]
-pub(crate) fn emissions_up_to_share_value_limit() -> u64 {
-    ((MAX_EMISSIONS_ASSET_SHARE_VALUE - I80F48::ONE) * MIN_EMISSIONS_SHARE_SUPPLY).to_num()
-}
-
 /// `stream_emissions` adds deposits to a native bank's emissions stream and
 /// `pay_streamed_emissions` pays it into `asset_share_value`. Every figure is exact in I80F48.
 #[cfg(test)]
@@ -2884,7 +2966,7 @@ mod emissions_stream {
         assert_eq!(bank, ended);
     }
 
-    /// The supply floor holds the stream: just under it nothing is paid and no second is spent, on
+    /// The supply floor pauses the stream: just under it nothing is paid and no second is spent, on
     /// it the second is paid.
     #[test]
     fn the_stream_pauses_under_the_minimum_share_supply() {
@@ -2899,7 +2981,7 @@ mod emissions_stream {
         assert_eq!(bank.emissions_stream_seconds, 9);
     }
 
-    /// The stream holds while paying all of it would take the share value to `LIMIT`: one unit
+    /// The stream pauses while paying all of it would take the share value to `LIMIT`: one unit
     /// under pays in full, on it and one over nothing is paid and no second is spent.
     #[test]
     fn the_stream_pauses_while_paying_it_all_would_reach_the_share_value_limit() {
@@ -2941,8 +3023,8 @@ mod emissions_stream {
         );
     }
 
-    /// Past any token supply the limit check holds the stream, it never fails: 2^70 shares, where
-    /// a thousand times the supply saturates, pay the largest stream, and a total that overflows holds.
+    /// Past any token supply the limit check never fails: 2^70 shares, where a thousand times the
+    /// supply saturates, pay the largest stream, and a total that overflows pauses the stream.
     #[test]
     fn the_limit_check_saturates_past_any_token_supply() {
         let shares = I80F48::ONE << 70;
@@ -3074,6 +3156,371 @@ mod emissions_stream {
     }
 }
 
+/// `fund_emissions_target` adds to a native bank's emissions target budget and
+/// `pay_targeted_emissions` pays it into `asset_share_value`. Every figure is exact in I80F48.
+#[cfg(test)]
+mod emissions_target {
+    use super::*;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::constants::SECONDS_PER_YEAR;
+
+    const MIN: I80F48 = MIN_EMISSIONS_SHARE_SUPPLY;
+    const LIMIT: I80F48 = MAX_EMISSIONS_ASSET_SHARE_VALUE;
+    /// The highest APR, 1000% a year. It decodes to exactly 10.
+    const TOP_APR: u32 = u32::MAX;
+    /// Native units of deposits `TOP_APR` pays one unit a second on: a tenth of a year's seconds.
+    const UNIT_A_SECOND: u64 = 3_153_600;
+
+    /// A bank of `shares` at a share value of 1, with `budget` to pay at `apr`.
+    fn targeting_bank(shares: I80F48, budget: u64, apr: u32) -> Bank {
+        let mut bank = Bank::zeroed();
+        bank.asset_share_value = I80F48::ONE.into();
+        bank.liability_share_value = I80F48::ONE.into();
+        bank.total_asset_shares = shares.into();
+        bank.emissions_target_pending = I80F48::from_num(budget).into();
+        bank.emissions_target_apr = apr;
+        bank
+    }
+
+    /// A bank of `UNIT_A_SECOND` deposits, with `budget` to pay at `apr`.
+    fn unit_a_second_bank(budget: u64, apr: u32) -> Bank {
+        targeting_bank(I80F48::from_num(UNIT_A_SECOND), budget, apr)
+    }
+
+    fn pending(bank: &Bank) -> I80F48 {
+        bank.emissions_target_pending.into()
+    }
+
+    fn share_value(bank: &Bank) -> I80F48 {
+        bank.asset_share_value.into()
+    }
+
+    /// At one unit a second, 1,576,800 seconds pay half the deposits: the share value reaches 1.5.
+    #[test]
+    fn each_second_pays_the_apr_on_the_deposits() {
+        let mut bank = unit_a_second_bank(2_000_000, TOP_APR);
+        bank.pay_targeted_emissions(1_576_800).unwrap();
+
+        assert_eq!(share_value(&bank), I80F48::from_num(1.5));
+        assert_eq!(pending(&bank), I80F48::from_num(423_200));
+        assert_eq!(bank.emissions_target_apr, TOP_APR);
+    }
+
+    /// Twice the deposits earn the same APR and spend the budget twice as fast: over 788,400
+    /// seconds both share values reach 1.25, on 788,400 units and on 1,576,800.
+    #[test]
+    fn more_deposits_earn_the_same_apr_and_spend_the_budget_sooner() {
+        for (supply, paid) in [(UNIT_A_SECOND, 788_400), (2 * UNIT_A_SECOND, 1_576_800)] {
+            let mut bank = targeting_bank(I80F48::from_num(supply), 2_000_000, TOP_APR);
+            bank.pay_targeted_emissions(788_400).unwrap();
+
+            assert_eq!(share_value(&bank), I80F48::from_num(1.25));
+            assert_eq!(pending(&bank), I80F48::from_num(2_000_000 - paid));
+        }
+    }
+
+    /// 2,522,880 shares at a share value of 1.25 hold 3,153,600 tokens, so 788,400 seconds pay
+    /// 788,400: 3,942,000 tokens, 1.5625 a share.
+    #[test]
+    fn the_apr_is_paid_on_the_tokens_the_shares_are_worth() {
+        let shares = I80F48::from_num(2_522_880);
+        let mut bank = targeting_bank(shares, 1_000_000, TOP_APR);
+        bank.asset_share_value = I80F48::from_num(1.25).into();
+        bank.pay_targeted_emissions(788_400).unwrap();
+
+        assert_eq!(pending(&bank), I80F48::from_num(211_600));
+        assert_eq!(
+            bank.get_asset_amount(shares).unwrap(),
+            I80F48::from_num(3_942_000)
+        );
+        assert_eq!(share_value(&bank), I80F48::from_num(1.5625));
+    }
+
+    /// After the share value reaches 1.5 a second pays 1.5 units, so 788,400 seconds would pay
+    /// 1,182,600 of the 788,400 pending. The APR stays set once the budget is spent.
+    #[test]
+    fn a_span_past_the_end_pays_what_is_pending_and_keeps_the_apr() {
+        let mut bank = unit_a_second_bank(2_365_200, TOP_APR);
+        bank.pay_targeted_emissions(1_576_800).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(788_400));
+
+        bank.pay_targeted_emissions(788_400).unwrap();
+        assert_eq!(share_value(&bank), I80F48::from_num(1.75));
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(bank.emissions_target_apr, TOP_APR);
+
+        let spent = bank;
+        bank.pay_targeted_emissions(10).unwrap();
+        assert_eq!(bank, spent);
+    }
+
+    #[test]
+    fn the_budget_runs_out_on_the_second_that_pays_its_last_unit() {
+        let mut bank = unit_a_second_bank(1_000, TOP_APR);
+        bank.pay_targeted_emissions(999).unwrap();
+        assert_eq!(pending(&bank), I80F48::ONE);
+
+        let mut bank = unit_a_second_bank(1_000, TOP_APR);
+        bank.pay_targeted_emissions(1_000).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+    }
+
+    /// A budget with no APR pays nothing, and pays from the second an APR is set.
+    #[test]
+    fn a_zero_apr_keeps_the_budget() {
+        let mut bank = unit_a_second_bank(1_000, 0);
+        let before = bank;
+        bank.pay_targeted_emissions(u64::MAX).unwrap();
+        assert_eq!(bank, before);
+
+        bank.emissions_target_apr = TOP_APR;
+        bank.pay_targeted_emissions(400).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(600));
+    }
+
+    /// The supply floor pauses the budget: just under it nothing is paid, on it the second is paid.
+    #[test]
+    fn the_target_pauses_under_the_minimum_share_supply() {
+        let mut bank = targeting_bank(MIN - I80F48::DELTA, 5_120, TOP_APR);
+        let before = bank;
+        bank.pay_targeted_emissions(1).unwrap();
+        assert_eq!(bank, before);
+
+        bank.total_asset_shares = MIN.into();
+        bank.pay_targeted_emissions(1).unwrap();
+        let paid = I80F48::from_num(10) * MIN / SECONDS_PER_YEAR;
+        assert_eq!(pending(&bank), I80F48::from_num(5_120) - paid);
+    }
+
+    /// The budget pauses while paying all of it would take the share value to `LIMIT`: one unit
+    /// under pays in full, on it and one over nothing is paid.
+    #[test]
+    fn the_target_pauses_while_paying_it_all_would_reach_the_share_value_limit() {
+        let on_limit = emissions_up_to_share_value_limit();
+        for budget in [on_limit, on_limit + 1] {
+            let mut bank = targeting_bank(MIN, budget, TOP_APR);
+            let before = bank;
+            bank.pay_targeted_emissions(u64::MAX).unwrap();
+            assert_eq!(bank, before);
+        }
+
+        let mut bank = targeting_bank(MIN, on_limit - 1, TOP_APR);
+        bank.pay_targeted_emissions(u64::MAX).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(share_value(&bank), LIMIT - I80F48::ONE / MIN);
+    }
+
+    /// The limit counts the stream's pending too: one streamed unit beside a budget one unit
+    /// under the limit pauses both, and without it both pay.
+    #[test]
+    fn the_stream_and_the_target_pause_when_together_they_would_reach_the_limit() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let both = |budget: u64| {
+            let mut bank = targeting_bank(MIN, budget, TOP_APR);
+            bank.emissions_stream_pending = I80F48::ONE.into();
+            bank.emissions_stream_seconds = 1;
+            bank
+        };
+
+        let mut bank = both(on_limit - 1);
+        let before = bank;
+        bank.pay_streamed_emissions(1).unwrap();
+        bank.pay_targeted_emissions(u64::MAX).unwrap();
+        assert_eq!(bank, before);
+
+        let mut bank = both(on_limit - 2);
+        bank.pay_streamed_emissions(1).unwrap();
+        bank.pay_targeted_emissions(u64::MAX).unwrap();
+        assert_eq!(pending(&bank), I80F48::ZERO);
+        assert_eq!(I80F48::from(bank.emissions_stream_pending), I80F48::ZERO);
+        assert_eq!(share_value(&bank), LIMIT - I80F48::ONE / MIN);
+    }
+
+    /// Over 2^70 shares the limit saturates and the span's pay overflows, and over 2^76 a year's
+    /// pay saturates too: both pay the largest budget in full. A total that overflows pauses it.
+    #[test]
+    fn a_payment_past_the_i80f48_range_pays_what_is_pending_or_pauses() {
+        for shares in [I80F48::ONE << 70, I80F48::ONE << 76] {
+            let mut bank = targeting_bank(shares, u64::MAX, TOP_APR);
+            bank.pay_targeted_emissions(u64::MAX).unwrap();
+            assert_eq!(pending(&bank), I80F48::ZERO);
+            assert_eq!(
+                share_value(&bank),
+                I80F48::ONE + I80F48::from_num(u64::MAX) / shares
+            );
+        }
+
+        let mut bank = targeting_bank(I80F48::ONE << 70, 0, TOP_APR);
+        bank.emissions_target_pending = I80F48::MAX.into();
+        let before = bank;
+        bank.pay_targeted_emissions(1).unwrap();
+        assert_eq!(bank, before);
+    }
+
+    /// A bank whose share value a socialized loss took to zero keeps its budget: an APR on
+    /// deposits worth nothing pays nothing.
+    #[test]
+    fn a_zero_share_value_keeps_the_budget() {
+        let mut bank = targeting_bank(MIN, 512_000, TOP_APR);
+        bank.asset_share_value = I80F48::ZERO.into();
+        let before = bank;
+        bank.pay_targeted_emissions(u64::MAX).unwrap();
+        assert_eq!(bank, before);
+    }
+
+    /// Accrual pays the stream first and the target on the deposits that leaves. Over the 60
+    /// unfrozen seconds the stream doubles the deposits, so the target pays two units a second.
+    #[test]
+    fn accrual_pays_the_stream_then_the_target_for_the_unfrozen_seconds() {
+        let mut bank = unit_a_second_bank(100_000, TOP_APR);
+        bank.emissions_stream_pending = I80F48::from_num(2 * UNIT_A_SECOND).into();
+        bank.emissions_stream_seconds = 120;
+        bank.last_update = 1_000;
+        bank.cb_frozen_seconds_pending = 40;
+        bank.accrue_interest(
+            1_100,
+            &MarginfiGroup::zeroed(),
+            #[cfg(not(feature = "client"))]
+            Pubkey::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            I80F48::from(bank.emissions_stream_pending),
+            I80F48::from_num(UNIT_A_SECOND)
+        );
+        assert_eq!(pending(&bank), I80F48::from_num(99_880));
+        assert_eq!(
+            share_value(&bank),
+            I80F48::from_num(2 * UNIT_A_SECOND + 120) / I80F48::from_num(UNIT_A_SECOND)
+        );
+    }
+
+    /// A new APR pays from the second it is set: the 788,400 seconds before it pay a quarter of
+    /// the deposits at `TOP_APR`, and the same span after it pays nothing at zero.
+    #[test]
+    fn a_new_apr_pays_from_the_second_it_is_set() {
+        let mut bank = unit_a_second_bank(2_000_000, TOP_APR);
+        bank.last_update = 1_000;
+        bank.set_emissions_target_apr(
+            0,
+            789_400,
+            &MarginfiGroup::zeroed(),
+            #[cfg(not(feature = "client"))]
+            Pubkey::default(),
+        )
+        .unwrap();
+        assert_eq!(bank.emissions_target_apr, 0);
+
+        bank.accrue_interest(
+            1_577_800,
+            &MarginfiGroup::zeroed(),
+            #[cfg(not(feature = "client"))]
+            Pubkey::default(),
+        )
+        .unwrap();
+        assert_eq!(share_value(&bank), I80F48::from_num(1.25));
+        assert_eq!(pending(&bank), I80F48::from_num(1_211_600));
+    }
+
+    #[test]
+    fn a_deposit_adds_to_the_budget_and_leaves_the_apr() {
+        let mut bank = unit_a_second_bank(1_000, TOP_APR);
+        bank.fund_emissions_target(500).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(1_500));
+        assert_eq!(bank.emissions_target_apr, TOP_APR);
+    }
+
+    #[test]
+    fn a_deposit_is_refused_while_the_bank_has_no_target_apr() {
+        assert_eq!(
+            unit_a_second_bank(0, 0)
+                .fund_emissions_target(500)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+    }
+
+    /// A deposit is refused when the budget it leaves would take the share value to `LIMIT` if
+    /// paid at once: on the limit alone, and one unit added to a budget one unit under it.
+    #[test]
+    fn a_deposit_that_would_take_the_share_value_to_the_limit_is_refused() {
+        let on_limit = emissions_up_to_share_value_limit();
+        assert_eq!(
+            targeting_bank(MIN, 0, TOP_APR)
+                .fund_emissions_target(on_limit)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        let mut bank = targeting_bank(MIN, 0, TOP_APR);
+        bank.fund_emissions_target(on_limit - 1).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(on_limit - 1));
+        assert_eq!(
+            bank.fund_emissions_target(1).unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+    }
+
+    /// The stream's pending counts toward the limit: beside one streamed unit, a deposit that
+    /// brings the budget to one unit under the limit is refused and one to two under lands.
+    #[test]
+    fn a_deposit_is_refused_when_the_stream_would_then_reach_the_limit() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let streaming_one_unit = || {
+            let mut bank = targeting_bank(MIN, 0, TOP_APR);
+            bank.emissions_stream_pending = I80F48::ONE.into();
+            bank.emissions_stream_seconds = 10;
+            bank
+        };
+        assert_eq!(
+            streaming_one_unit()
+                .fund_emissions_target(on_limit - 1)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        let mut bank = streaming_one_unit();
+        bank.fund_emissions_target(on_limit - 2).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(on_limit - 2));
+    }
+
+    /// The budget counts toward the limit of the other deposits: beside one unit of it, a deposit
+    /// one unit under the limit is refused whether paid at once or streamed, and one less lands.
+    #[test]
+    fn a_budget_counts_toward_the_limit_of_deposits_paid_at_once_or_streamed() {
+        let on_limit = emissions_up_to_share_value_limit();
+        let one_unit_of_budget = || targeting_bank(MIN, 1, TOP_APR);
+        assert_eq!(
+            one_unit_of_budget()
+                .pay_emissions_at_once(on_limit - 1)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+        assert_eq!(
+            one_unit_of_budget()
+                .stream_emissions(on_limit - 1, 100_000)
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+
+        one_unit_of_budget()
+            .pay_emissions_at_once(on_limit - 2)
+            .unwrap();
+        one_unit_of_budget()
+            .stream_emissions(on_limit - 2, 100_000)
+            .unwrap();
+    }
+
+    /// The largest deposits cannot overflow: two of `u64::MAX` fit over 2^56 shares.
+    #[test]
+    fn the_largest_deposits_cannot_overflow() {
+        let mut bank = targeting_bank(I80F48::from_num(1u64 << 56), u64::MAX, TOP_APR);
+        bank.fund_emissions_target(u64::MAX).unwrap();
+        assert_eq!(pending(&bank), I80F48::from_num(u64::MAX) * 2);
+    }
+}
+
 /// `pay_emissions_at_once` lifts `asset_share_value` and records the growth in
 /// `emissions_at_once_growth`. Every figure is exact in I80F48.
 #[cfg(test)]
@@ -3094,6 +3541,20 @@ mod emissions_at_once {
 
     fn growth(bank: &Bank) -> I80F48 {
         bank.emissions_at_once_growth.into()
+    }
+
+    /// A deposit needs `MIN` shares: a step under them is refused, on them and over it is not.
+    #[test]
+    fn a_deposit_needs_the_minimum_share_supply() {
+        assert_eq!(
+            bank_of(MIN - I80F48::DELTA)
+                .check_min_emissions_share_supply()
+                .unwrap_err(),
+            MarginfiError::EmissionsUpdateError.into()
+        );
+        for shares in [MIN, MIN + I80F48::DELTA] {
+            bank_of(shares).check_min_emissions_share_supply().unwrap();
+        }
     }
 
     /// A quarter of the supply lifts the share value to 1.25 and records a growth of 0.25.

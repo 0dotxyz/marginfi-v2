@@ -7,7 +7,7 @@
 //! the rate-bearing account, and maps the pure `Option` result to a marginfi error:
 //!
 //! - Native marginfi banks: the bank's own interest curve at its post-deposit utilization (net;
-//!   fees fall on borrowers) plus its streamed emissions. The caller accrues first.
+//!   fees fall on borrowers) plus its streamed and targeted emissions. The caller accrues first.
 //! - Kamino: `borrow_apr(util) * util * (1 - protocol_take_rate)` plus reserve rewards; a per-slot
 //!   reserve is rescaled from klend's slot-year to a wall-clock year at measured chain pacing.
 //! - Drift: `borrow_apr(util) * util * (1 - insurance_fund.total_factor)`.
@@ -28,13 +28,7 @@ use crate::state::price::{
     load_drift_spot_market, load_juplend_lending, load_kamino_reserve, load_solend_reserve,
     OraclePriceFeedAdapter,
 };
-use crate::{
-    check,
-    constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY},
-    math_error,
-    prelude::*,
-    utils::is_integration_asset_tag,
-};
+use crate::{check, math_error, prelude::*, utils::is_integration_asset_tag};
 use anchor_lang::prelude::*;
 use anchor_spl::token_interface::Mint;
 use drift_mocks::state::MinimalSpotMarket;
@@ -45,10 +39,16 @@ use juplend_mocks::state::{
 use kamino_mocks::state::{MinimalLendingMarket, KLEND_SLOTS_PER_SECOND};
 use marginfi_type_crate::constants::{
     ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
-    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, SECONDS_PER_YEAR,
+    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, EMISSIONS_MIN_RUNWAY_SECONDS, SECONDS_PER_YEAR,
 };
 use marginfi_type_crate::pdas::JUPLEND_LIQUIDITY_PROGRAM_ID;
-use marginfi_type_crate::types::{Bank, BankConfig, MarginfiGroup, OraclePriceType, RateReading};
+use marginfi_type_crate::types::{
+    u32_to_milli, Bank, BankConfig, MarginfiGroup, OraclePriceType, RateReading,
+};
+
+/// How many times `EMISSIONS_MIN_RUNWAY_SECONDS` fits in a year.
+const MIN_RUNWAYS_PER_YEAR: I80F48 =
+    I80F48::from_bits(SECONDS_PER_YEAR.to_bits() / EMISSIONS_MIN_RUNWAY_SECONDS as i128);
 
 /// Accounts a venue needs beyond its rate-bearing account to price a deposit and its reward
 /// emissions, each bound to the bank's own venue state; reading the stored rate needs none.
@@ -99,35 +99,47 @@ pub fn current_supply_apr<'info>(
     }
 }
 
-/// A native bank's interest curve, current totals and emissions stream, captured once after
-/// accrual so the bank can be priced at any deposit size without re-reading it.
+/// A native bank's interest curve, current totals and the emissions it is paying, captured once
+/// after accrual so the bank can be priced at any deposit size without re-reading it.
 pub struct NativeRateModel {
     curve: LendingCurve,
     assets: I80F48,
     liabilities: I80F48,
-    share_value: I80F48,
-    /// Native units of streamed emissions paid per year, shared by every deposit at a supply that
-    /// reaches `stream_min_assets` and fits `stream_pending` under the share value limit.
+    /// Native units of streamed emissions counted per year, shared by every deposit: the stream's
+    /// pace, or what is left of it paid over `EMISSIONS_MIN_RUNWAY_SECONDS` if that is less.
     stream_per_year: I80F48,
-    stream_min_assets: I80F48,
-    stream_pending: I80F48,
+    /// Yearly rate the emissions target pays every deposit.
+    target_apr: I80F48,
+    /// Native units a year the target's budget pays over `EMISSIONS_MIN_RUNWAY_SECONDS`. The
+    /// target counts for no more than this at any supply.
+    target_max_per_year: I80F48,
 }
 
 impl NativeRateModel {
+    /// Emissions the bank has paused count for nothing, at any deposit size.
     pub fn new(bank: &Bank) -> MarginfiResult<Self> {
+        let (stream_pending, target_pending) = if bank.emissions_paused()? {
+            (I80F48::ZERO, I80F48::ZERO)
+        } else {
+            (
+                bank.emissions_stream_pending.into(),
+                bank.emissions_target_pending.into(),
+            )
+        };
         Ok(Self {
             curve: LendingCurve::new(&bank.config.interest_rate_config)?,
             assets: bank.get_asset_amount(bank.total_asset_shares.into())?,
             liabilities: bank.get_liability_amount(bank.total_liability_shares.into())?,
-            share_value: bank.asset_share_value.into(),
-            stream_per_year: emissions_stream_rate(bank)?.saturating_mul(SECONDS_PER_YEAR),
-            stream_min_assets: bank.get_asset_amount(MIN_EMISSIONS_SHARE_SUPPLY)?,
-            stream_pending: bank.emissions_stream_pending.into(),
+            stream_per_year: emissions_stream_rate(bank)?
+                .saturating_mul(SECONDS_PER_YEAR)
+                .min(MIN_RUNWAYS_PER_YEAR.saturating_mul(stream_pending)),
+            target_apr: u32_to_milli(bank.emissions_target_apr),
+            target_max_per_year: MIN_RUNWAYS_PER_YEAR.saturating_mul(target_pending),
         })
     }
 
     /// Supply rate after `extra_native` more tokens are deposited: the lending rate (zero with no
-    /// borrows, as in `update_bank_cache`) plus streamed emissions over that supply.
+    /// borrows, as in `update_bank_cache`) plus streamed and targeted emissions over that supply.
     pub fn rate_at(&self, extra_native: u64) -> MarginfiResult<I80F48> {
         let assets = self
             .assets
@@ -136,16 +148,10 @@ impl NativeRateModel {
         if assets == I80F48::ZERO {
             return Ok(I80F48::ZERO);
         }
-        let stream_pays = self.stream_per_year != I80F48::ZERO
-            && assets >= self.stream_min_assets
-            && self.stream_under_share_value_limit(assets);
-        let emissions = if stream_pays {
-            self.stream_per_year
-                .checked_div(assets)
-                .ok_or_else(math_error!())?
-        } else {
-            I80F48::ZERO
-        };
+        let emissions = self
+            .stream_rate(assets)?
+            .checked_add(self.target_rate(assets)?)
+            .ok_or_else(math_error!())?;
         if self.liabilities == I80F48::ZERO {
             return Ok(emissions);
         }
@@ -160,13 +166,30 @@ impl NativeRateModel {
             .ok_or_else(math_error!())?)
     }
 
-    /// `emissions_under_share_value_limit` at a supply of `assets` native units: true if the whole
-    /// stream, paid to it, leaves the share value under `MAX_EMISSIONS_ASSET_SHARE_VALUE`.
-    fn stream_under_share_value_limit(&self, assets: I80F48) -> bool {
-        assets
-            .checked_add(self.stream_pending)
-            .and_then(|paid| self.share_value.checked_mul(paid))
-            .is_some_and(|grown| grown < MAX_EMISSIONS_ASSET_SHARE_VALUE.saturating_mul(assets))
+    /// The stream's yearly rate, shared over a supply of `assets` native units.
+    fn stream_rate(&self, assets: I80F48) -> MarginfiResult<I80F48> {
+        if self.stream_per_year == I80F48::ZERO {
+            return Ok(I80F48::ZERO);
+        }
+        Ok(self
+            .stream_per_year
+            .checked_div(assets)
+            .ok_or_else(math_error!())?)
+    }
+
+    /// The target's yearly rate at a supply of `assets` native units: its APR, or what
+    /// `target_max_per_year` pays that supply if that is less.
+    fn target_rate(&self, assets: I80F48) -> MarginfiResult<I80F48> {
+        if self.target_max_per_year == I80F48::ZERO {
+            return Ok(I80F48::ZERO);
+        }
+        if self.target_apr.saturating_mul(assets) <= self.target_max_per_year {
+            return Ok(self.target_apr);
+        }
+        Ok(self
+            .target_max_per_year
+            .checked_div(assets)
+            .ok_or_else(math_error!())?)
     }
 }
 
@@ -177,6 +200,15 @@ pub fn emissions_stream_rate(bank: &Bank) -> MarginfiResult<I80F48> {
     }
     Ok(I80F48::from(bank.emissions_stream_pending)
         .checked_div(I80F48::from_num(bank.emissions_stream_seconds))
+        .ok_or_else(math_error!())?)
+}
+
+/// Native units `bank`'s emissions target pays per second at its current deposits, while its
+/// budget lasts.
+pub fn emissions_target_rate(bank: &Bank) -> MarginfiResult<I80F48> {
+    Ok(u32_to_milli(bank.emissions_target_apr)
+        .saturating_mul(bank.get_asset_amount(bank.total_asset_shares.into())?)
+        .checked_div(SECONDS_PER_YEAR)
         .ok_or_else(math_error!())?)
 }
 
@@ -756,16 +788,20 @@ mod native_dilution {
     }
 }
 
-/// A native bank's supply rate counts its emissions stream at the pace the stream pays. Every
-/// figure here is exact in I80F48.
+/// A native bank's supply rate counts its emissions stream at the pace the stream pays, and for no
+/// more than a day of what is left of it. Every figure here is exact in I80F48.
 #[cfg(test)]
 mod emissions_stream {
     use super::*;
+    use crate::constants::{MAX_EMISSIONS_ASSET_SHARE_VALUE, MIN_EMISSIONS_SHARE_SUPPLY};
     use crate::state::bank::emissions_up_to_share_value_limit;
     use bytemuck::Zeroable;
     use marginfi_type_crate::types::{
         make_points, milli_to_u32, InterestRateConfig, INTEREST_CURVE_SEVEN_POINT,
     };
+
+    /// Seconds a stream needs left to count at its whole pace.
+    const DAY: u64 = EMISSIONS_MIN_RUNWAY_SECONDS;
 
     /// Native units over which a stream of one unit a second pays 25% a year.
     fn quarter_supply() -> I80F48 {
@@ -799,7 +835,7 @@ mod emissions_stream {
 
     #[test]
     fn the_stream_is_shared_over_the_supply_after_the_deposit() {
-        let bank = streaming_bank(quarter_supply(), 1_000, 1_000);
+        let bank = streaming_bank(quarter_supply(), DAY, DAY);
         assert_eq!(rate_at(&bank, 0), I80F48::from_num(0.25));
         assert_eq!(
             rate_at(&bank, quarter_supply().to_num()),
@@ -809,7 +845,7 @@ mod emissions_stream {
 
     #[test]
     fn the_stream_adds_to_the_lending_rate() {
-        let mut bank = streaming_bank(quarter_supply(), 1_000, 1_000);
+        let mut bank = streaming_bank(quarter_supply(), DAY, DAY);
         bank.total_liability_shares = (quarter_supply() / 2).into();
         let lending = LendingCurve::new(&bank.config.interest_rate_config)
             .unwrap()
@@ -818,63 +854,64 @@ mod emissions_stream {
         assert_eq!(rate_at(&bank, 0), lending + I80F48::from_num(0.25));
     }
 
-    /// The pace is what is left over the seconds left: two units in the last second count twice
+    /// The pace is what is left over the seconds left: two units a second over a day count twice
     /// one unit a second, and an ended stream counts nothing.
     #[test]
     fn the_stream_counts_the_pace_of_what_is_left() {
-        let last_second = streaming_bank(quarter_supply(), 2, 1);
-        assert_eq!(rate_at(&last_second, 0), I80F48::from_num(0.5));
+        let two_a_second = streaming_bank(quarter_supply(), 2 * DAY, DAY);
+        assert_eq!(rate_at(&two_a_second, 0), I80F48::from_num(0.5));
 
         let ended = streaming_bank(quarter_supply(), 0, 0);
         assert_eq!(rate_at(&ended, 0), I80F48::ZERO);
     }
 
-    /// The stream counts from `MIN_EMISSIONS_SHARE_SUPPLY`: under it, on it and over it.
+    /// One unit a second counts whole with a day left or more. A second under a day it counts as
+    /// what is left paid over a day, and with half a day left as half its pace.
     #[test]
-    fn the_stream_counts_from_the_minimum_share_supply() {
-        let min = MIN_EMISSIONS_SHARE_SUPPLY;
-        let bank = streaming_bank(min - I80F48::from_num(2), 1_000, 1_000);
-        assert_eq!(rate_at(&bank, 1), I80F48::ZERO);
-        assert_eq!(rate_at(&bank, 2), SECONDS_PER_YEAR / min);
-        assert_eq!(rate_at(&bank, 3), SECONDS_PER_YEAR / (min + I80F48::ONE));
+    fn the_stream_counts_for_no_more_than_a_day_of_what_is_left() {
+        let rate_with_left =
+            |seconds: u64| rate_at(&streaming_bank(quarter_supply(), seconds, seconds), 0);
+        assert_eq!(rate_with_left(DAY + 1), I80F48::from_num(0.25));
+        assert_eq!(rate_with_left(DAY), I80F48::from_num(0.25));
+        assert_eq!(
+            rate_with_left(DAY - 1),
+            I80F48::from_num(365 * (DAY - 1)) / quarter_supply()
+        );
+        assert_eq!(rate_with_left(DAY / 2), I80F48::from_num(0.125));
     }
 
-    /// The stream counts only at a supply it fits under the share value limit: 999 a share over
-    /// the smallest supply does not, one unit less does, and so does one more unit of supply.
+    /// The stream counts only at a bank on `MIN_EMISSIONS_SHARE_SUPPLY`. A share under it the
+    /// stream is paused and counts for nothing, whatever is deposited.
     #[test]
-    fn the_stream_counts_only_while_it_fits_under_the_share_value_limit() {
+    fn the_stream_counts_only_at_a_bank_on_the_minimum_share_supply() {
+        let min = MIN_EMISSIONS_SHARE_SUPPLY;
+        let under = streaming_bank(min - I80F48::ONE, DAY, DAY);
+        assert_eq!(rate_at(&under, 0), I80F48::ZERO);
+        assert_eq!(rate_at(&under, 1), I80F48::ZERO);
+        assert_eq!(rate_at(&under, min.to_num()), I80F48::ZERO);
+
+        let on = streaming_bank(min, DAY, DAY);
+        assert_eq!(rate_at(&on, 0), SECONDS_PER_YEAR / min);
+        assert_eq!(rate_at(&on, 1), SECONDS_PER_YEAR / (min + I80F48::ONE));
+    }
+
+    /// The stream counts only at a bank it fits under the share value limit. 999 a share over the
+    /// smallest supply is paused and counts for nothing, whatever is deposited. A unit less counts.
+    #[test]
+    fn the_stream_counts_only_at_a_bank_it_fits_under_the_share_value_limit() {
         let min = MIN_EMISSIONS_SHARE_SUPPLY;
         let up_to_limit = emissions_up_to_share_value_limit();
-        let pace = |pending: u64| I80F48::from_num(pending) / I80F48::from_num(1_000);
 
-        let on_limit = streaming_bank(min, up_to_limit, 1_000);
+        let on_limit = streaming_bank(min, up_to_limit, 2 * DAY);
         assert_eq!(rate_at(&on_limit, 0), I80F48::ZERO);
-        assert_eq!(
-            rate_at(&on_limit, 1),
-            pace(up_to_limit) * SECONDS_PER_YEAR / (min + I80F48::ONE)
-        );
+        assert_eq!(rate_at(&on_limit, 1), I80F48::ZERO);
+        assert_eq!(rate_at(&on_limit, min.to_num()), I80F48::ZERO);
 
-        let under_limit = streaming_bank(min, up_to_limit - 1, 1_000);
+        let under_limit = streaming_bank(min, up_to_limit - 1, 2 * DAY);
         assert_eq!(
             rate_at(&under_limit, 0),
-            pace(up_to_limit - 1) * SECONDS_PER_YEAR / min
+            I80F48::from_num(up_to_limit - 1) / I80F48::from_num(2 * DAY) * SECONDS_PER_YEAR / min
         );
-    }
-
-    /// Past any token supply the limit check counts no stream, it never fails: at a share value
-    /// of 512, 2^69 native units count it and 2^70 overflow the grown total.
-    #[test]
-    fn a_supply_that_overflows_the_limit_check_counts_no_stream() {
-        let rate_over = |shares: I80F48| {
-            let mut bank = streaming_bank(shares, 1_000, 1_000);
-            bank.asset_share_value = I80F48::from_num(512).into();
-            rate_at(&bank, 0)
-        };
-        assert_eq!(
-            rate_over(I80F48::ONE << 60),
-            SECONDS_PER_YEAR / (I80F48::ONE << 69)
-        );
-        assert_eq!(rate_over(I80F48::ONE << 61), I80F48::ZERO);
     }
 
     /// A year of `pay_streamed_emissions` at one native unit a second grows the share value by the
@@ -888,41 +925,35 @@ mod emissions_stream {
         assert_eq!(I80F48::from(bank.asset_share_value) - I80F48::ONE, counted);
     }
 
-    /// The largest stream, `u64::MAX` in its last second, saturates its yearly pace. At a share
-    /// value of 1 it counts from the smallest supply it fits, one past a 999th of it.
+    /// The largest stream, `u64::MAX` in its last second, counts as 365 times itself a year. At a
+    /// share value of 1 it counts at the smallest supply it fits, one past a 999th of it.
     #[test]
-    fn the_largest_stream_counts_from_the_smallest_supply_it_fits() {
+    fn the_largest_stream_counts_at_the_smallest_supply_it_fits() {
         let fits_from = u64::MAX / 999 + 1;
-        let bank = streaming_bank(I80F48::from_num(fits_from - 1), u64::MAX, 1);
-        assert_eq!(rate_at(&bank, 0), I80F48::ZERO);
-        assert_eq!(rate_at(&bank, 1), I80F48::MAX / I80F48::from_num(fits_from));
+        let rate_over =
+            |supply: u64| rate_at(&streaming_bank(I80F48::from_num(supply), u64::MAX, 1), 0);
+        assert_eq!(rate_over(fits_from - 1), I80F48::ZERO);
+        assert_eq!(
+            rate_over(fits_from),
+            I80F48::from_num(365) * I80F48::from_num(u64::MAX) / I80F48::from_num(fits_from)
+        );
     }
 
-    /// The largest stream that fits the smallest paying supply, in its last second, is priced down
-    /// to a share value of 2^-44. Below it the rate overflows.
+    /// The largest stream that fits the smallest paying supply, in its last second, is priced at
+    /// the smallest share value there is, 2^-48.
     #[test]
-    fn the_largest_fitting_stream_is_priced_down_to_a_share_value_of_2_pow_minus_44() {
+    fn the_largest_fitting_stream_is_priced_at_the_smallest_share_value() {
         let min = MIN_EMISSIONS_SHARE_SUPPLY;
         let largest = (MAX_EMISSIONS_ASSET_SHARE_VALUE * min).to_num::<u64>() - 1;
-        let rate_at_share_value = |share_value: I80F48| {
-            let mut bank = streaming_bank(min, largest, 1);
-            bank.asset_share_value = share_value.into();
-            NativeRateModel::new(&bank).unwrap().rate_at(0)
-        };
-        assert_eq!(
-            rate_at_share_value(I80F48::ONE >> 44).unwrap(),
-            (I80F48::from_num(largest) * SECONDS_PER_YEAR) << 24
-        );
-        assert_eq!(
-            rate_at_share_value(I80F48::ONE >> 45).unwrap_err(),
-            MarginfiError::MathError.into()
-        );
+        let mut bank = streaming_bank(min, largest, 1);
+        bank.asset_share_value = I80F48::DELTA.into();
+        assert_eq!(rate_at(&bank, 0), I80F48::from_num(365 * largest) << 28);
     }
 
     #[test]
     fn every_native_tag_prices_its_stream() {
         for tag in [ASSET_TAG_DEFAULT, ASSET_TAG_SOL, ASSET_TAG_STAKED] {
-            let mut bank = streaming_bank(quarter_supply(), 1_000, 1_000);
+            let mut bank = streaming_bank(quarter_supply(), DAY, DAY);
             bank.config.asset_tag = tag;
             let rate = current_supply_apr(
                 &bank,
@@ -934,6 +965,186 @@ mod emissions_stream {
             )
             .unwrap();
             assert_eq!(rate, I80F48::from_num(0.125));
+        }
+    }
+}
+
+/// A native bank's supply rate counts its emissions target at the target's APR, and for no more
+/// than a day of its budget pays that supply. Every figure here is exact in I80F48.
+#[cfg(test)]
+mod emissions_target {
+    use super::*;
+    use crate::constants::MIN_EMISSIONS_SHARE_SUPPLY;
+    use crate::state::bank::emissions_up_to_share_value_limit;
+    use bytemuck::Zeroable;
+    use fixed_macro::types::I80F48;
+    use marginfi_type_crate::types::{
+        make_points, milli_to_u32, InterestRateConfig, INTEREST_CURVE_SEVEN_POINT,
+    };
+
+    /// The highest APR, 1000% a year. It decodes to exactly `TOP_RATE`.
+    const TOP_APR: u32 = u32::MAX;
+    const TOP_RATE: I80F48 = I80F48!(10);
+    /// Native units of budget in the banks below.
+    const DAY_OF_PAY: u64 = 2 << 20;
+    /// The largest supply `DAY_OF_PAY` pays `TOP_APR` to for a day: 36.5 times it.
+    const COVERED: u64 = 73 << 20;
+
+    /// A bank of `supply` native units at a share value of 1, with `budget` to pay at `apr`. Its
+    /// curve runs linearly from 0 to 100%.
+    fn targeting_bank(supply: I80F48, budget: u64, apr: u32) -> Bank {
+        let mut bank = Bank::zeroed();
+        bank.config.interest_rate_config = InterestRateConfig {
+            hundred_util_rate: milli_to_u32(I80F48::ONE),
+            points: make_points(&[]),
+            curve_type: INTEREST_CURVE_SEVEN_POINT,
+            ..Default::default()
+        };
+        bank.asset_share_value = I80F48::ONE.into();
+        bank.liability_share_value = I80F48::ONE.into();
+        bank.total_asset_shares = supply.into();
+        bank.emissions_target_pending = I80F48::from_num(budget).into();
+        bank.emissions_target_apr = apr;
+        bank
+    }
+
+    fn rate_at(bank: &Bank, extra_native: u64) -> I80F48 {
+        NativeRateModel::new(bank)
+            .unwrap()
+            .rate_at(extra_native)
+            .unwrap()
+    }
+
+    /// A deposit earns the target's APR and does not dilute it, while a day of the budget covers
+    /// the supply the deposit leaves.
+    #[test]
+    fn a_deposit_does_not_dilute_the_targets_apr() {
+        let bank = targeting_bank(I80F48::from_num(COVERED / 2), DAY_OF_PAY, TOP_APR);
+        assert_eq!(rate_at(&bank, 0), TOP_RATE);
+        assert_eq!(rate_at(&bank, COVERED / 2), TOP_RATE);
+    }
+
+    /// `DAY_OF_PAY` covers `TOP_APR` up to `COVERED`: a unit under and on it count the APR, a unit
+    /// over counts less, and twice it counts half.
+    #[test]
+    fn the_target_counts_for_no_more_than_a_day_of_its_budget() {
+        let bank = targeting_bank(I80F48::from_num(COVERED - 1), DAY_OF_PAY, TOP_APR);
+        assert_eq!(rate_at(&bank, 0), TOP_RATE);
+        assert_eq!(rate_at(&bank, 1), TOP_RATE);
+        assert_eq!(
+            rate_at(&bank, 2),
+            I80F48::from_num(DAY_OF_PAY * 365) / I80F48::from_num(COVERED + 1)
+        );
+        assert_eq!(rate_at(&bank, COVERED + 1), TOP_RATE / 2);
+    }
+
+    #[test]
+    fn the_target_adds_to_the_lending_rate() {
+        let mut bank = targeting_bank(I80F48::from_num(COVERED), DAY_OF_PAY, TOP_APR);
+        bank.total_liability_shares = I80F48::from_num(COVERED / 2).into();
+        let lending = LendingCurve::new(&bank.config.interest_rate_config)
+            .unwrap()
+            .lending_rate(I80F48::from_num(0.5))
+            .unwrap();
+        assert_eq!(rate_at(&bank, 0), lending + TOP_RATE);
+    }
+
+    /// Over four times a year's seconds of supply a stream of one unit a second pays 25%, and
+    /// 3,456,000 units of budget cover `TOP_APR` for a day: together 1025%.
+    #[test]
+    fn the_target_adds_to_the_streams_rate() {
+        let mut bank = targeting_bank(SECONDS_PER_YEAR * 4, 3_456_000, TOP_APR);
+        bank.emissions_stream_pending = I80F48::from_num(EMISSIONS_MIN_RUNWAY_SECONDS).into();
+        bank.emissions_stream_seconds = EMISSIONS_MIN_RUNWAY_SECONDS;
+        assert_eq!(rate_at(&bank, 0), I80F48::from_num(10.25));
+    }
+
+    /// An APR is read as the curve's rates are, on the `u32` scale out of 1000%.
+    #[test]
+    fn the_apr_is_read_on_the_u32_scale() {
+        let five_percent = milli_to_u32(I80F48::from_num(0.05));
+        let bank = targeting_bank(I80F48::from_num(COVERED), DAY_OF_PAY, five_percent);
+        assert_eq!(rate_at(&bank, 0), u32_to_milli(five_percent));
+    }
+
+    #[test]
+    fn a_target_with_no_budget_or_no_apr_counts_nothing() {
+        let no_budget = targeting_bank(I80F48::from_num(COVERED), 0, TOP_APR);
+        assert_eq!(rate_at(&no_budget, 0), I80F48::ZERO);
+
+        let no_apr = targeting_bank(I80F48::from_num(COVERED), DAY_OF_PAY, 0);
+        assert_eq!(rate_at(&no_apr, 0), I80F48::ZERO);
+    }
+
+    /// The target counts only at a bank on `MIN_EMISSIONS_SHARE_SUPPLY`. A share under it the
+    /// budget is paused and counts for nothing, whatever is deposited.
+    #[test]
+    fn the_target_counts_only_at_a_bank_on_the_minimum_share_supply() {
+        let min = MIN_EMISSIONS_SHARE_SUPPLY;
+        let under = targeting_bank(min - I80F48::ONE, DAY_OF_PAY, TOP_APR);
+        assert_eq!(rate_at(&under, 0), I80F48::ZERO);
+        assert_eq!(rate_at(&under, 1), I80F48::ZERO);
+        assert_eq!(rate_at(&under, min.to_num()), I80F48::ZERO);
+
+        let on = targeting_bank(min, DAY_OF_PAY, TOP_APR);
+        assert_eq!(rate_at(&on, 0), TOP_RATE);
+    }
+
+    /// 999 a share over the floor is on the limit: the budget is paused and counts for nothing,
+    /// whatever is deposited. One unit less counts, and one streamed unit beside that does not.
+    #[test]
+    fn the_target_counts_only_at_a_bank_pending_emissions_fit_under_the_share_value_limit() {
+        let min = MIN_EMISSIONS_SHARE_SUPPLY;
+        let up_to_limit = emissions_up_to_share_value_limit();
+
+        let on_limit = targeting_bank(min, up_to_limit, TOP_APR);
+        assert_eq!(rate_at(&on_limit, 0), I80F48::ZERO);
+        assert_eq!(rate_at(&on_limit, 1), I80F48::ZERO);
+        assert_eq!(rate_at(&on_limit, min.to_num()), I80F48::ZERO);
+
+        let mut under_limit = targeting_bank(min, up_to_limit - 1, TOP_APR);
+        assert_eq!(rate_at(&under_limit, 0), TOP_RATE);
+
+        under_limit.emissions_stream_pending = I80F48::ONE.into();
+        under_limit.emissions_stream_seconds = 1;
+        assert_eq!(rate_at(&under_limit, 0), I80F48::ZERO);
+    }
+
+    /// A year of a day's pay saturates from 2^71 units of budget, and the target still counts its
+    /// APR over the 2^62 of supply that budget covers.
+    #[test]
+    fn a_budget_that_saturates_its_yearly_pay_counts_the_apr() {
+        let mut bank = targeting_bank(I80F48::ONE << 62, 0, TOP_APR);
+        bank.emissions_target_pending = (I80F48::ONE << 71u32).into();
+        assert_eq!(rate_at(&bank, 0), TOP_RATE);
+    }
+
+    /// A year of `pay_targeted_emissions` in one span grows the share value by the rate the model
+    /// counted for it.
+    #[test]
+    fn the_counted_rate_is_what_a_year_of_payments_pays() {
+        let year: u64 = SECONDS_PER_YEAR.to_num();
+        let mut bank = targeting_bank(I80F48::from_num(year / 10), 2 * year, TOP_APR);
+        let counted = rate_at(&bank, 0);
+        bank.pay_targeted_emissions(year).unwrap();
+        assert_eq!(I80F48::from(bank.asset_share_value) - I80F48::ONE, counted);
+    }
+
+    #[test]
+    fn every_native_tag_prices_its_target() {
+        for tag in [ASSET_TAG_DEFAULT, ASSET_TAG_SOL, ASSET_TAG_STAKED] {
+            let mut bank = targeting_bank(I80F48::from_num(COVERED), DAY_OF_PAY, TOP_APR);
+            bank.config.asset_tag = tag;
+            let rate = current_supply_apr(
+                &bank,
+                None,
+                None,
+                RewardsAccounts::default(),
+                COVERED,
+                &Clock::default(),
+            )
+            .unwrap();
+            assert_eq!(rate, TOP_RATE / 2);
         }
     }
 }
@@ -1071,6 +1282,7 @@ mod realized_rates {
 #[cfg(test)]
 mod emissions_at_once {
     use super::*;
+    use crate::constants::MIN_EMISSIONS_SHARE_SUPPLY;
     use crate::state::bank::emissions_up_to_share_value_limit;
     use bytemuck::Zeroable;
     use marginfi_type_crate::constants::{

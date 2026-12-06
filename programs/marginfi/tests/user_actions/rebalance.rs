@@ -5,13 +5,17 @@ use fixtures::{
     prelude::*,
     rebalance::{
         drive_rate, drive_utilization, fund_lender, rebalance_move, setup, setup_live,
-        setup_multi_venue_fixture, spike_params, LiveParams, RebalanceFixture, DEPOSIT_USDC,
-        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, SPIKE_BORROW, SPIKE_COLLATERAL, TEST_WINDOW,
-        VENUE_DEPOSIT_NATIVE,
+        setup_multi_venue_fixture, spike_params, LiveParams, RebalanceFixture, DEPOSIT_NATIVE,
+        DEPOSIT_USDC, DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, SPIKE_BORROW, SPIKE_COLLATERAL,
+        TEST_WINDOW, VENUE_DEPOSIT_NATIVE,
     },
 };
 use kamino_mocks::state::MinimalReserve;
-use marginfi::{assert_eq_with_tolerance, prelude::MarginfiError, state::rate::NativeRateModel};
+use marginfi::{
+    assert_eq_with_tolerance,
+    prelude::MarginfiError,
+    state::{bank::BankImpl, rate::NativeRateModel},
+};
 use marginfi_type_crate::{
     constants::{
         EMISSIONS_STREAM_MAX_SECONDS, INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
@@ -19,9 +23,9 @@ use marginfi_type_crate::{
     },
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
-        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        u32_to_milli, BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -126,6 +130,11 @@ const EMISSIONS_DROP_USDC: f64 = DEPOSIT_USDC / 128.0;
 /// Native USDC units an emissions stream pays over `EMISSIONS_STREAM_MAX_SECONDS`: ten a second,
 /// 31.5% a year of the deposit.
 const EMISSIONS_STREAM_NATIVE: u64 = 25_920_000;
+/// The APR the target tests pay at: 32% a year, on the `u32` scale out of 1000%.
+const EMISSIONS_TARGET_APR: u32 = (u32::MAX as u64 * 32 / 1_000) as u32;
+/// Native USDC units the target tests fund: 20 USDC, 22 days of `EMISSIONS_TARGET_APR` on a bank
+/// holding the deposit.
+const EMISSIONS_TARGET_NATIVE: u64 = 20_000_000;
 
 /// The rate window is the order's cooldown, held between the shortest and longest spans the bank
 /// readings serve: a move waits for a window of history and no longer.
@@ -420,8 +429,7 @@ async fn rebalance_prices_a_native_destinations_stream_at_the_margin(
         .marginfi_group
         .try_accrue_interest(&f.dst_bank_f)
         .await?;
-    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?
-        .rate_at((DEPOSIT_USDC * 1_000_000.0) as u64)?;
+    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?.rate_at(DEPOSIT_NATIVE)?;
     assert_moves_at_the_margin(&f, landed, steps, moves, DEPOSIT_USDC).await
 }
 
@@ -497,6 +505,251 @@ async fn rebalance_settle_counts_a_native_destinations_stream() -> anyhow::Resul
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
     f.process(&ixs).await?;
     assert_settle_pays_the_keeper(&f).await
+}
+
+/// The idle native source's emissions target counts in its rate: 32% a year, against the 7.5% the
+/// destination pays once the move lands.
+#[tokio::test]
+async fn rebalance_counts_a_native_sources_target() -> anyhow::Result<()> {
+    let f = setup_live(LiveParams::default()).await?;
+    f.target_emissions(&f.src_bank_f, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    Ok(())
+}
+
+/// An idle native destination is worth moving into for its target alone: it pays 32% a year on the
+/// moved deposit too, clear of the 2% margin.
+#[tokio::test]
+async fn rebalance_counts_a_native_destinations_target() -> anyhow::Result<()> {
+    let f = setup_live(spike_params()).await?;
+    f.target_emissions(&f.dst_bank_f, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&ixs).await?;
+
+    assert_moved_to_dst(&f).await;
+    Ok(())
+}
+
+/// The destination's target is priced at its whole APR over its lending rate once the move lands,
+/// against a source paying nothing: a margin a step under that rate moves, one on or over does not.
+#[test_case(-1, true; "under the rate")]
+#[test_case(0, false; "on the rate")]
+#[test_case(1, false; "over the rate")]
+#[tokio::test]
+async fn rebalance_prices_a_native_destinations_target_at_the_margin(
+    steps: i32,
+    moves: bool,
+) -> anyhow::Result<()> {
+    let f = setup_live(LiveParams::default()).await?;
+    f.target_emissions(&f.dst_bank_f, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    // Accrued at this second, the move prices the destination exactly as loaded here.
+    f.test_f
+        .marginfi_group
+        .try_accrue_interest(&f.dst_bank_f)
+        .await?;
+    let mut dst = f.dst_bank_f.load().await;
+    let landed = NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?;
+    dst.emissions_target_apr = 0;
+    let lending = NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?;
+    assert_eq!(landed - lending, u32_to_milli(EMISSIONS_TARGET_APR));
+    assert_moves_at_the_margin(&f, landed, steps, moves, DEPOSIT_USDC).await
+}
+
+/// 2.5 USDC at 32% has under a day's pay left after the window, so the destination is priced at 365
+/// times what is pending over the supply the move leaves: a margin a step under that rate moves.
+#[test_case(-1, true; "under the rate")]
+#[test_case(0, false; "on the rate")]
+#[test_case(1, false; "over the rate")]
+#[tokio::test]
+async fn rebalance_prices_a_native_destinations_target_for_no_more_than_a_day_of_its_budget(
+    steps: i32,
+    moves: bool,
+) -> anyhow::Result<()> {
+    let f = setup_live(spike_params()).await?;
+    f.target_emissions(&f.dst_bank_f, 2_500_000, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    // Accrued at this second, the move prices the destination exactly as loaded here.
+    f.test_f
+        .marginfi_group
+        .try_accrue_interest(&f.dst_bank_f)
+        .await?;
+    let dst = f.dst_bank_f.load().await;
+    let supply_after_move =
+        dst.get_asset_amount(dst.total_asset_shares.into())? + I80F48::from_num(DEPOSIT_NATIVE);
+    let landed =
+        I80F48::from_num(365) * I80F48::from(dst.emissions_target_pending) / supply_after_move;
+    assert_eq!(NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?, landed);
+    assert_moves_at_the_margin(&f, landed, steps, moves, DEPOSIT_USDC).await
+}
+
+/// The source's target is priced at its APR and the destination over the supply the move leaves it
+/// with: a margin one step under the gap moves, one on or over it does not.
+#[test_case(-1, true; "under the gap")]
+#[test_case(0, false; "on the gap")]
+#[test_case(1, false; "over the gap")]
+#[tokio::test]
+async fn rebalance_prices_a_native_sources_target_at_the_margin(
+    steps: i32,
+    moves: bool,
+) -> anyhow::Result<()> {
+    // 6.3% a year, under the 7.5% the destination pays once landed.
+    let source_apr = (u32::MAX as u64 * 63 / 10_000) as u32;
+    let f = setup_live(LiveParams::default()).await?;
+    f.advance_clock(TEST_WINDOW).await;
+    // Funded in the move's second, the target has paid nothing: the position is still the deposit.
+    f.target_emissions(&f.src_bank_f, 2_000_000, source_apr)
+        .await?;
+
+    // Accrued at this second, the move prices both banks exactly as loaded here.
+    for bank in [&f.src_bank_f, &f.dst_bank_f] {
+        f.test_f.marginfi_group.try_accrue_interest(bank).await?;
+    }
+    let src_rate = NativeRateModel::new(&f.src_bank_f.load().await)?.rate_at(0)?;
+    assert_eq!(src_rate, u32_to_milli(source_apr));
+    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?.rate_at(DEPOSIT_NATIVE)?;
+    assert_moves_at_the_margin(&f, landed - src_rate, steps, moves, DEPOSIT_USDC).await
+}
+
+/// A keeper that funds a target on the idle destination just ahead of its move clears the spot
+/// gate but not the window: ten minutes of the target pays a sliver of the yield the move asks for.
+#[tokio::test]
+async fn rebalance_counts_a_target_funded_before_the_move_only_for_what_it_paid(
+) -> anyhow::Result<()> {
+    let f = setup_live(spike_params()).await?;
+    f.advance_clock(TEST_WINDOW).await;
+    f.target_emissions(&f.dst_bank_f, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(600).await;
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    Ok(())
+}
+
+/// Settlement reads the same yield index: the idle destination's target out-yields the idle source
+/// over the delay and the keeper is paid.
+#[tokio::test]
+async fn rebalance_settle_counts_a_native_destinations_target() -> anyhow::Result<()> {
+    let f = setup_live(spike_params()).await?;
+    f.set_keeper_tip(200_000).await?;
+    f.top_up_pool(5_000_000).await?;
+    f.target_emissions(&f.dst_bank_f, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&ixs).await?;
+    assert_settle_pays_the_keeper(&f).await
+}
+
+/// While a bank pays a stream or a target the move would earn more from, passing over it is
+/// rejected. Emptied, it has them paused and counts for nothing: the move goes past, not into it.
+#[test_case(false; "a stream")]
+#[test_case(true; "a target")]
+#[tokio::test]
+async fn rebalance_counts_a_banks_emissions_only_while_it_pays_them(
+    targeted: bool,
+) -> anyhow::Result<()> {
+    let f = setup_live(LiveParams::default()).await?;
+    let (other, lender, lender_usdc) = f.add_bank_with_its_lender().await?;
+    if targeted {
+        f.target_emissions(&other, EMISSIONS_TARGET_NATIVE, EMISSIONS_TARGET_APR)
+            .await?;
+    } else {
+        f.stream_emissions(
+            &other,
+            EMISSIONS_STREAM_NATIVE,
+            EMISSIONS_STREAM_MAX_SECONDS,
+        )
+        .await?;
+    }
+    f.advance_clock(TEST_WINDOW).await;
+
+    let past_it = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[other.key])
+        .await;
+    let res = f.process(&past_it).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    lender
+        .try_bank_withdraw(lender_usdc.key, &other, 0, Some(true))
+        .await?;
+    // A reading as it empties, so a move into it has a window of history.
+    f.pulse(&other).await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    let into_it = f
+        .user
+        .make_rebalance_start_ix(
+            vec![
+                f.bank_meta(f.src_bank_f.key),
+                f.bank_meta(f.dst_bank_f.key),
+                f.bank_meta(other.key),
+            ],
+            vec![rebalance_move(0, 2, DEPOSIT_USDC)],
+            0,
+            f.order_pda,
+            f.record_pda,
+            f.keeper.pubkey(),
+            f.keeper.pubkey(),
+        )
+        .await;
+    let res = f.process(&[into_it]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    // A compute-budget ix keeps this retry's signature distinct from the rejected attempt's.
+    let mut past_it = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[other.key])
+        .await;
+    past_it.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_000));
+    f.process(&past_it).await?;
+    assert_moved_to_dst(&f).await;
+    Ok(())
+}
+
+/// A stream with half a day left is priced at 365 times what is pending over the supply the move
+/// leaves, half its pace: a margin a step under that rate moves, one on or over it does not.
+#[test_case(-1, true; "under the rate")]
+#[test_case(0, false; "on the rate")]
+#[test_case(1, false; "over the rate")]
+#[tokio::test]
+async fn rebalance_prices_a_native_destinations_stream_for_no_more_than_a_day_of_what_is_left(
+    steps: i32,
+    moves: bool,
+) -> anyhow::Result<()> {
+    let f = setup_live(spike_params()).await?;
+    // Ten native units a second, ending half a day after the window.
+    let seconds = TEST_WINDOW as u64 + 43_200;
+    f.stream_emissions(&f.dst_bank_f, 10 * seconds, seconds)
+        .await?;
+    f.advance_clock(TEST_WINDOW).await;
+
+    // Accrued at this second, the move prices the destination exactly as loaded here.
+    f.test_f
+        .marginfi_group
+        .try_accrue_interest(&f.dst_bank_f)
+        .await?;
+    let dst = f.dst_bank_f.load().await;
+    let supply_after_move =
+        dst.get_asset_amount(dst.total_asset_shares.into())? + I80F48::from_num(DEPOSIT_NATIVE);
+    let landed =
+        I80F48::from_num(365) * I80F48::from(dst.emissions_stream_pending) / supply_after_move;
+    assert_eq!(NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?, landed);
+    assert_moves_at_the_margin(&f, landed, steps, moves, DEPOSIT_USDC).await
 }
 
 #[tokio::test]

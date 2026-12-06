@@ -31,8 +31,6 @@ pub mod marginfi {
     }
 
     /// Configure fast-admin group roles. `None` leaves a field unchanged.
-    ///
-    /// Note: `new_emissions_admin` is deprecated and currently has no on-chain effect.
     pub fn marginfi_group_configure(
         ctx: Context<MarginfiGroupConfigure>,
         new_admin: Option<Pubkey>,
@@ -346,6 +344,33 @@ pub mod marginfi {
         seconds: u64,
     ) -> MarginfiResult {
         marginfi_group::lending_pool_emissions_deposit_streamed(ctx, amount, seconds)
+    }
+
+    /// (permissionless) Deposit same-bank emissions into the liquidity vault. Accrual adds them to
+    /// `asset_share_value` at the bank's `emissions_target_apr` on its deposits until they run out.
+    pub fn lending_pool_emissions_deposit_targeted(
+        ctx: Context<LendingPoolEmissionsDeposit>,
+        amount: u64,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_emissions_deposit_targeted(ctx, amount)
+    }
+
+    /// (the bank's `emissions_target_funder` only) Set the yearly rate targeted emissions pay.
+    /// * apr - a %, as u32, out of 1000%, e.g. 100% = 0.1 * u32::MAX
+    pub fn lending_pool_set_emissions_target_apr(
+        ctx: Context<LendingPoolSetEmissionsTargetApr>,
+        apr: u32,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_set_emissions_target_apr(ctx, apr)
+    }
+
+    /// (delegate_emissions_admin only) Name the key that sets a bank's `emissions_target_apr`. The
+    /// default key clears the funder and sets that APR to zero.
+    pub fn lending_pool_set_emissions_target_funder(
+        ctx: Context<LendingPoolSetEmissionsTargetFunder>,
+        funder: Pubkey,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_set_emissions_target_funder(ctx, funder)
     }
 
     /// (risk_admin or admin, unless `PERMISSIONLESS_BAD_DEBT_SETTLEMENT_FLAG` is set on the bank)
