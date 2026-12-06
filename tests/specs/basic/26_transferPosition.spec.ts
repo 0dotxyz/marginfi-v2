@@ -190,8 +190,7 @@ describe("Position transfer", () => {
         disableReceive,
       }),
     );
-    const result = await send(tx, user);
-    assert.isNull(result.result);
+    return send(tx, user);
   };
 
   const setFreeze = async (user: MockUser, frozen: boolean) => {
@@ -313,11 +312,24 @@ describe("Position transfer", () => {
   });
 
   it("(user 0 -> user 1) rejects a destination that disabled receiving", async () => {
-    await setPositionTransferFlags(users[1], true);
+    const disabled = await setPositionTransferFlags(users[1], true);
+    assert.isNull(disabled.result);
     const result = await transfer(users[0], users[1], collateralBank, lst);
     // PositionTransferReceiveDisabled
     assertBankrunTxFailed(result, 6900);
-    await setPositionTransferFlags(users[1], false);
+    const enabled = await setPositionTransferFlags(users[1], false);
+    assert.isNull(enabled.result);
+  });
+
+  it("(user 1) rejects a frozen account changing its receive flag", async () => {
+    await setFreeze(users[1], true);
+    const disable = await setPositionTransferFlags(users[1], true);
+    // AccountFrozen
+    assertBankrunTxFailed(disable, 6103);
+    const enable = await setPositionTransferFlags(users[1], false);
+    // AccountFrozen
+    assertBankrunTxFailed(enable, 6103);
+    await setFreeze(users[1], false);
   });
 
   it("(user 0 -> user 1) rejects a transfer below the minimum value", async () => {
