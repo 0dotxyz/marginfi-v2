@@ -2886,8 +2886,10 @@ impl MarginfiAccountFixture {
     ) -> anyhow::Result<(), BanksClientError> {
         let (banks_client, payer, blockhash) = ctx_parts(&self.ctx).await;
         let mut signers: Vec<&Keypair> = vec![&payer];
-        if let Some(authority) = authority.filter(|k| k.pubkey() != payer.pubkey()) {
-            signers.push(authority);
+        if let Some(authority) = authority {
+            if authority.pubkey() != payer.pubkey() {
+                signers.push(authority);
+            }
         }
         let tx =
             Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &signers, blockhash);

@@ -262,12 +262,14 @@ pub fn check_no_opposite_side(
         BalanceSide::Assets => BalanceSide::Liabilities,
         BalanceSide::Liabilities => BalanceSide::Assets,
     };
-    if let Some(balance) = account.lending_account.get_balance(bank_key) {
-        check!(
-            balance.is_empty(opposite_side),
-            MarginfiError::PositionTransferDestinationHoldsOppositeSide
-        );
-    }
+    let opposite_side_empty = match account.lending_account.get_balance(bank_key) {
+        Some(balance) => balance.is_empty(opposite_side),
+        None => true,
+    };
+    check!(
+        opposite_side_empty,
+        MarginfiError::PositionTransferDestinationHoldsOppositeSide
+    );
     Ok(())
 }
 
