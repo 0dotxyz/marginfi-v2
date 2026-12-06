@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves `amount` of the source's deposit in `bank`, or all of it on an over-ask, into an escrow
-/// for `receiver_authority`, checked only at accept. Remaining accounts: the bank and its oracles.
+/// Moves up to `amount` of the source's deposit in `bank` into an escrow for `receiver_authority`,
+/// checked only at accept. Remaining accounts: the bank and its oracles.
 pub fn lending_account_escrow_position<'info>(
     ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
     amount: u64,

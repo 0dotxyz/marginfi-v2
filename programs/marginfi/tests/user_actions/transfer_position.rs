@@ -1587,9 +1587,10 @@ async fn test_position_transfer_within_capped_banks() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An over-ask moves the source's exact shares, at a share value interest has moved off 1.
+/// A request above the deposit moves the source's exact shares, at a share value interest has
+/// moved off 1.
 #[tokio::test]
-async fn test_position_transfer_asset_over_ask_moves_all() -> anyhow::Result<()> {
+async fn test_position_transfer_asset_request_above_deposit_moves_all() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
     let (source_f, dest_f) = accrued_usdc_source(&test_f).await?;
@@ -1611,7 +1612,7 @@ async fn test_position_transfer_asset_over_ask_moves_all() -> anyhow::Result<()>
 
 /// Asking for more debt than the source owes moves the whole debt.
 #[tokio::test]
-async fn test_position_transfer_debt_over_ask_moves_all() -> anyhow::Result<()> {
+async fn test_position_transfer_debt_request_above_debt_moves_all() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
     let sol_bank_f = test_f.get_bank(&BankMint::Sol);
@@ -1668,7 +1669,7 @@ async fn test_position_transfer_debt_minimum_applies_to_the_moved_amount() -> an
 }
 
 /// A partial move below the minimum is refused. One at the minimum goes through, and the rest it
-/// leaves below the minimum does not move on an over-ask.
+/// leaves below the minimum does not move, even on a request above it.
 #[tokio::test]
 async fn test_position_transfer_debt_partial_moves_obey_the_minimum() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -1734,10 +1735,10 @@ async fn test_position_transfer_asset_minimum_applies_to_the_moved_amount() -> a
     Ok(())
 }
 
-/// A `u64::MAX` over-ask moves the whole debt or deposit at a $32,769 token price, the lowest
+/// A `u64::MAX` request moves the whole debt or deposit at a $32,769 token price, the lowest
 /// whole-dollar price at which the value of `u64::MAX` native units overflows.
 #[tokio::test]
-async fn test_position_transfer_over_ask_of_u64_max_moves_all() -> anyhow::Result<()> {
+async fn test_position_transfer_u64_max_request_moves_all() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
     let (_lender, debtor_f, _) = setup_borrower(&test_f, 0.0005).await;

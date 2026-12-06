@@ -83,6 +83,9 @@ sender. The state the bank is in at that time decides which of the two works:
 - **Paused**: the escrow stays in place until the bank reopens. Its expiry keeps running.
 - **KilledByBankruptcy**: the shares are worth nothing. The return lets the sender close the escrow,
   drop the balance with `lending_account_close_balance`, and close or transfer its account.
+- **Disabled sender**: bankruptcy disables the sender's account for good, so a return fails in every
+  state. The receiver can still claim while the bank is Operational. Otherwise the escrow stays
+  open until the bank is Operational again, or for good if the bank is killed.
 - **Circuit-breaker halt**: a claim or return only goes into an account that already holds a
   balance in the bank.
 

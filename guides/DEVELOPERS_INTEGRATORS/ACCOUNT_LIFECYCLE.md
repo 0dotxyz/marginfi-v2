@@ -24,9 +24,11 @@ Flags are set and cleared by the protocol under specific conditions.
 ### Disabled (Bit 0)
 
 - **Flag**: `ACCOUNT_DISABLED` (value 1)
-- **Set by**: Bankruptcy handling
-- **Effect**: The account is disabled, typically after all positions have been zeroed out due to
-  bankruptcy.
+- **Set by**: Bankruptcy handling, and `transfer_to_new_account`/`transfer_to_new_account_pda` on
+  the old account
+- **Effect**: Deposits, withdrawals, borrows, repays and position transfers on the account are
+  refused, and the flag is never cleared. A position escrow the account sent can no longer return
+  to it (see [Position Escrows](../ADMIN/BANK_STATE.md#position-escrows)).
 
 ### In Flashloan (Bit 1)
 

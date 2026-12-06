@@ -5,7 +5,7 @@ use fixed::types::I80F48;
 use fixtures::test::PYTH_USDC_FEED;
 use fixtures::transfer_position::{
     account_of, asset_shares, empty_receiver, escrow_pda, escrow_usdc, escrowed_shares,
-    indebted_source, kill_usdc_bank, liability_shares, total_asset_shares,
+    indebted_source, kill_usdc_bank, liability_shares, sol_depositor, total_asset_shares,
     total_escrowed_asset_shares, usdc_depositor, usdc_depositor_with_amount, usdc_shares,
     user_with_usdc_deposit, USDC_AROUND_MINIMUM,
 };
@@ -369,6 +369,45 @@ async fn position_escrow_frozen_source_does_not_block_claims() -> anyhow::Result
     Ok(())
 }
 
+/// Bankruptcy disables the source for good.
+#[tokio::test]
+async fn position_escrow_bankrupt_source_blocks_returns_not_claims() -> anyhow::Result<()> {
+    let test_f = premium_test_fixture().await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
+    sol_depositor(&test_f).await;
+    let mut source = usdc_depositor(&test_f).await;
+    let (receiver_key, receiver) = empty_receiver(&test_f).await;
+    let escrow = escrow_usdc(&test_f, &source, &receiver, 100.0).await?;
+
+    let source_sol = test_f.sol_mint.create_empty_token_account().await;
+    source
+        .try_bank_borrow(source_sol.key, sol_bank_f, 10.0)
+        .await?;
+    source.nullify_assets_for_bank(usdc_bank_f.key).await?;
+    test_f
+        .marginfi_group
+        .try_handle_bankruptcy(sol_bank_f, &source)
+        .await?;
+    advance_clock(&test_f, POSITION_ESCROW_EXPIRY_SECONDS).await;
+
+    let res = source
+        .try_return_position_escrow(escrow, usdc_bank_f, None)
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountDisabled);
+    let res = source
+        .try_return_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountDisabled);
+
+    receiver
+        .try_claim_position_escrow(escrow, usdc_bank_f, Some(&receiver_key))
+        .await?;
+    assert_eq!(asset_shares(&receiver, usdc_bank_f).await, usdc_shares(100));
+    assert!(test_f.try_load(&escrow).await?.is_none());
+    Ok(())
+}
+
 /// A frozen receiver can still be sent to. While it is frozen, only the group admin may accept, and
 /// only into the frozen account.
 #[tokio::test]
@@ -492,10 +531,10 @@ async fn position_escrow_rejects_debt() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `u64::MAX` over-ask escrows the whole deposit at a $32,769 token price, the lowest
+/// A `u64::MAX` request escrows the whole deposit at a $32,769 token price, the lowest
 /// whole-dollar price at which the value of `u64::MAX` native units overflows.
 #[tokio::test]
-async fn position_escrow_over_ask_sends_the_whole_deposit() -> anyhow::Result<()> {
+async fn position_escrow_u64_max_request_sends_the_whole_deposit() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
     let depositor = usdc_depositor(&test_f).await;

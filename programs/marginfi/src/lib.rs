@@ -609,9 +609,9 @@ pub mod marginfi {
 
     /// (source authority) Move part of a deposit in one bank to another account that holds no debt
     /// there. Without the receiver's consent (shared authority or `destination_authority`) it only
-    /// tops up a deposit the receiver holds outside any order. An over-ask moves all of the
-    /// deposit. The amount that moves must be worth at least the minimum value in the fee state,
-    /// so a position worth less cannot move.
+    /// tops up a deposit the receiver holds outside any order. Asking for more than the deposit
+    /// moves all of it. The amount moved must be worth at least
+    /// `position_transfer_min_value_usd_cents` in the fee state.
     pub fn lending_account_transfer_asset_position<'info>(
         ctx: Context<'info, LendingAccountTransferPosition<'info>>,
         transfer_amount: u64,
@@ -620,8 +620,8 @@ pub mod marginfi {
     }
 
     /// (source authority, receiver's consent) Move part of a debt in one bank to another account
-    /// that holds no deposit there. An over-ask moves all of the debt. The amount that moves must
-    /// be worth at least the minimum value in the fee state, so a position worth less cannot move.
+    /// that holds no deposit there. Asking for more than the debt moves all of it. The amount moved
+    /// must be worth at least `position_transfer_min_value_usd_cents` in the fee state.
     pub fn lending_account_transfer_liability_position<'info>(
         ctx: Context<'info, LendingAccountTransferPosition<'info>>,
         transfer_amount: u64,
@@ -631,9 +631,9 @@ pub mod marginfi {
 
     /// (source authority) Move part of a deposit into an escrow for `receiver_authority` to accept.
     /// The source must hold no debts. Each memo has its own escrow. The fee payer pays its rent and
-    /// gets it back when the escrow closes. Each send restarts the expiry. An over-ask moves all of
-    /// the deposit. The amount that moves must be worth at least the minimum value in the fee
-    /// state, so a position worth less cannot move.
+    /// gets it back when the escrow closes. Each send restarts the expiry. Asking for more than the
+    /// deposit moves all of it. The amount moved must be worth at least
+    /// `position_transfer_min_value_usd_cents` in the fee state.
     pub fn lending_account_escrow_position<'info>(
         ctx: Context<'info, LendingAccountEscrowPosition<'info>>,
         amount: u64,
@@ -663,7 +663,7 @@ pub mod marginfi {
     /// (receiver authority, or permissionless after expiry; group admin if the source is frozen)
     /// Move the escrowed shares back to the source account, which must hold no debt in the bank.
     /// Closes the escrow. Fails on a paused bank, and runs on one that is reduce-only or killed by
-    /// bankruptcy.
+    /// bankruptcy. Fails if the source account is disabled.
     pub fn lending_account_return_position_escrow(
         ctx: Context<ReleasePositionEscrow>,
     ) -> MarginfiResult {

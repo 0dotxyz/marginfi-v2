@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     },
 };
 
-/// Moves `transfer_amount` of the source's deposit in `bank` to the destination, or all of it on an
-/// over-ask. Remaining accounts: the source's observation set.
+/// Moves up to `transfer_amount` of the source's deposit in `bank` to the destination.
+/// Remaining accounts: the source's observation set.
 pub fn lending_account_transfer_asset_position<'info>(
     ctx: Context<'info, LendingAccountTransferPosition<'info>>,
     transfer_amount: u64,
@@ -38,8 +38,8 @@ pub fn lending_account_transfer_asset_position<'info>(
     transfer_position(ctx, transfer_amount, BalanceSide::Assets)
 }
 
-/// Moves `transfer_amount` of the source's debt in `bank` to the destination, or all of it on an
-/// over-ask. Remaining accounts: the destination's observation set, including `bank`.
+/// Moves up to `transfer_amount` of the source's debt in `bank` to the destination.
+/// Remaining accounts: the destination's observation set, including `bank`.
 pub fn lending_account_transfer_liability_position<'info>(
     ctx: Context<'info, LendingAccountTransferPosition<'info>>,
     transfer_amount: u64,
