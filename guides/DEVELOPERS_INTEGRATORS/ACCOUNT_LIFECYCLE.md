@@ -24,9 +24,11 @@ Flags are set and cleared by the protocol under specific conditions.
 ### Disabled (Bit 0)
 
 - **Flag**: `ACCOUNT_DISABLED` (value 1)
-- **Set by**: Bankruptcy handling
-- **Effect**: The account is disabled, typically after all positions have been zeroed out due to
-  bankruptcy.
+- **Set by**: Bankruptcy handling, and `transfer_to_new_account`/`transfer_to_new_account_pda` on
+  the old account
+- **Effect**: Deposits, withdrawals, borrows, repays and position transfers on the account are
+  refused, and the flag is never cleared. A position escrow the account sent can no longer return
+  to it (see [Position Escrows](../ADMIN/BANK_STATE.md#position-escrows)).
 
 ### In Flashloan (Bit 1)
 
@@ -79,6 +81,7 @@ The freeze only blocks the authority from interacting.
 When a user operation is attempted, the protocol checks authorization in this order:
 
 1. **KilledByBankruptcy**: If the bank is killed, the operation is blocked regardless of who calls it.
+   The one exception is returning a position escrow to its sender.
 2. **Receivership**: If the account is in receivership and the operation allows it, any signer is
    authorized.
 3. **Frozen**: If the account is frozen, only the group admin is authorized.

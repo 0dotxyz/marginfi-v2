@@ -717,7 +717,7 @@ async fn flashloan_fail_bankruptcy_during_flashloan() -> anyhow::Result<()> {
 /// Seeds `sol_bank`'s circuit-breaker reference from `PYTH_SOL_FEED` at $10, then moves the live
 /// price 10% past that reference (tier-0 is 5%). Nothing pulses the bank after the move, so it
 /// never halts and the breach is visible only to the live price gate.
-async fn seed_cb_reference_then_breach(
+pub(super) async fn seed_cb_reference_then_breach(
     test_f: &TestFixture,
     sol_bank: &BankFixture,
 ) -> anyhow::Result<()> {

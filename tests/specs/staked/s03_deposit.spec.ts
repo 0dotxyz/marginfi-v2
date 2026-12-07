@@ -8,16 +8,29 @@ import {
   bankrunProgram,
   banksClient,
   ecosystem,
+  oracles,
   stakedMarginfiGroup,
   users,
   validators,
 } from "../../rootHooks";
 import { assertBankrunTxFailed, assertKeysEqual } from "../../utils/genericTests";
 import { assert } from "chai";
-import { accountInit, depositIx } from "../../utils/user-instructions";
+import {
+  accountInit,
+  claimPositionEscrowIx,
+  depositIx,
+  escrowPositionIx,
+  returnPositionEscrowIx,
+  transferAssetPositionIx,
+} from "../../utils/user-instructions";
 import { LST_ATA, USER_ACCOUNT } from "../../utils/mocks";
 import { createMintToInstruction } from "@solana/spl-token";
-import { getBankrunBlockhash } from "../../utils/tools";
+import {
+  buildHealthRemainingAccounts,
+  getBankrunBlockhash,
+} from "../../utils/tools";
+import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
+import { toI80Scaled } from "../../utils/bn-utils";
 
 let program: Program<Marginfi>;
 let marginfiGroup: Keypair;
@@ -260,5 +273,106 @@ describe("Deposit funds (included staked assets)", () => {
       balance.bankPk.equals(validators[0].bank)
     );
     assert.notEqual(depositIndex, -1);
+  });
+
+  it("(user 2) cannot transfer a staked position to an account with regular deposits - should fail", async () => {
+    const source = users[2];
+    const destination = users[0];
+    const sourceAccount = source.accounts.get(USER_ACCOUNT);
+    const group = await program.account.marginfiGroup.fetch(
+      marginfiGroup.publicKey
+    );
+
+    let tx = new Transaction().add(
+      await transferAssetPositionIx(program, {
+        group: marginfiGroup.publicKey,
+        sourceMarginfiAccount: sourceAccount,
+        destinationMarginfiAccount: destination.accounts.get(USER_ACCOUNT),
+        authority: source.wallet.publicKey,
+        destinationAuthority: destination.wallet.publicKey,
+        feePayer: source.wallet.publicKey,
+        bank: validators[0].bank,
+        globalFeeWallet: group.feeStateCache.globalFeeWallet,
+        transferAmount: new BN(0.5 * 10 ** ecosystem.wsolDecimals),
+        remaining: await buildHealthRemainingAccounts(sourceAccount),
+      })
+    );
+
+    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+    tx.sign(source.wallet, destination.wallet);
+    let result = await banksClient.tryProcessTransaction(tx);
+    // AssetTagMismatch
+    assertBankrunTxFailed(result, "0x179f");
+  });
+
+  it("(user 0) cannot claim an escrowed staked position into an account with regular deposits - should fail", async () => {
+    const source = users[2];
+    const receiver = users[0];
+    const sourceAccount = source.accounts.get(USER_ACCOUNT);
+    const group = await program.account.marginfiGroup.fetch(
+      marginfiGroup.publicKey
+    );
+    const memo = new Array(16).fill(0);
+    const sharesBefore = (
+      await program.account.marginfiAccount.fetch(sourceAccount)
+    ).lendingAccount.balances[0].assetShares;
+
+    await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
+    let tx = new Transaction().add(
+      await escrowPositionIx(program, {
+        group: marginfiGroup.publicKey,
+        sourceMarginfiAccount: sourceAccount,
+        receiverAuthority: receiver.wallet.publicKey,
+        receiverAccount: receiver.accounts.get(USER_ACCOUNT),
+        memo,
+        bank: validators[0].bank,
+        authority: source.wallet.publicKey,
+        feePayer: source.wallet.publicKey,
+        globalFeeWallet: group.feeStateCache.globalFeeWallet,
+        amount: new BN(0.5 * 10 ** ecosystem.wsolDecimals),
+        remaining: await buildHealthRemainingAccounts(sourceAccount),
+      })
+    );
+    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+    tx.sign(source.wallet);
+    await banksClient.processTransaction(tx);
+
+    const releaseArgs = {
+      group: marginfiGroup.publicKey,
+      bank: validators[0].bank,
+      sourceMarginfiAccount: sourceAccount,
+      receiverAuthority: receiver.wallet.publicKey,
+      memo,
+      authority: receiver.wallet.publicKey,
+      rentPayer: source.wallet.publicKey,
+    };
+    tx = new Transaction().add(
+      await claimPositionEscrowIx(program, {
+        ...releaseArgs,
+        destinationMarginfiAccount: receiver.accounts.get(USER_ACCOUNT),
+      })
+    );
+    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+    tx.sign(receiver.wallet);
+    let result = await banksClient.tryProcessTransaction(tx);
+    // AssetTagMismatch
+    assertBankrunTxFailed(result, "0x179f");
+
+    // The receiver declines, which returns the shares to user 2
+    tx = new Transaction().add(
+      await returnPositionEscrowIx(program, {
+        ...releaseArgs,
+        destinationMarginfiAccount: sourceAccount,
+      })
+    );
+    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+    tx.sign(receiver.wallet);
+    await banksClient.processTransaction(tx);
+
+    const userAcc = await program.account.marginfiAccount.fetch(sourceAccount);
+    assert.equal(
+      toI80Scaled(userAcc.lendingAccount.balances[0].assetShares),
+      toI80Scaled(sharesBefore)
+    );
   });
 });

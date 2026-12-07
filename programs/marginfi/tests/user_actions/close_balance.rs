@@ -154,7 +154,7 @@ async fn lending_account_close_balance() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn set_operational_state(
+pub(super) async fn set_operational_state(
     group: &MarginfiGroupFixture,
     bank: &BankFixture,
     state: BankOperationalState,
