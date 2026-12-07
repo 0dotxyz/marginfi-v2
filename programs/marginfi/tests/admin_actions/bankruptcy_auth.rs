@@ -1,10 +1,13 @@
+use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
 use fixtures::{
     assert_custom_error,
     test::{BankMint, TestBankSetting, TestFixture, TestSettings, DEFAULT_SOL_TEST_BANK_CONFIG},
 };
 use marginfi::errors::MarginfiError;
-use marginfi_type_crate::types::{BankConfig, BankConfigOpt, BankVaultType, ACCOUNT_DISABLED};
+use marginfi_type_crate::types::{
+    BankConfig, BankConfigOpt, BankVaultType, RequirementType, ACCOUNT_DISABLED,
+};
 use solana_program_test::tokio;
 use solana_sdk::pubkey::Pubkey;
 
@@ -219,6 +222,16 @@ async fn marginfi_group_handle_bankruptcy_perimssionless() -> anyhow::Result<()>
         borrower_marginfi_account.lending_account.balances[1].liability_shares,
         I80F48!(0.0).into()
     );
+
+    // Bankruptcy writes an equity-only snapshot taken before the write-off.
+    let cache = borrower_marginfi_account.health_cache;
+    assert!(cache.is_engine_ok());
+    assert!(!cache.is_healthy());
+    assert!(cache.is_computed(RequirementType::Equity));
+    assert!(!cache.is_computed(RequirementType::Initial));
+    assert!(!cache.is_computed(RequirementType::Maintenance));
+    let pre_write_off_liabs: I80F48 = cache.liability_value_equity.into();
+    assert!(pre_write_off_liabs > I80F48::ZERO);
 
     Ok(())
 }

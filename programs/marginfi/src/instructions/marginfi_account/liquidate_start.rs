@@ -10,8 +10,8 @@ use crate::{
     prelude::*,
     state::marginfi_account::{
         any_balance_bank_is_cb_halted, check_pre_liquidation_condition_and_get_account_health,
-        get_health_components, run_cb_price_gate, write_liquidation_price_cache_from,
-        MarginfiAccountImpl,
+        finalize_health_cache, get_health_components, run_cb_price_gate,
+        write_liquidation_price_cache_from, MarginfiAccountImpl,
     },
 };
 use anchor_lang::prelude::*;
@@ -112,7 +112,9 @@ pub fn start_receivership<'info>(
     origin: ReceivershipCacheOrigin,
 ) -> MarginfiResult {
     // Note: the receiver can use the health cache state after this ix concludes to plan their
-    // liquidation/deleverage strategy.
+    // liquidation/deleverage strategy. It holds maintenance and equity values but no initial values
+    // or per-balance `prices`; the prices this receivership is held to are in each bank's
+    // liquidation price cache (`bank.cache.liquidation_price_*`), written below.
     let mut health_cache = HealthCache::zeroed();
     let mut liq_price_cache = LiquidationPriceCache::default();
     let (_pre_health, assets, liabs) = check_pre_liquidation_condition_and_get_account_health(
@@ -142,6 +144,8 @@ pub fn start_receivership<'info>(
     )?;
 
     write_liquidation_price_cache_from(marginfi_account, remaining_ais, &liq_price_cache)?;
+    // Maintenance and equity only; the `*_COMPUTED` flags tell readers which values are present.
+    finalize_health_cache(&mut health_cache, Clock::get()?.unix_timestamp);
     marginfi_account.set_receivership_start_health_cache(health_cache, origin);
     marginfi_account.set_flag(ACCOUNT_IN_RECEIVERSHIP, false);
     marginfi_account.indexer_flags.has_ever_been_liquidated = 1;

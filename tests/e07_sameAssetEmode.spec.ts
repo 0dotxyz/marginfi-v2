@@ -22,7 +22,10 @@ import {
   verbose,
 } from "./rootHooks";
 import { refreshPullOraclesBankrun } from "./utils/bankrun-oracles";
-import { assertBankrunTxFailed } from "./utils/genericTests";
+import {
+  assertBankrunTxFailed,
+  assertHealthCacheComputed,
+} from "./utils/genericTests";
 import {
   HEALTH_CACHE_ENGINE_OK,
   HEALTH_CACHE_HEALTHY,
@@ -649,6 +652,12 @@ describe("Same-asset automatic emode", () => {
     assert.ok((account.healthCache.flags & HEALTH_CACHE_HEALTHY) !== 0);
     assert.ok((account.healthCache.flags & HEALTH_CACHE_ENGINE_OK) !== 0);
     assert.ok((account.healthCache.flags & HEALTH_CACHE_ORACLE_OK) !== 0);
+    // A pulse computes every component.
+    assertHealthCacheComputed(account.healthCache, {
+      init: true,
+      maint: true,
+      equity: true,
+    });
     assert.isTrue(health.init.isGreaterThan(0));
     assert.isTrue(health.maint.isGreaterThan(0));
 

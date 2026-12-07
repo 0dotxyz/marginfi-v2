@@ -13,9 +13,9 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
-        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        BankConfig, BankConfigOpt, RequirementType, WrappedI80F48, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -426,7 +426,11 @@ async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
     f.pin_clock(1_000).await;
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
     f.process(&ixs).await?;
-    assert_eq!(f.user.load().await.health_cache.timestamp, 1_000);
+    let cache = f.user.load().await.health_cache;
+    assert_eq!(cache.timestamp, 1_000);
+    assert!(cache.is_engine_ok());
+    assert!(cache.is_computed(RequirementType::Maintenance));
+    assert!(!cache.is_computed(RequirementType::Initial));
     Ok(())
 }
 

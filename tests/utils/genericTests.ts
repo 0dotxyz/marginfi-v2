@@ -22,6 +22,40 @@ import {
   numericToBigNumber,
   toI80Scaled,
 } from "./bn-utils";
+import {
+  HEALTH_CACHE_ENGINE_OK,
+  HEALTH_CACHE_EQUITY_COMPUTED,
+  HEALTH_CACHE_INIT_COMPUTED,
+  HEALTH_CACHE_MAINT_COMPUTED,
+} from "./types";
+
+/**
+ * Asserts that the instruction that last wrote the health cache succeeded (`ENGINE_OK`) and
+ * computed exactly the listed components. Each `*_COMPUTED` flag tells a consumer which values in
+ * the cache are present; the rest are zero.
+ */
+export const assertHealthCacheComputed = (
+  healthCache: { flags: number },
+  computed: { init?: boolean; maint?: boolean; equity?: boolean }
+) => {
+  const flags = healthCache.flags;
+  assert.ok((flags & HEALTH_CACHE_ENGINE_OK) !== 0, "engine ok");
+  assert.equal(
+    (flags & HEALTH_CACHE_INIT_COMPUTED) !== 0,
+    computed.init ?? false,
+    "initial computed"
+  );
+  assert.equal(
+    (flags & HEALTH_CACHE_MAINT_COMPUTED) !== 0,
+    computed.maint ?? false,
+    "maintenance computed"
+  );
+  assert.equal(
+    (flags & HEALTH_CACHE_EQUITY_COMPUTED) !== 0,
+    computed.equity ?? false,
+    "equity computed"
+  );
+};
 
 /**
  * Shorthand for `assert.equal(a.toString(), b.toString())`
