@@ -3,6 +3,8 @@ use fixed::types::I80F48;
 use types::FeeState;
 
 pub mod constants;
+#[cfg(not(target_os = "solana"))]
+pub mod keeper;
 pub mod macros;
 pub mod marginfi_cpi_stubs;
 pub mod types;

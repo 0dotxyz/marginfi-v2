@@ -1,5 +1,10 @@
 import { BN, Program } from "@coral-xyz/anchor";
-import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  Keypair,
+  PublicKey,
+  Transaction,
+} from "@solana/web3.js";
 import { bigNumberToWrappedI80F48 } from "@mrgnlabs/mrgn-common";
 import { createMintToInstruction } from "@solana/spl-token";
 import { assert } from "chai";
@@ -21,7 +26,6 @@ import {
   InterestTriggerArgs,
   placeInterestOrderIx,
   placeOrderIx,
-  pulseBankPrice,
   repayIx,
   startExecuteOrderIx,
   withdrawIx,
@@ -30,8 +34,8 @@ import { groupInitialize } from "../../utils/group-instructions";
 import { u32_MAX } from "../../utils/types";
 import {
   addBankWithSeedAndOracle,
-  advanceBankrunClock,
   buildHealthRemainingAccounts,
+  setGroupKeeper,
 } from "../../utils/tools";
 import { createThrowawayMarginfiAccount } from "../../utils/drift-utils";
 import {
@@ -41,18 +45,11 @@ import {
 } from "../../utils/pdas";
 import { expectFailedTxWithError } from "../../utils/genericTests";
 import { toI80Scaled } from "../../utils/bn-utils";
-import {
-  INTEREST_MAX_WINDOW_SECONDS,
-  INTEREST_MIN_WINDOW_SECONDS,
-} from "../../utils/rate-readings";
 
 /** Matches `INTEREST_DEFAULT_EXIT_BUDGET_SECONDS`. */
 const DEFAULT_EXIT_BUDGET = 1_209_600;
 
-/**
- * Advances the shared clock past an interest window, so this spec runs in the orders mocha process
- * (see the `all-tests` note in Anchor.toml) on its own group and banks.
- */
+/** Runs in the orders mocha process, on its own group and banks. */
 describe("Interest trigger orders", () => {
   let program: Program<Marginfi>;
 
@@ -77,11 +74,7 @@ describe("Interest trigger orders", () => {
   /** Far below the pair's value, so only the carry condition is ever live here. */
   const stopLossThreshold = bigNumberToWrappedI80F48(1);
 
-  const interest = (
-    windowSeconds: number | null,
-    exitBudgetSeconds: number | null,
-  ): InterestTriggerArgs => ({
-    windowSeconds,
+  const interest = (exitBudgetSeconds: number | null): InterestTriggerArgs => ({
     exitBudgetSeconds,
     minNegativeApr: null,
   });
@@ -110,7 +103,12 @@ describe("Interest trigger orders", () => {
       feePayer: keeper.wallet.publicKey,
       executor: keeper.wallet.publicKey,
       order,
-      remaining: await buildHealthRemainingAccounts(ownerAcc),
+      // The asset bank's block leads the account's health accounts.
+      remaining: [
+        solBank,
+        oracles.wsolOracle.publicKey,
+        ...(await buildHealthRemainingAccounts(ownerAcc)),
+      ],
       bankWritable: [solBank, usdcBank],
     });
     const repay = await repayIx(keeper.mrgnProgram, {
@@ -173,8 +171,8 @@ describe("Interest trigger orders", () => {
       ),
       [interestGroup],
     );
+    await setGroupKeeper(group, keeper.wallet.publicKey);
 
-    // The u16 ceiling, ~18h, outlasts every clock step this spec takes.
     const config = { oracleMaxAge: 65_535 };
     await addBankWithSeedAndOracle(
       group,
@@ -258,43 +256,12 @@ describe("Interest trigger orders", () => {
         }),
       ),
     );
-
-    // The borrow priced the USDC bank, which took its first rate reading. The SOL asset bank has
-    // only been deposited into, which prices nothing, so pulse it for its own.
-    await owner.mrgnProgram.provider.sendAndConfirm(
-      new Transaction().add(
-        await pulseBankPrice(program, {
-          bank: solBank,
-          remaining: [oracles.wsolOracle.publicKey],
-        }),
-      ),
-    );
-  });
-
-  it("rejects a window under the floor - OrderInterestInvalidConfig", async () => {
-    await expectFailedTxWithError(
-      async () => {
-        await place(interest(INTEREST_MIN_WINDOW_SECONDS - 1, null));
-      },
-      "OrderInterestInvalidConfig",
-      6902,
-    );
-  });
-
-  it("rejects a window over the ceiling - OrderInterestInvalidConfig", async () => {
-    await expectFailedTxWithError(
-      async () => {
-        await place(interest(INTEREST_MAX_WINDOW_SECONDS + 1, null));
-      },
-      "OrderInterestInvalidConfig",
-      6902,
-    );
   });
 
   it("rejects a zero exit budget - OrderInterestInvalidConfig", async () => {
     await expectFailedTxWithError(
       async () => {
-        await place(interest(null, 0));
+        await place(interest(0));
       },
       "OrderInterestInvalidConfig",
       6902,
@@ -305,7 +272,6 @@ describe("Interest trigger orders", () => {
     const plain = await place(null);
     const fetched = await program.account.order.fetch(plain);
     assert.equal(fetched.interestFlags, 0);
-    assert.equal(fetched.interestWindowSeconds, 0);
     assert.equal(fetched.interestExitBudgetSeconds, 0);
 
     // Freed so the pair can carry the interest-bearing order below: one Order per bank pair.
@@ -322,11 +288,10 @@ describe("Interest trigger orders", () => {
   });
 
   it("carries the interest policy with no accounts beyond a plain order", async () => {
-    order = await place(interest(INTEREST_MIN_WINDOW_SECONDS, null));
+    order = await place(interest(null));
     const fetched = await program.account.order.fetch(order);
 
     assert.equal(fetched.interestFlags, 1);
-    assert.equal(fetched.interestWindowSeconds, INTEREST_MIN_WINDOW_SECONDS);
     assert.equal(fetched.interestExitBudgetSeconds, DEFAULT_EXIT_BUDGET);
     assert.equal(fetched.interestMinNegativeApr, 0);
   });
@@ -342,22 +307,28 @@ describe("Interest trigger orders", () => {
     assert.equal(fetched.maxSlippage, maxSlippage);
   });
 
-  it("cannot execute before the banks hold a window of history - RateHistoryTooShort", async () => {
-    await advanceBankrunClock(bankrunContext, INTEREST_MIN_WINDOW_SECONDS - 60);
+  it("(keeper) off the group's whitelist cannot execute on the interest trigger - KeeperNotWhitelisted", async () => {
+    await setGroupKeeper(group, keeper.wallet.publicKey, false);
     await expectFailedTxWithError(
       async () => {
         await keeper.mrgnProgram.provider.sendAndConfirm!(await sandwich());
       },
-      "RateHistoryTooShort",
-      6145,
+      "KeeperNotWhitelisted",
+      7100,
     );
+    await setGroupKeeper(group, keeper.wallet.publicKey);
   });
 
   it("unwinds the pair through the keeper sandwich", async () => {
-    // A full window since both banks' first readings. The liability bank charged interest over it
-    // and the idle asset bank earned none, so the measured carry is negative and fires.
-    await advanceBankrunClock(bankrunContext, 120);
-    await keeper.mrgnProgram.provider.sendAndConfirm!(await sandwich());
+    // The USDC bank charges its borrowers and the idle SOL bank pays its lenders nothing, so the
+    // pair's carry is negative as the rates stand and the trigger fires.
+    await keeper.mrgnProgram.provider.sendAndConfirm!(
+      new Transaction().add(
+        // Keeps this attempt's signature distinct from the rejected one's.
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ...(await sandwich()).instructions,
+      ),
+    );
 
     assert.isNull(
       await program.account.order.fetchNullable(order),

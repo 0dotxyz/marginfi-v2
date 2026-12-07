@@ -1,19 +1,18 @@
 //! A reverse borrow order and the rebalance order it is placed with.
 
 use super::borrow_order_common::{
-    add_usdc_bank, apr, no_update, round_trip, setup, usdc, BorrowOrderFixture, Params, WINDOW,
+    add_usdc_bank, apr, no_update, round_trip, setup, usdc, BorrowOrderFixture, Params,
 };
 use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::bank::BankFixture;
-use fixtures::rebalance::record_pda_at;
 use fixtures::test::DEFAULT_USDC_TEST_BANK_CONFIG;
 use fixtures::{assert_anchor_error, assert_custom_error, prelude::*};
 use marginfi::prelude::MarginfiError;
 use marginfi_type_crate::constants::{
     REBALANCE_DEFAULT_COOLDOWN_SECONDS, REBALANCE_DEFAULT_MIN_IMPROVEMENT,
 };
-use marginfi_type_crate::types::{OrderTagType, RebalanceRecord, WrappedI80F48};
+use marginfi_type_crate::types::{OrderTagType, WrappedI80F48};
 use solana_program_test::tokio;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey, signer::Signer as _};
 use solana_system_interface::error::SystemError;
@@ -38,11 +37,10 @@ fn listed(fx: &BorrowOrderFixture) -> (BankFixture, BankFixture) {
 async fn deposited_in_the_bank_that_pays_less(
     p: Params,
 ) -> anyhow::Result<(BorrowOrderFixture, BankFixture, BankFixture)> {
-    let mut fx = setup(p).await?;
-    fx.advance(WINDOW).await;
+    let fx = setup(p).await?;
     let (first, other) = listed(&fx);
     fx.fill_into(&first, 100.0).await?;
-    fx.lend_out_with_history(&other, 1_000.0, 500.0).await?;
+    fx.lend_out(&other, 1_000.0, 500.0).await?;
     Ok((fx, first, other))
 }
 
@@ -133,11 +131,10 @@ async fn a_reverse_order_is_placed_with_a_rebalance_order_over_its_banks() -> an
 /// own funds in a listed bank, before the fill or after it.
 #[tokio::test]
 async fn a_reverse_orders_rebalance_order_moves_only_the_orders_deposit() -> anyhow::Result<()> {
-    let mut fx = setup(reverse()).await?;
-    fx.advance(WINDOW).await;
+    let fx = setup(reverse()).await?;
     let (first, other) = listed(&fx);
     fx.user_tops_up(&other, 50.0).await?;
-    fx.lend_out_with_history(&first, 1_000.0, 500.0).await?;
+    fx.lend_out(&first, 1_000.0, 500.0).await?;
 
     let res = fx.rebalance(&other, &first, 50.0).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotReverseDeposit);
@@ -163,7 +160,7 @@ async fn a_rebalance_moves_a_reverse_orders_deposit_and_the_order_follows() -> a
     assert_eq!(fx.deposited_in(&first).await, I80F48::ZERO);
 
     // The first bank is lent out further and comes to pay more: the deposit moves back.
-    fx.lend_out_with_history(&first, 1_000.0, 900.0).await?;
+    fx.lend_out(&first, 1_000.0, 900.0).await?;
     fx.rebalance(&other, &first, 100.0).await?;
     assert_eq!(fx.order_state().await.deposit_bank, first.key);
     assert_eq!(fx.deposited_in(&first).await, I80F48::from_num(usdc(100.0)));
@@ -224,7 +221,7 @@ async fn a_bank_the_deposit_has_left_is_unlisted() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_close_repays_from_the_bank_a_rebalance_moved_the_deposit_into() -> anyhow::Result<()> {
-    let (mut fx, first, other) = deposited_in_the_bank_that_pays_less(Params {
+    let (fx, first, other) = deposited_in_the_bank_that_pays_less(Params {
         close_above: Some(apr(150.0)),
         ..reverse()
     })
@@ -233,7 +230,6 @@ async fn a_close_repays_from_the_bank_a_rebalance_moved_the_deposit_into() -> an
     fx.user_tops_up(&other, 10.0).await?;
 
     let _driver = fx.spike_utilization(0.8).await?;
-    fx.advance(WINDOW).await;
     let (owed, _) = fx.debt().await;
     let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
     let res = fx.close_from(&first, ui, true).await;
@@ -250,17 +246,16 @@ async fn a_close_repays_from_the_bank_a_rebalance_moved_the_deposit_into() -> an
 /// into more than one bank.
 #[tokio::test]
 async fn a_reverse_orders_deposit_moves_whole_into_one_bank() -> anyhow::Result<()> {
-    let mut fx = setup(Params {
+    let fx = setup(Params {
         destinations: 3,
         ..reverse()
     })
     .await?;
-    fx.advance(WINDOW).await;
     let (first, other) = listed(&fx);
     let third = fx.destinations[2].clone();
     fx.fill_into(&first, 100.0).await?;
     fx.lend_out(&other, 1_000.0, 500.0).await?;
-    fx.lend_out_with_history(&third, 1_000.0, 500.0).await?;
+    fx.lend_out(&third, 1_000.0, 500.0).await?;
     let order = Some(fx.order);
 
     let part = fx
@@ -305,8 +300,7 @@ async fn a_reverse_orders_rebalance_ends_only_with_the_order_that_holds_it() -> 
 /// and the deposit carries none.
 #[tokio::test]
 async fn a_reverse_orders_deposit_carries_no_borrow_tag() -> anyhow::Result<()> {
-    let mut fx = setup(reverse()).await?;
-    fx.advance(WINDOW).await;
+    let fx = setup(reverse()).await?;
     let (first, _) = listed(&fx);
     fx.fill_into(&first, 100.0).await?;
 
@@ -322,7 +316,7 @@ async fn a_reverse_orders_deposit_carries_no_borrow_tag() -> anyhow::Result<()> 
 #[tokio::test]
 async fn a_reverse_orders_tip_pays_its_fills_and_the_moves_of_its_deposit() -> anyhow::Result<()> {
     let tip = 1_000_000;
-    let mut fx = setup(Params {
+    let fx = setup(Params {
         keeper_tip: tip,
         ..reverse()
     })
@@ -335,20 +329,13 @@ async fn a_reverse_orders_tip_pays_its_fills_and_the_moves_of_its_deposit() -> a
         .await?
         .minimum_balance(0);
     fx.top_up_fee_pool(3 * tip).await?;
-    fx.advance(WINDOW).await;
     let (first, other) = listed(&fx);
 
     fx.fill_into(&first, 100.0).await?;
     assert_eq!(fx.lamports(pool).await, rent_floor + 2 * tip);
 
-    fx.lend_out_with_history(&other, 1_000.0, 500.0).await?;
-    let seq = fx.account_f.load().await.rebalance_execution_seq;
+    fx.lend_out(&other, 1_000.0, 500.0).await?;
     fx.rebalance(&first, &other, 100.0).await?;
-    let record: RebalanceRecord = fx
-        .test_f
-        .load_and_deserialize(&record_pda_at(fx.account_f.key, seq))
-        .await;
-    assert_eq!(record.pending_tip, tip);
     assert_eq!(fx.lamports(pool).await, rent_floor + tip);
     Ok(())
 }
@@ -554,7 +541,6 @@ async fn a_reverse_order_replaces_its_listed_banks_around_its_deposit() -> anyho
     }
     assert_eq!(lists(&fx).await, both(&[first.key, other.key, third.key]));
 
-    fx.advance(WINDOW).await;
     fx.fill_into(&first, 100.0).await?;
     // The bank holding the deposit stays listed.
     let res = fx.set_banks(&[other.key, third.key]).await;

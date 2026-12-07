@@ -1,5 +1,9 @@
 import { BN } from "@coral-xyz/anchor";
-import { PublicKey, Transaction } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  PublicKey,
+  Transaction,
+} from "@solana/web3.js";
 import { bigNumberToWrappedI80F48 } from "@mrgnlabs/mrgn-common";
 import { assert } from "chai";
 import {
@@ -17,30 +21,34 @@ import {
   borrowIx,
   composeRemainingAccounts,
   depositIx,
+  endExecuteOrderIx,
   placeInterestOrderIx,
   pulseBankPrice,
+  repayIx,
+  startExecuteOrderIx,
+  withdrawIx,
 } from "../../utils/user-instructions";
-import { deriveOrderPda } from "../../utils/pdas";
+import { deriveExecuteOrderPda, deriveOrderPda } from "../../utils/pdas";
 import { LST_ATA } from "../../utils/mocks";
 import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
-import { advanceBankrunClock, getBankrunBlockhash } from "../../utils/tools";
+import { getBankrunBlockhash, setGroupKeeper } from "../../utils/tools";
 import { createThrowawayMarginfiAccount } from "../../utils/drift-utils";
-import { BANK_RATE_READING_SPACING_SECONDS } from "../../utils/rate-readings";
 import {
+  bigIntToBnSafe,
   bnToBigIntSafe,
+  divI80,
   I80F48_SCALE,
-  mulI80,
+  nativeToI80Scaled,
   toI80Scaled,
 } from "../../utils/bn-utils";
 
 /**
- * Staked is the only non-integration asset tag whose multiplier is not 1, and `validate_asset_tags`
- * pairs it with nothing but SOL, so an LST lend against a SOL borrow is the one shape that
- * exercises a staked asset balance. Placing the order needs no history; the one clock step here is
- * the reading spacing the last test has to clear.
+ * An LST lend against a SOL borrow, the one pair `validate_asset_tags` admits for a staked bank.
+ * A staked bank pays its lenders no rate, and the pair's carry is what the SOL borrow costs.
  */
 describe("Interest trigger on a staked asset balance", () => {
   const solBank = stakedBankKeypairSol.publicKey;
+  const BORROWED = new BN(0.05 * 10 ** ecosystem.wsolDecimals);
 
   /** The staked bank needs its LST mint, SOL pool and on-ramp alongside the oracle. */
   const stakedLegAccounts = () => [
@@ -53,10 +61,13 @@ describe("Interest trigger on a staked asset balance", () => {
 
   // rootHooks populates `users` in its own hook, so these cannot be read at module load.
   let user: (typeof users)[number];
+  let keeper: (typeof users)[number];
   let userAccount: PublicKey;
+  let order: PublicKey;
 
   before(async () => {
-    user = users[3];
+    [user, keeper] = [users[3], users[1]];
+    await setGroupKeeper(stakedMarginfiGroup.publicKey, keeper.wallet.publicKey);
     await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
 
     // A fresh account, so the health check here depends only on the LST position this spec opens
@@ -89,7 +100,7 @@ describe("Interest trigger on a staked asset balance", () => {
           stakedLegAccounts(),
           [solBank, oracles.wsolOracle.publicKey],
         ]),
-        amount: new BN(0.05 * 10 ** ecosystem.wsolDecimals),
+        amount: BORROWED,
       }),
     );
     borrowTx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
@@ -109,7 +120,6 @@ describe("Interest trigger on a staked asset balance", () => {
           stopLoss: { threshold: bigNumberToWrappedI80F48(1), maxSlippage: 0 },
         },
         interest: {
-          windowSeconds: null,
           exitBudgetSeconds: null,
           minNegativeApr: null,
         },
@@ -119,25 +129,23 @@ describe("Interest trigger on a staked asset balance", () => {
     placeTx.sign(user.wallet);
     await banksClient.processTransaction(placeTx);
 
-    const [order] = deriveOrderPda(
-      bankrunProgram.programId,
-      userAccount,
-      bankKeys,
-    );
+    [order] = deriveOrderPda(bankrunProgram.programId, userAccount, bankKeys);
     const fetched = await bankrunProgram.account.order.fetch(order);
     assert.equal(fetched.interestFlags, 1);
   });
 
-  it("reads the staked asset balance at the pool's NAV per LST, not the share value", async () => {
-    // Earlier specs priced this bank at the current clock, and a bank records at most one reading
-    // per spacing, so step past it and republish the oracles at the new time.
-    await advanceBankrunClock(
-      bankrunContext,
-      BANK_RATE_READING_SPACING_SECONDS,
-    );
+  it("(keeper) unwinds the staked pair on what the SOL borrow costs", async () => {
     await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
-
-    // Pricing the bank takes its reading; the staked bank prices off its pool accounts too.
+    const lstShares = async () => {
+      const acc =
+        await bankrunProgram.account.marginfiAccount.fetch(userAccount);
+      const balance = acc.lendingAccount.balances.find(
+        (b: any) => b.active !== 0 && b.bankPk.equals(validators[0].bank),
+      );
+      return toI80Scaled(balance.assetShares);
+    };
+    const heldBefore = await lstShares();
+    // Pricing the staked bank records the pool's value per LST on it.
     const pulseTx = new Transaction().add(
       await pulseBankPrice(bankrunProgram, {
         bank: validators[0].bank,
@@ -145,30 +153,80 @@ describe("Interest trigger on a staked asset balance", () => {
       }),
     );
     pulseTx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
-    pulseTx.sign(user.wallet);
+    pulseTx.sign(keeper.wallet);
     await banksClient.processTransaction(pulseTx);
+    const staked = await bankrunProgram.account.bank.fetch(validators[0].bank);
+    const nav = toI80Scaled(staked.cache.priceMultiplier);
+    // Nine tenths of the LST the repaid SOL is worth, so the unwind costs the position nothing.
+    const repaidLamports = bnToBigIntSafe(BORROWED);
+    const worth = divI80(repaidLamports * I80F48_SCALE, nav) / I80F48_SCALE;
+    const taken = bigIntToBnSafe((worth * 9n) / 10n);
 
-    const stakedBank = await bankrunProgram.account.bank.fetch(
-      validators[0].bank,
+    const group = stakedMarginfiGroup.publicKey;
+    const [executeRecord] = deriveExecuteOrderPda(
+      bankrunProgram.programId,
+      order,
     );
-    const multiplier = toI80Scaled(stakedBank.cache.priceMultiplier);
-    assert.notEqual(
-      multiplier,
-      I80F48_SCALE,
-      "a staked pool prices away from 1",
+    const start = await startExecuteOrderIx(bankrunProgram, {
+      group,
+      marginfiAccount: userAccount,
+      feePayer: keeper.wallet.publicKey,
+      executor: keeper.wallet.publicKey,
+      order,
+      // The staked bank's block leads the account's health accounts.
+      remaining: [
+        ...stakedLegAccounts(),
+        ...composeRemainingAccounts([
+          stakedLegAccounts(),
+          [solBank, oracles.wsolOracle.publicKey],
+        ]),
+      ],
+      bankWritable: [validators[0].bank, solBank],
+    });
+    const repay = await repayIx(keeper.mrgnBankrunProgram, {
+      marginfiAccount: userAccount,
+      bank: solBank,
+      tokenAccount: keeper.wsolAccount,
+      amount: new BN(0),
+      repayAll: true,
+    });
+    // The repay closes the SOL balance, which leaves the LST alone on the account.
+    const withdraw = await withdrawIx(keeper.mrgnBankrunProgram, {
+      marginfiAccount: userAccount,
+      bank: validators[0].bank,
+      tokenAccount: keeper.accounts.get(LST_ATA),
+      amount: taken,
+      remaining: stakedLegAccounts(),
+    });
+    const end = await endExecuteOrderIx(bankrunProgram, {
+      group,
+      marginfiAccount: userAccount,
+      executor: keeper.wallet.publicKey,
+      order,
+      executeRecord,
+      feeRecipient: keeper.wallet.publicKey,
+      remaining: stakedLegAccounts(),
+    });
+    const tx = new Transaction().add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      start,
+      repay,
+      withdraw,
+      end,
     );
-    const newest = stakedBank.rateReadings.reduce((a: any, b: any) =>
-      b.timestamp.gt(a.timestamp) ? b : a,
+    tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+    tx.sign(keeper.wallet);
+    await banksClient.processTransaction(tx);
+
+    assert.isNull(await bankrunProgram.account.order.fetchNullable(order));
+    const acc = await bankrunProgram.account.marginfiAccount.fetch(userAccount);
+    assert.isUndefined(
+      acc.lendingAccount.balances.find(
+        (b: any) => b.active !== 0 && b.bankPk.equals(solBank),
+      ),
+      "the SOL borrow is closed",
     );
-    // A reading keeps an index's I80F48 bits above the lowest 16.
-    const encoded = (scaled: bigint) => scaled >> 16n;
-    assert.equal(
-      bnToBigIntSafe(newest.assetIndex),
-      encoded(mulI80(toI80Scaled(stakedBank.assetShareValue), multiplier)),
-    );
-    assert.equal(
-      bnToBigIntSafe(newest.debtIndex),
-      encoded(mulI80(toI80Scaled(stakedBank.liabilityShareValue), multiplier)),
-    );
+    // A staked bank lends nothing out, so a share of it is one atom of the LST.
+    assert.equal(heldBefore - (await lstShares()), nativeToI80Scaled(taken));
   });
 });

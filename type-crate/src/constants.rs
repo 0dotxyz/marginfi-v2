@@ -98,52 +98,12 @@ pub const REBALANCE_DEFAULT_MIN_IMPROVEMENT: I80F48 = I80F48!(0.05);
 /// Default seconds between executions, used when the user does not set a cooldown (24 hours).
 pub const REBALANCE_DEFAULT_COOLDOWN_SECONDS: u64 = 86_400;
 
-/// Delay before a rebalance keeper tip can be settled, derived per order as
-/// `cooldown_seconds.clamp(MIN, MAX)`. The tip is not paid at `end_rebalance`; a later
-/// `settle_rebalance_tip` pays it only if the destinations actually out-yielded the sources over
-/// this window (realized yield, from each bank's share value times venue multiplier), so a purely
-/// transient cross-transaction (bundle) spike earns nothing. Tracking the cooldown means the record is
-/// settleable by the time the cooldown allows the next rebalance, so a pending settlement never
-/// blocks re-rebalancing for any `cooldown >= MIN`. `MIN` keeps the window well above a single-slot
-/// spike; `MAX` bounds how long a keeper waits for the tip on long-cooldown orders.
-pub const REBALANCE_SETTLE_DELAY_MIN_SECONDS: u64 = 600; // 10 minutes
-pub const REBALANCE_SETTLE_DELAY_MAX_SECONDS: u64 = 3_600; // 1 hour
-
-/// Default span an interest-trigger order measures its realized rates over.
-pub const INTEREST_DEFAULT_WINDOW_SECONDS: u32 = 86_400; // 24 hours
-
-/// Shortest span an order measures its realized rates over. A rate pushed up for less than the span
-/// counts only for the yield it paid in that time.
-pub const INTEREST_MIN_WINDOW_SECONDS: u32 = 21_600; // 6 hours
-
-/// Longest span an order measures its realized rates over: the history a full bank reading ring is
-/// guaranteed to hold.
-pub const INTEREST_MAX_WINDOW_SECONDS: u32 = 172_800; // 48 hours
-
-/// Minimum age of a bank's newest rate reading before another is taken.
-pub const BANK_RATE_READING_SPACING_SECONDS: i64 = 10_800; // 3 hours
-
-/// Rate readings a bank keeps: the spacings in `INTEREST_MAX_WINDOW_SECONDS` plus one, the count at
-/// which a bank priced every spacing still holds a reading a full max window old.
-pub const BANK_RATE_READINGS: usize = 17;
-const _: () = assert!(
-    (BANK_RATE_READINGS as i64 - 1) * BANK_RATE_READING_SPACING_SECONDS
-        >= INTEREST_MAX_WINDOW_SECONDS as i64
-);
-
-/// Default seconds between fills on a borrow order, used when the user does not set one.
-pub const BORROW_ORDER_DEFAULT_COOLDOWN_SECONDS: u32 = 3_600; // 1 hour
-
 /// Native units a borrow-order fill's share-derived amount may differ from its target: the share
 /// round-trip rounds by a unit either way.
 pub const BORROW_ORDER_FILL_DUST_ATOMS: u64 = 2;
 
-/// A borrow-order fill's granule, in basis points of the order's `amount`: an open may leave at most
-/// this much room under the level, and a close may stop this short of what the destination covers.
-pub const BORROW_ORDER_FILL_GRANULE_BPS: u64 = 100;
-
 /// The health buffer of a borrow order that fills to the account's health, 1.0 == 100%: an open
-/// stops where it still passes initial and maintenance health with all it owes this much larger.
+/// must pass initial and maintenance health with all the account owes this much larger.
 pub const BORROW_ORDER_HEALTH_BUFFER: I80F48 = I80F48!(0.1);
 
 /// Default span of carry loss an interest-trigger order will spend to exit: the realized unwind

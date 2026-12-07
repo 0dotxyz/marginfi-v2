@@ -1,7 +1,7 @@
 //! A borrow order with no open trigger: it takes over the borrow the account already has and only
 //! closes it.
 
-use super::borrow_order_common::{apr, setup, slippage, usdc, Params, WINDOW};
+use super::borrow_order_common::{apr, setup, slippage, usdc, Params};
 use fixed::types::I80F48;
 use fixtures::assert_custom_error;
 use marginfi::{prelude::MarginfiError, state::bank::BankImpl};
@@ -40,13 +40,11 @@ async fn an_order_with_no_open_trigger_takes_over_the_borrow_when_placed() -> an
     assert_eq!(order.remaining(), 0);
     assert_eq!(I80F48::from(order.liability_shares), shares);
     assert_eq!(order.deposit_bank, dst);
-    assert_eq!(order.last_exec_timestamp, 0);
     let borrow = OrderTagType::Borrow as u8;
     assert_eq!(fx.order_tag(usdc_bank).await, (1, borrow));
     assert_eq!(fx.order_tag(dst).await, (2, borrow));
 
     // No keeper borrows for it, and none closes it before the level is passed.
-    fx.advance(WINDOW).await;
     let res = fx.fill(10.0).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoOpenSide);
     let res = fx.close(400.0, false).await;
@@ -180,8 +178,7 @@ async fn a_close_only_reverse_order_takes_the_deposit_and_the_rebalance_order_mo
     // The deposit a rebalance order moves carries no order tag.
     assert_eq!(fx.order_tag(first.key).await, (0, OrderTagType::TpSl as u8));
 
-    fx.advance(WINDOW).await;
-    fx.lend_out_with_history(&other, 1_000.0, 500.0).await?;
+    fx.lend_out(&other, 1_000.0, 500.0).await?;
     fx.rebalance(&first, &other, 500.0).await?;
     assert_eq!(fx.order_state().await.deposit_bank, other.key);
     assert_eq!(fx.deposited_in(&first).await, I80F48::ZERO);
@@ -214,21 +211,5 @@ async fn a_close_only_order_is_placed_on_a_bank_that_charges_an_origination_fee(
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
     fx.place_on(fx.usdc().key, &close_only()).await?;
     assert_eq!(fx.order_state().await.filled, usdc(400.0));
-    Ok(())
-}
-
-/// A takeover is not a fill, so it starts no cooldown: the close runs as soon as it is due.
-#[tokio::test]
-async fn a_takeover_starts_no_cooldown() -> anyhow::Result<()> {
-    let mut fx = setup(Params {
-        cooldown: 4 * WINDOW as u32,
-        ..close_only()
-    })
-    .await?;
-    fx.come_due().await?;
-    let (owed, _) = fx.debt().await;
-    fx.close(owed.floor().to_num::<u64>() as f64 / 1e6, true)
-        .await?;
-    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
     Ok(())
 }

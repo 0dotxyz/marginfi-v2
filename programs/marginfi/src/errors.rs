@@ -293,8 +293,6 @@ pub enum MarginfiError {
     InvalidFastBankOperationalState, // 6143
     #[msg("Governance bank configuration may only transition a bank to Operational")]
     InvalidGovernanceBankOperationalState, // 6144
-    #[msg("A bank has no rate reading as old as the order's rate window")]
-    RateHistoryTooShort, // 6145
 
     // ************** BEGIN KAMINO ERRORS (starting at 6200)
     #[msg("Wrong asset tag for standard instructions, expected DEFAULT, SOL, or STAKED asset tag")]
@@ -515,7 +513,7 @@ pub enum MarginfiError {
     RebalanceExceedsAmount, // 6709
     #[msg("Rebalance sandwich must contain exactly one start and one end instruction")]
     RebalanceMalformedSandwich, // 6710
-    #[msg("Rebalance tip cannot be settled until the settlement delay has elapsed")]
+    #[msg("Deprecated: a rebalance tip is paid when the rebalance ends")]
     RebalanceSettleTooEarly, // 6711
     #[msg("Rebalance deposit/withdraw legs must all act on the rebalanced marginfi account")]
     RebalanceForeignAccountLeg, // 6712
@@ -559,11 +557,11 @@ pub enum MarginfiError {
     UseConfigureBankOracleScope, // 6803
     // **************END SCOPE ERRORS
     // ************** BEGIN INTEREST ORDER ERRORS (starting at 6900)
-    #[msg("Realized carry does not meet the order's negative-rate margin")]
+    #[msg("Carry does not meet the order's negative-rate margin")]
     OrderInterestNotNegative = 900, // 6900
     #[msg("Unwind cost exceeds the carry loss the order is willing to spend to exit")]
     OrderInterestCostExceedsCarry, // 6901
-    #[msg("Interest trigger window or exit budget is outside the permitted range")]
+    #[msg("Interest trigger exit budget is outside the permitted range")]
     OrderInterestInvalidConfig, // 6902
     #[msg("Interest trigger requires both order banks writable to accrue their indices")]
     OrderInterestBankNotWritable, // 6903
@@ -573,59 +571,59 @@ pub enum MarginfiError {
     BorrowOrderInvalidConfig = 1000, // 7000
     #[msg("Fill exceeds what the order has left to borrow, or a close what it owes")]
     BorrowOrderExceedsRemaining, // 7001
-    #[msg("Realized rates clear no open trigger of the order, or meet one of its close triggers")]
+    #[msg("Fill leaves rates that clear no open trigger of the order, or meet a close trigger")]
     BorrowOrderRateNotLowEnough, // 7002
-    #[msg("Fill would leave rates that clear no open trigger, or meet a close trigger")]
-    BorrowOrderFillOvershoots, // 7003
-    #[msg("Borrow order cooldown has not elapsed")]
-    BorrowOrderCooldown, // 7004
     #[msg("Borrow order close side needs a close trigger, and a destination or collateral bank")]
-    BorrowOrderNoCloseSide, // 7005
+    BorrowOrderNoCloseSide, // 7003
     #[msg("Borrow order sandwich must contain exactly one start and one end instruction")]
-    BorrowOrderMalformedSandwich, // 7006
+    BorrowOrderMalformedSandwich, // 7004
     #[msg("Borrow order legs must all act on the account being filled")]
-    BorrowOrderForeignAccountLeg, // 7007
+    BorrowOrderForeignAccountLeg, // 7005
     #[msg("Borrow order fill did not move the amount it was authorized to")]
-    BorrowOrderFillMismatch, // 7008
+    BorrowOrderFillMismatch, // 7006
     #[msg("Borrow orders borrow from native banks, deposit into native, Kamino, Drift or JupLend banks, and sell from those or staked banks")]
-    BorrowOrderUnsupportedBank, // 7009
+    BorrowOrderUnsupportedBank, // 7007
     #[msg("Borrow order legs may only act on the order's borrow bank, and its destination or collateral bank")]
-    BorrowOrderLegBankMismatch, // 7010
+    BorrowOrderLegBankMismatch, // 7008
     #[msg("Borrow order wallet fills must deliver to the authority's token account")]
-    BorrowOrderWrongDestination, // 7011
+    BorrowOrderWrongDestination, // 7009
     #[msg("Borrow order fill touched a balance outside the order's banks")]
-    BorrowOrderUntrackedBalance, // 7012
+    BorrowOrderUntrackedBalance, // 7010
     #[msg("Rates are neither over the order's close level nor under its close spread")]
-    BorrowOrderRateNotHighEnough, // 7013
+    BorrowOrderRateNotHighEnough, // 7011
     #[msg("Borrow order holds no debt to close")]
-    BorrowOrderNothingToClose, // 7014
-    #[msg(
-        "Fill leaves room for another granule within the order's triggers, or its health buffer"
-    )]
-    BorrowOrderFillNotMaximal, // 7015
-    #[msg("Close repaid less than the order's deposit or collateral could cover")]
-    BorrowOrderCloseIncomplete, // 7016
-    #[msg("Fill moved less than a granule of the order")]
-    BorrowOrderFillBelowGranule, // 7017
+    BorrowOrderNothingToClose, // 7012
     #[msg("Fill's deposit raises the premium another debt of the account pays")]
-    BorrowOrderRaisesPremium, // 7018
+    BorrowOrderRaisesPremium, // 7013
     #[msg("Borrow orders do not open on a bank that charges an origination fee")]
-    BorrowOrderOriginationFee, // 7019
+    BorrowOrderOriginationFee, // 7014
     #[msg("Fill does not price the bank it deposits into or repays from")]
-    BorrowOrderDestinationBankMissing, // 7020
+    BorrowOrderDestinationBankMissing, // 7015
     #[msg("A reverse order, and no other, takes the rebalance order it was placed with")]
-    BorrowOrderRebalanceOrderMismatch, // 7021
+    BorrowOrderRebalanceOrderMismatch, // 7016
     #[msg("Borrow order has no open trigger, so it never borrows")]
-    BorrowOrderNoOpenSide, // 7022
+    BorrowOrderNoOpenSide, // 7017
     #[msg("Borrow order holds a borrow: close it, a cancel takes an unfilled order")]
-    BorrowOrderHoldsBorrow, // 7023
+    BorrowOrderHoldsBorrow, // 7018
     #[msg("Account holds no deposit in the order's collateral bank")]
-    BorrowOrderNoCollateral, // 7024
+    BorrowOrderNoCollateral, // 7019
     #[msg("Close sold more collateral than its payment allows at the order's max slippage")]
-    BorrowOrderExcessCollateral, // 7025
-    #[msg("Fill takes more than the health buffer leaves an order that fills to health")]
-    BorrowOrderFillBreaksHealthBuffer, // 7026
-                                       // ************** END BORROW ORDER ERRORS
+    BorrowOrderExcessCollateral, // 7020
+    #[msg("Fill leaves the account without the health buffer over what it owes")]
+    BorrowOrderFillBreaksHealthBuffer, // 7021
+    // ************** END BORROW ORDER ERRORS
+    // ************** BEGIN KEEPER ERRORS (starting at 7100)
+    #[msg("Keeper is not on the group's whitelist")]
+    KeeperNotWhitelisted = 1100, // 7100
+    #[msg(
+        "Keeper key is the default key or already whitelisted, or the slot or flags are invalid"
+    )]
+    KeeperEntryInvalid, // 7101
+    #[msg("Keeper slot holds a key: pass replace to override it")]
+    KeeperSlotOccupied, // 7102
+    #[msg("Keeper slot does not hold the key to remove, or holds no key to replace")]
+    KeeperEntryNotFound, // 7103
+                         // ************** END KEEPER ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -794,7 +792,6 @@ impl From<u32> for MarginfiError {
             6142 => MarginfiError::MixedGroupConfigAuthority,
             6143 => MarginfiError::InvalidFastBankOperationalState,
             6144 => MarginfiError::InvalidGovernanceBankOperationalState,
-            6145 => MarginfiError::RateHistoryTooShort,
 
             // Kamino-specific errors (starting at 6200)
             6200 => MarginfiError::WrongAssetTagForStandardInstructions,
@@ -935,30 +932,31 @@ impl From<u32> for MarginfiError {
             7000 => MarginfiError::BorrowOrderInvalidConfig,
             7001 => MarginfiError::BorrowOrderExceedsRemaining,
             7002 => MarginfiError::BorrowOrderRateNotLowEnough,
-            7003 => MarginfiError::BorrowOrderFillOvershoots,
-            7004 => MarginfiError::BorrowOrderCooldown,
-            7005 => MarginfiError::BorrowOrderNoCloseSide,
-            7006 => MarginfiError::BorrowOrderMalformedSandwich,
-            7007 => MarginfiError::BorrowOrderForeignAccountLeg,
-            7008 => MarginfiError::BorrowOrderFillMismatch,
-            7009 => MarginfiError::BorrowOrderUnsupportedBank,
-            7010 => MarginfiError::BorrowOrderLegBankMismatch,
-            7011 => MarginfiError::BorrowOrderWrongDestination,
-            7012 => MarginfiError::BorrowOrderUntrackedBalance,
-            7013 => MarginfiError::BorrowOrderRateNotHighEnough,
-            7014 => MarginfiError::BorrowOrderNothingToClose,
-            7015 => MarginfiError::BorrowOrderFillNotMaximal,
-            7016 => MarginfiError::BorrowOrderCloseIncomplete,
-            7017 => MarginfiError::BorrowOrderFillBelowGranule,
-            7018 => MarginfiError::BorrowOrderRaisesPremium,
-            7019 => MarginfiError::BorrowOrderOriginationFee,
-            7020 => MarginfiError::BorrowOrderDestinationBankMissing,
-            7021 => MarginfiError::BorrowOrderRebalanceOrderMismatch,
-            7022 => MarginfiError::BorrowOrderNoOpenSide,
-            7023 => MarginfiError::BorrowOrderHoldsBorrow,
-            7024 => MarginfiError::BorrowOrderNoCollateral,
-            7025 => MarginfiError::BorrowOrderExcessCollateral,
-            7026 => MarginfiError::BorrowOrderFillBreaksHealthBuffer,
+            7003 => MarginfiError::BorrowOrderNoCloseSide,
+            7004 => MarginfiError::BorrowOrderMalformedSandwich,
+            7005 => MarginfiError::BorrowOrderForeignAccountLeg,
+            7006 => MarginfiError::BorrowOrderFillMismatch,
+            7007 => MarginfiError::BorrowOrderUnsupportedBank,
+            7008 => MarginfiError::BorrowOrderLegBankMismatch,
+            7009 => MarginfiError::BorrowOrderWrongDestination,
+            7010 => MarginfiError::BorrowOrderUntrackedBalance,
+            7011 => MarginfiError::BorrowOrderRateNotHighEnough,
+            7012 => MarginfiError::BorrowOrderNothingToClose,
+            7013 => MarginfiError::BorrowOrderRaisesPremium,
+            7014 => MarginfiError::BorrowOrderOriginationFee,
+            7015 => MarginfiError::BorrowOrderDestinationBankMissing,
+            7016 => MarginfiError::BorrowOrderRebalanceOrderMismatch,
+            7017 => MarginfiError::BorrowOrderNoOpenSide,
+            7018 => MarginfiError::BorrowOrderHoldsBorrow,
+            7019 => MarginfiError::BorrowOrderNoCollateral,
+            7020 => MarginfiError::BorrowOrderExcessCollateral,
+            7021 => MarginfiError::BorrowOrderFillBreaksHealthBuffer,
+
+            // Keeper errors (starting at 7100)
+            7100 => MarginfiError::KeeperNotWhitelisted,
+            7101 => MarginfiError::KeeperEntryInvalid,
+            7102 => MarginfiError::KeeperSlotOccupied,
+            7103 => MarginfiError::KeeperEntryNotFound,
 
             _ => MarginfiError::InternalLogicError,
         }

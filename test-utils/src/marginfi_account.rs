@@ -1,22 +1,20 @@
 use super::{bank::BankFixture, prelude::*};
 use crate::ui_to_native;
 use crate::utils::find_order_pda;
-use anchor_lang::solana_program::account_info::IntoAccountInfo;
 use anchor_lang::solana_program::instruction::Instruction;
 use anchor_lang::{prelude::*, system_program, InstructionData, ToAccountMetas};
 use anchor_spl::associated_token::get_associated_token_address_with_program_id;
+use bytemuck::Zeroable;
 use drift_mocks::drift::client as drift;
 use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
 use juplend_mocks::state::Lending as JuplendLending;
 use kamino_mocks::kamino_lending::client as kamino;
 use kamino_mocks::state::{MinimalObligation, MinimalReserve};
-use marginfi::state::bank::BankImpl;
-use marginfi::state::borrow_order::room_under_health_buffer;
-use marginfi::state::marginfi_account::{get_health_components, LendingAccountImpl};
-use marginfi::state::premium::BalancePremiumImpl;
-use marginfi::utils::NumTraitsWithTolerance;
-use marginfi_type_crate::constants::{PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD};
+use marginfi::keeper::{
+    account_for_open, health_after_open, open_keeps_other_premiums, premium_apr_after_open,
+    room_after_open, FetchedAccount, FetchedBank,
+};
 use marginfi_type_crate::pdas::{
     derive_drift_signer, derive_drift_spot_market_vault, derive_drift_state,
     derive_juplend_claim_account, derive_juplend_lending_admin, derive_juplend_liquidity,
@@ -24,9 +22,8 @@ use marginfi_type_crate::pdas::{
 };
 use marginfi_type_crate::types::OracleSetup;
 use marginfi_type_crate::types::{
-    BalanceSide, Bank, BankVaultType, BorrowOrder, FeeState, HealthPriceMode,
-    InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order, OrderTrigger, RebalanceMove,
-    RequirementType, WrappedI80F48,
+    BalanceSide, Bank, BankVaultType, BorrowOrder, FeeState, InterestTriggerConfig,
+    MarginfiAccount, MarginfiGroup, Order, OrderTrigger, RebalanceMove, WrappedI80F48,
 };
 use solana_commitment_config::CommitmentLevel;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -41,6 +38,42 @@ use transfer_hook::TEST_HOOK_ID;
 
 #[derive(Default, Clone)]
 pub struct MarginfiAccountConfig {}
+
+/// The state the keeper's readers size an open on. Each method takes the open's size and the asset
+/// shares its deposit books.
+pub struct OpenModel {
+    order: BorrowOrder,
+    asset_bank: Option<Pubkey>,
+    account: MarginfiAccount,
+    group: MarginfiGroup,
+    observed: Vec<FetchedAccount>,
+    clock: Clock,
+}
+
+macro_rules! open_reader {
+    ($name:ident, $reader:ident, $output:ty) => {
+        pub fn $name(&self, fill: u64, deposited: I80F48) -> $output {
+            let deposit = self.asset_bank.map(|bank| (bank, deposited));
+            $reader(
+                &self.order,
+                deposit,
+                &self.account,
+                &self.group,
+                &self.observed,
+                &self.clock,
+                fill,
+            )
+            .unwrap()
+        }
+    };
+}
+
+impl OpenModel {
+    open_reader!(room, room_after_open, Option<u64>);
+    open_reader!(health, health_after_open, (I80F48, I80F48));
+    open_reader!(premium_apr, premium_apr_after_open, I80F48);
+    open_reader!(keeps_other_premiums, open_keeps_other_premiums, bool);
+}
 
 /// One bank referenced by a rebalance, for the `remaining_accounts` stream: its bank, an optional
 /// JupLend `TokenReserve`, rewards, and oracle metas: `[bank] [token_reserve?] [rewards] [oracles]`.
@@ -91,6 +124,38 @@ impl RebalanceBankMeta {
             accounts.push(AccountMeta::new_readonly(*r, false));
         }
         accounts.extend(self.oracles.clone());
+    }
+
+    /// The block's accounts as they stand, the form the keeper's readers take.
+    pub async fn fetch(&self, ctx: &Rc<RefCell<ProgramTestContext>>) -> FetchedBank {
+        let banks_client = ctx.borrow().banks_client.clone();
+        let mut rewards = Vec::with_capacity(self.rewards.len());
+        for key in &self.rewards {
+            rewards.push(fetch_account(&banks_client, *key).await);
+        }
+        let mut oracles = Vec::with_capacity(self.oracles.len());
+        for meta in &self.oracles {
+            oracles.push(fetch_account(&banks_client, meta.pubkey).await);
+        }
+        FetchedBank {
+            bank: fetch_account(&banks_client, self.bank).await,
+            token_reserve: match self.token_reserve {
+                Some(key) => Some(fetch_account(&banks_client, key).await),
+                None => None,
+            },
+            rewards,
+            oracles,
+        }
+    }
+}
+
+async fn fetch_account(banks_client: &BanksClient, key: Pubkey) -> FetchedAccount {
+    let fetched = banks_client.get_account(key).await.unwrap().unwrap();
+    FetchedAccount {
+        key,
+        owner: fetched.owner,
+        lamports: fetched.lamports,
+        data: fetched.data,
     }
 }
 
@@ -1380,33 +1445,6 @@ impl MarginfiAccountFixture {
             program_id: marginfi::ID,
             accounts,
             data: marginfi::instruction::MarginfiAccountEndRebalance {}.data(),
-        }
-    }
-
-    pub async fn make_rebalance_settle_ix(
-        &self,
-        ref_banks: Vec<RebalanceBankMeta>,
-        rebalance_record: Pubkey,
-        executor: Pubkey,
-        caller: Pubkey,
-    ) -> Instruction {
-        let group = self.load().await.group;
-        let mut accounts = marginfi::accounts::SettleRebalanceTip {
-            group,
-            marginfi_account: self.key,
-            rebalance_record,
-            executor,
-            fee_pool: self.rebalance_fee_pool_pda(),
-            caller,
-        }
-        .to_account_metas(Some(true));
-        for b in &ref_banks {
-            b.append_to(&mut accounts);
-        }
-        Instruction {
-            program_id: marginfi::ID,
-            accounts,
-            data: marginfi::instruction::MarginfiAccountSettleRebalanceTip {}.data(),
         }
     }
 
@@ -2937,103 +2975,47 @@ impl MarginfiAccountFixture {
         load_and_deserialize::<BorrowOrder>(self.ctx.clone(), &order).await
     }
 
-    /// The room an open leaves under the health buffer, as `end_borrow_order_open` computes it,
-    /// over state loaded once: from what it borrows in `debt_bank` and books in `asset_bank`.
-    pub async fn open_room_model(
+    /// The account's health accounts as they stand, in its balance order, with `include_banks`
+    /// counted as balances: the form the keeper's readers take.
+    pub async fn fetch_observation_accounts(
         &self,
-        debt_bank: Pubkey,
-        asset_bank: Option<Pubkey>,
-    ) -> impl Fn(u64, I80F48) -> Option<u64> {
-        let mut account = self.load().await;
+        include_banks: Vec<Pubkey>,
+    ) -> Vec<FetchedAccount> {
+        let banks_client = self.ctx.borrow().banks_client.clone();
+        let metas = self
+            .load_observation_account_metas(include_banks, vec![])
+            .await;
+        let mut observed = Vec::with_capacity(metas.len());
+        for meta in metas {
+            observed.push(fetch_account(&banks_client, meta.pubkey).await);
+        }
+        observed
+    }
+
+    /// What the keeper's readers take to size an open that borrows in `debt_bank` and books its
+    /// deposit in `asset_bank`, loaded once.
+    pub async fn open_model(&self, debt_bank: Pubkey, asset_bank: Option<Pubkey>) -> OpenModel {
+        let account = self.load().await;
         let group = load_and_deserialize::<MarginfiGroup>(self.ctx.clone(), &account.group).await;
+        let mut order = BorrowOrder::zeroed();
+        order.bank = debt_bank;
+        let account = account_for_open(&order, asset_bank, &account).unwrap();
+
         let banks: Vec<Pubkey> = [Some(debt_bank), asset_bank]
             .iter()
             .flatten()
             .copied()
             .collect();
-        // A balance in each bank the open moves, so the accounts the engine reads keep one order.
-        for bank in &banks {
-            if account.lending_account.get_balance(bank).is_none() {
-                let slot = account.lending_account.get_first_empty_balance().unwrap();
-                let balance = &mut account.lending_account.balances[slot];
-                balance.set_active(true);
-                balance.bank_pk = *bank;
-            }
-        }
-        account.lending_account.sort_balances();
-
+        let observed = self.fetch_observation_accounts(banks).await;
         let banks_client = self.ctx.borrow().banks_client.clone();
-        let metas = self.load_observation_account_metas(banks, vec![]).await;
-        let mut observed = Vec::with_capacity(metas.len());
-        for meta in metas {
-            let account = banks_client.get_account(meta.pubkey).await.unwrap();
-            observed.push((meta.pubkey, account.unwrap()));
-        }
         let clock: Clock = banks_client.get_sysvar().await.unwrap();
-        let debt = load_and_deserialize::<Bank>(self.ctx.clone(), &debt_bank).await;
-
-        move |fill, deposited| {
-            let mut account = account;
-            let mut observed = observed.clone();
-            let balances = &mut account.lending_account;
-            // The borrow leg claims the premium the debt has run up, then adds to the debt.
-            let index = balances.position_of(&debt_bank).unwrap();
-            let balance = &mut balances.balances[index];
-            let held: I80F48 = balance.liability_shares.into();
-            if debt.get_flag(PREMIUM_ACTIVE)
-                && held.is_positive_with_tolerance(ZERO_AMOUNT_THRESHOLD)
-            {
-                let owed = debt.get_liability_amount(held).unwrap();
-                let now = clock.unix_timestamp as u64;
-                balance
-                    .claim_premium(owed, debt.premium_activated_at, now)
-                    .unwrap();
-            }
-            let borrowed = debt.get_liability_shares(I80F48::from_num(fill)).unwrap();
-            balance.liability_shares = (held + borrowed).into();
-            // The deposit leg grows the balance and the bank's total, which the weight of a bank
-            // past its init limit reads.
-            if let Some(asset_bank) = asset_bank {
-                let index = balances.position_of(&asset_bank).unwrap();
-                let held = &mut balances.balances[index].asset_shares;
-                *held = (I80F48::from(*held) + deposited).into();
-                let (_, bank_ai) = observed
-                    .iter_mut()
-                    .find(|(key, _)| *key == asset_bank)
-                    .unwrap();
-                let bank = bytemuck::from_bytes_mut::<Bank>(&mut bank_ai.data.as_mut_slice()[8..]);
-                bank.total_asset_shares =
-                    (I80F48::from(bank.total_asset_shares) + deposited).into();
-            }
-
-            let health_ais: Vec<_> = observed
-                .iter_mut()
-                .map(|(key, account)| (&*key, account).into_account_info())
-                .collect();
-            let price_mode = || HealthPriceMode::Client(clock.clone());
-            let initial = get_health_components(
-                &account,
-                &group,
-                &health_ais,
-                RequirementType::Initial,
-                &mut None,
-                price_mode(),
-                &mut None,
-            )
-            .unwrap();
-            room_under_health_buffer(
-                &mut account,
-                &group,
-                &health_ais,
-                &debt_bank,
-                &asset_bank.unwrap_or_default(),
-                borrowed,
-                deposited,
-                fill,
-                initial,
-                price_mode,
-            )
-            .unwrap()
+        OpenModel {
+            order,
+            asset_bank,
+            account,
+            group,
+            observed,
+            clock,
         }
     }
 

@@ -67,6 +67,8 @@ quickly, but it cannot make the risk-sensitive changes listed under `governance_
 - Use the staging/localnet-only `super_admin_deposit` and `super_admin_withdraw` recovery tools;
   both instructions panic on mainnet
 - Configure bank and group variable-borrow premiums
+- Add, replace and remove the Keepers in the 16 slots of the group's keeper whitelist, which run
+  Borrow Orders, auto-rebalance orders and interest triggers
 
 **Cannot do:**
 - Set a bank to `KilledByBankruptcy` (only happens programmatically)
@@ -315,6 +317,7 @@ For more details see the [Receivership Liquidation Guide](../RISK_AND_LIQUIDATOR
 | Configure emissions | Deprecated / no-op (no active authority path) |
 | Configure e-mode / same-asset e-mode | `governance_admin` |
 | Configure variable-borrow premiums | `admin` |
+| Configure the keeper whitelist | `admin` |
 | Clear a tripped circuit breaker | `admin` or `risk_admin` |
 | Withdraw group fees / insurance; set fee destination | `admin` |
 | Collect bank fees / withdraw preconfigured fees | Anyone |

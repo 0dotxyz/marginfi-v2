@@ -2,15 +2,17 @@
 
 use super::borrow_order_common::{apr, slippage};
 use super::borrow_order_venues_common::{
-    setup, Venue, VenueFixture, VenueParams, AMOUNT, AMOUNT_UI,
+    setup, Listed, Venue, VenueFixture, VenueParams, AMOUNT, AMOUNT_UI,
 };
 use fixed::types::I80F48;
-use fixtures::assert_custom_error;
 use fixtures::prelude::*;
 use fixtures::rebalance::{rebalance_move, record_pda_at};
 use fixtures::test::DEFAULT_USDC_TEST_BANK_CONFIG;
+use fixtures::{assert_anchor_error, assert_custom_error};
+use marginfi::keeper::{payable, venue_available_liquidity, venue_multiplier};
 use marginfi::{prelude::MarginfiError, state::bank::BankImpl};
 use marginfi_type_crate::constants::EXP_10_I80F48;
+use marginfi_type_crate::keeper::borrow_order::{close_is_complete, holds_health_buffer};
 use marginfi_type_crate::pdas::KAMINO_PROGRAM_ID;
 use marginfi_type_crate::types::{
     BankConfigOpt, BorrowOrder, OrderTagType, PriceBias, MAX_LENDING_ACCOUNT_BALANCES,
@@ -70,27 +72,19 @@ async fn a_fill_deposits_into_a_venue_bank(venue: Venue) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fill to health into a venue bank stops where the health buffer does. Kamino books the deposit
-/// in whole collateral units, rounded down, which takes `short` atoms off the least fill's room.
-#[test_case(Venue::Kamino, false, 1; "kamino at the least")]
-#[test_case(Venue::Kamino, true, 1; "kamino at the most")]
-#[test_case(Venue::Drift, false, 0; "drift at the least")]
-#[test_case(Venue::Drift, true, 0; "drift at the most")]
-#[test_case(Venue::Juplend, false, 0; "juplend at the least")]
-#[test_case(Venue::Juplend, true, 0; "juplend at the most")]
+/// A fill to health into a venue bank stops where the health buffer does.
+#[test_case(Venue::Kamino)]
+#[test_case(Venue::Drift)]
+#[test_case(Venue::Juplend)]
 #[tokio::test]
-async fn a_venue_fill_to_health_stops_where_the_buffer_does(
-    venue: Venue,
-    at_most: bool,
-    short: u64,
-) -> anyhow::Result<()> {
+async fn a_venue_fill_to_health_stops_where_the_buffer_does(venue: Venue) -> anyhow::Result<()> {
     let fx = setup(VenueParams {
         fill_to_health: true,
         ..depositing_into(venue)
     })
     .await?;
     count_the_debt_double(&fx).await?;
-    let (least, most) = fx.fills_by_health(venue).await;
+    let most = fx.most_by_health(venue).await;
     // The largest fill is the last that passes the buffer, with the debt counted at twice its worth
     // and the deposit at the venue's low price.
     let mut covered = Vec::new();
@@ -98,26 +92,21 @@ async fn a_venue_fill_to_health_stops_where_the_buffer_does(
         let shares = fx.shares_for(venue, fill).await;
         let deposit = fx.worth(venue, shares, PriceBias::Low).await;
         let debt = I80F48::from_num(2 * fill) / EXP_10_I80F48[6];
-        let buffered = BorrowOrder::with_health_buffer(debt).unwrap();
-        covered.push(I80F48::from_num(1_000) + deposit >= buffered);
+        covered.push(holds_health_buffer(I80F48::from_num(1_000) + deposit, debt));
     }
-    assert_eq!(covered, [true, false]);
-    assert_eq!(least, most - most / 100 - short);
+    assert_eq!(covered, [Some(true), Some(false)]);
 
     let res = fx.fill(venue, most + 1, most + 1).await;
     assert_custom_error!(
         res.unwrap_err(),
         MarginfiError::BorrowOrderFillBreaksHealthBuffer
     );
-    let res = fx.fill(venue, least - 1, least - 1).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
 
-    let fill = if at_most { most } else { least };
-    fx.fill(venue, fill, fill).await?;
+    fx.fill(venue, most, most).await?;
     let order = fx.order_state().await;
-    assert_eq!((order.filled, order.amount), (fill, fill));
+    assert_eq!((order.filled, order.amount), (most, most));
     let destination = fx.venue_bank(venue).key;
-    let shares = fx.shares_for(venue, fill).await;
+    let shares = fx.shares_for(venue, most).await;
     assert_eq!(fx.f.asset_shares(destination).await, shares);
     Ok(())
 }
@@ -165,7 +154,7 @@ async fn a_venue_fill_to_health_fits_the_compute_budget_on_the_costliest_account
     }
 
     // The keeper also refreshes the two Drift markets the account's health reads.
-    let (_, most) = fx.fills_by_health(venue).await;
+    let most = fx.most_by_health(venue).await;
     let deposit = fx.deposit_ix(venue, most).await;
     let mut ixs = fx.fill_ixs(venue, most, deposit).await;
     for bank in [&f.drift_bank, &drift_2] {
@@ -192,7 +181,7 @@ async fn most_kept_back(fx: &VenueFixture, venue: Venue) -> u64 {
     for short in 0..=10 {
         let shares = fx.shares_for(venue, AMOUNT - short).await;
         let (value, dust) = fx.mint_units(venue, shares).await;
-        if borrowed - value <= dust {
+        if BorrowOrder::within_dust(value, borrowed, dust).unwrap() {
             kept = short;
         }
     }
@@ -231,6 +220,21 @@ async fn a_close_repays_from_a_venue_bank(venue: Venue) -> anyhow::Result<()> {
     let destination = fx.venue_bank(venue).key;
     fx.fill(venue, AMOUNT, AMOUNT).await?;
     fx.spike().await?;
+    // The venue can pay the deposit out, so the keeper's readers reach the whole debt.
+    let (fetched, clock) = fx.fetched(&Listed::Venue(venue), false).await;
+    let liquidity = fx.venue_liquidity(venue).await;
+    assert_eq!(
+        venue_available_liquidity(&fetched, &clock)?,
+        Some(liquidity)
+    );
+    let paid_out = payable(&fetched, I80F48::ZERO, &clock)?;
+    assert_eq!(paid_out, I80F48::from_num(liquidity));
+    // The deposit is worth the debt to within the rounding its venue leaves.
+    let (reachable, dust) = fx.reachable(venue).await;
+    assert_eq!(
+        BorrowOrder::within_dust(reachable, AMOUNT.into(), dust),
+        Some(true)
+    );
 
     fx.close(venue, None, AMOUNT, true).await?;
     let order = fx.order_state().await;
@@ -238,6 +242,11 @@ async fn a_close_repays_from_a_venue_bank(venue: Venue) -> anyhow::Result<()> {
     assert_eq!(order.deposit_bank, Pubkey::default());
     assert_eq!(fx.f.asset_shares(destination).await, I80F48::ZERO);
     assert_eq!(fx.debt_shares().await, I80F48::ZERO);
+
+    // The withdraw cached the venue's exchange rate as the program read it.
+    let (fetched, clock) = fx.fetched(&Listed::Venue(venue), false).await;
+    let cached = fx.venue_bank(venue).load().await.cache.price_multiplier;
+    assert_eq!(venue_multiplier(&fetched, &clock)?, I80F48::from(cached));
     Ok(())
 }
 
@@ -257,6 +266,11 @@ async fn a_close_takes_no_more_from_a_venue_bank_than_it_repays(
     let held = fx.f.asset_shares(destination).await;
     let (worth, dust) = fx.mint_units(venue, held).await;
     let least: u64 = (worth - dust).ceil().to_num();
+    let within = |paid: u64| BorrowOrder::withdrawal_within_payment(worth, paid.into(), dust);
+    assert_eq!(
+        (within(least - 1), within(least)),
+        (Some(false), Some(true))
+    );
 
     let res = fx.close(venue, None, least - 1, false).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillMismatch);
@@ -273,42 +287,37 @@ async fn a_close_takes_no_more_from_a_venue_bank_than_it_repays(
     Ok(())
 }
 
-/// Whether a close that withdraws `atoms` from the Drift market and repays them has repaid all the
-/// market could pay, to within a granule and the rounding allowance.
-async fn repays_all_drift_can_pay(fx: &VenueFixture, atoms: u64) -> bool {
-    let granule = I80F48::from_num(fx.order_state().await.granule());
-    let (_, dust) = fx.mint_units(Venue::Drift, I80F48::ZERO).await;
-    let payable = fx.drift_payable_after(atoms).await;
-    I80F48::from_num(atoms) + dust >= payable.floor() - granule
-}
-
-/// The Drift market has lent out all but 40 of its tokens. The close repays what the market can
-/// pay, to within a granule and the rounding allowance, and the rest of the debt stays.
+/// The Drift market has lent out all but 40 of its tokens. The keeper's readers size the close to
+/// the atom: Drift's rounded-up burn costs the last one, and it refuses a withdrawal of one more.
 #[tokio::test]
-async fn a_close_repays_what_a_venue_short_of_liquidity_can_pay() -> anyhow::Result<()> {
+async fn a_keeper_sizes_a_close_to_what_a_venue_short_of_liquidity_can_pay() -> anyhow::Result<()> {
     let venue = Venue::Drift;
     let fx = setup(round_trip(venue)).await?;
     fx.f.seed_drift_liquidity(AMOUNT * 100).await?;
     fx.fill(venue, AMOUNT, AMOUNT).await?;
     fx.spike().await?;
-    let payable = fx.leave_drift_available(40_000_000).await;
-    // Scenario guard: the market's liquidity is what binds, under the debt and the deposit.
-    assert!(payable < AMOUNT / 2);
+    fx.leave_drift_available(40_000_000).await;
 
-    // The least a close may repay, found downwards from a granule under what the market can pay.
-    let mut least = payable - fx.order_state().await.granule();
-    assert!(repays_all_drift_can_pay(&fx, least).await);
-    while repays_all_drift_can_pay(&fx, least - 1).await {
-        least -= 1;
-    }
-    let res = fx.close(venue, Some(least - 1), least - 1, false).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderCloseIncomplete);
+    // The market's liquidity is what binds, under the debt and the deposit.
+    let (reachable, dust) = fx.reachable(venue).await;
+    assert_eq!(reachable, I80F48::from_num(fx.venue_liquidity(venue).await));
+    assert_eq!(reachable, I80F48::from_num(39_999_999));
+    let repaid: u64 = reachable.to_num();
+    let order = fx.order_state().await;
+    assert_eq!(
+        close_is_complete(&order, repaid.into(), reachable, dust),
+        Some(true)
+    );
+
+    // Drift's `SpotMarketInsufficientDeposits`.
+    let res = fx.close(venue, Some(repaid + 1), repaid + 1, false).await;
+    assert_anchor_error!(res.unwrap_err(), 6092);
 
     let debt_before = fx.debt_shares().await;
-    fx.close(venue, Some(least), least, false).await?;
+    fx.close(venue, Some(repaid), repaid, false).await?;
     assert_eq!(
         fx.debt_shares().await,
-        debt_before - I80F48::from_num(least)
+        debt_before - I80F48::from_num(repaid)
     );
     assert_eq!(fx.order_state().await.deposit_bank, fx.f.drift_bank.key);
     Ok(())
@@ -325,13 +334,10 @@ async fn a_first_fill_lands_in_the_first_listed_venue_and_a_rebalance_moves_it_o
     })
     .await?;
     let f = &fx.f;
-    // JupLend and Kamino pay nothing, Drift lends half of a deep market out, and the histories of
-    // the two the deposit moves between agree.
+    // JupLend and Kamino pay nothing, and Drift lends half of a deep market out.
     f.set_kamino_rate_zero().await;
     fx.set_supply_rate(Venue::Juplend, false).await?;
     fx.set_supply_rate(Venue::Drift, true).await?;
-    fx.seed_supply_history(Venue::Juplend, I80F48::ZERO).await;
-    fx.seed_supply_history(Venue::Drift, I80F48::ONE).await;
 
     for venue in [Venue::Kamino, Venue::Drift] {
         let res = fx.fill(venue, AMOUNT, AMOUNT).await;
@@ -427,8 +433,8 @@ async fn a_venue_fill_admits_only_its_venues_deposit_leg_and_cranks() -> anyhow:
     Ok(())
 }
 
-/// An order with no level opens on its spread alone: JupLend has paid, and pays with the fill in,
-/// more than the idle bank's borrow costs. Half the order is refused while the rest still fits.
+/// An order with no level opens on its spread alone, once JupLend pays, with the fill in, more
+/// than the idle bank's borrow costs.
 #[tokio::test]
 async fn a_fill_opens_on_the_spread_a_venue_bank_pays() -> anyhow::Result<()> {
     let fx = setup(VenueParams {
@@ -438,17 +444,14 @@ async fn a_fill_opens_on_the_spread_a_venue_bank_pays() -> anyhow::Result<()> {
         ..depositing_into(Venue::Juplend)
     })
     .await?;
-    // JupLend pays 8%. The idle bank charges 2.4% once the whole order is borrowed from it.
-    fx.set_supply_rate(Venue::Juplend, true).await?;
-
-    // With nothing realized over the window the spread does not open, whatever JupLend pays now.
-    fx.seed_supply_history(Venue::Juplend, I80F48::ZERO).await;
+    fx.set_supply_rate(Venue::Juplend, false).await?;
+    assert!(!fx.opens(Venue::Juplend, 2 * AMOUNT).await);
     let res = fx.fill(Venue::Juplend, 2 * AMOUNT, 2 * AMOUNT).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
 
-    fx.seed_supply_history(Venue::Juplend, I80F48::ONE).await;
-    let res = fx.fill(Venue::Juplend, AMOUNT, AMOUNT).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillNotMaximal);
+    // JupLend pays 8%. The idle bank charges 2.4% once the whole order is borrowed from it.
+    fx.set_supply_rate(Venue::Juplend, true).await?;
+    assert!(fx.opens(Venue::Juplend, 2 * AMOUNT).await);
     fx.fill(Venue::Juplend, 2 * AMOUNT, 2 * AMOUNT).await?;
     let order = fx.order_state().await;
     assert_eq!(order.filled, 2 * AMOUNT);
@@ -456,8 +459,8 @@ async fn a_fill_opens_on_the_spread_a_venue_bank_pays() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An order that opens on its level and closes on a spread reads what its venue bank has paid over
-/// the window and pays with the fill in. Either one under the close spread refuses the open.
+/// An order that opens on its level and closes on a spread reads what its venue bank pays with
+/// the fill in. A rate under the close spread refuses the open.
 #[test_case(Venue::Kamino)]
 #[test_case(Venue::Drift)]
 #[test_case(Venue::Juplend)]
@@ -472,17 +475,13 @@ async fn a_venue_fill_is_refused_while_its_bank_pays_under_the_close_spread(
 
     let fx = setup(with_close_spread()).await?;
     fx.set_supply_rate(venue, false).await?;
-    fx.seed_supply_history(venue, I80F48::ONE).await;
-    let res = fx.fill(venue, AMOUNT, AMOUNT).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillOvershoots);
-
-    let fx = setup(with_close_spread()).await?;
-    fx.set_supply_rate(venue, true).await?;
-    fx.seed_supply_history(venue, I80F48::ZERO).await;
+    assert!(!fx.opens(venue, AMOUNT).await);
     let res = fx.fill(venue, AMOUNT, AMOUNT).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
 
-    fx.seed_supply_history(venue, I80F48::ONE).await;
+    let fx = setup(with_close_spread()).await?;
+    fx.set_supply_rate(venue, true).await?;
+    assert!(fx.opens(venue, AMOUNT).await);
     fx.fill(venue, AMOUNT, AMOUNT).await?;
     assert_eq!(fx.order_state().await.filled, AMOUNT);
     Ok(())
@@ -513,7 +512,11 @@ async fn a_wallet_order_sells_a_deposit_on_a_venue_to_repay(venue: Venue) -> any
     // The whole deposit is sold, so the payment must be worth it less the slippage.
     let worth = fx.deposit_value(venue).await;
     let paid_value = fx.paid_value().await;
-    let covers = |repaid: u64| order.collateral_allowance(paid_value(repaid)).unwrap() >= worth;
+    let covers = |repaid: u64| {
+        order
+            .sale_within_slippage(worth, paid_value(repaid))
+            .unwrap()
+    };
     let (mut short, mut repaid) = (0, 2 * AMOUNT);
     // Scenario guard: the search's top covers the deposit. Both sides of its end are asserted.
     assert!(covers(repaid));

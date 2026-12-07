@@ -1,14 +1,12 @@
 //! A wallet borrow order's close, which sells a deposit the account holds as collateral.
 
-use super::borrow_order_common::{apr, setup, slippage, usdc, BorrowOrderFixture, Params, WINDOW};
+use super::borrow_order_common::{apr, setup, slippage, usdc, BorrowOrderFixture, Params};
 use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::test::{PYTH_SOL_FEED, PYTH_USDC_FEED};
-use fixtures::{assert_custom_error, native, prelude::*};
-use marginfi::{prelude::MarginfiError, state::bank::BankImpl};
-use marginfi_type_crate::constants::{
-    ASSET_TAG_SOLEND, BORROW_ORDER_FILL_DUST_ATOMS, CONF_INTERVAL_MULTIPLE, EXP_10_I80F48,
-};
+use fixtures::{assert_custom_error, prelude::*};
+use marginfi::prelude::MarginfiError;
+use marginfi_type_crate::constants::{ASSET_TAG_SOLEND, CONF_INTERVAL_MULTIPLE, EXP_10_I80F48};
 use marginfi_type_crate::types::{u32_to_centi, Bank, OrderTagType};
 use solana_program_test::tokio;
 use solana_sdk::{instruction::Instruction, pubkey::Pubkey, signer::Signer as _};
@@ -22,7 +20,7 @@ fn selling() -> Params {
     }
 }
 
-/// An order filled whole, its bank then held over the close level for a window, and the keeper
+/// An order filled whole, its bank then held over the close level for six hours, and the keeper
 /// holding USDC of its own to repay with.
 async fn filled_and_due(p: Params) -> anyhow::Result<BorrowOrderFixture> {
     let mut fx = setup(p).await?;
@@ -62,35 +60,27 @@ async fn a_close_sells_collateral_worth_what_it_repays_plus_the_slippage() -> an
     Ok(())
 }
 
-/// A keeper that repays less than the collateral covers, to keep the position open for another
-/// tip, is refused. The floor is all the order owes but a granule.
+/// A keeper may sell the collateral in parts. Each part is held to its own payment's worth plus
+/// the slippage.
 #[tokio::test]
-async fn a_close_must_repay_all_the_collateral_can_cover() -> anyhow::Result<()> {
+async fn a_sale_in_parts_holds_each_part_to_its_own_payment() -> anyhow::Result<()> {
     let fx = filled_and_due(selling()).await?;
-    let (debt, shares) = fx.debt().await;
-    let least = fx.least_repay(debt).await;
-    let granule = fx.order_state().await.granule();
-    assert_eq!(granule, usdc(10.0));
-    // A repay leg pays down a hair under each atom it sends, which costs one atom at the floor.
-    assert_eq!(
-        least,
-        debt.floor().to_num::<u64>() - granule - BORROW_ORDER_FILL_DUST_ATOMS + 1
-    );
+    let (_, shares) = fx.debt().await;
+    let repaid = usdc(250.0);
+    let most = fx.sale_allowance(fx.paid_by(repaid).await).await;
 
-    let sold = fx.sale_allowance(fx.paid_by(least - 1).await).await;
-    let res = fx.sell_close(sold, least - 1, false).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderCloseIncomplete);
-
-    let sold = fx.sale_allowance(fx.paid_by(least).await).await;
-    let left = shares - fx.shares_repaid_by(least).await;
-    fx.sell_close(sold, least, false).await?;
+    let res = fx.sell_close(most + 1, repaid, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderExcessCollateral);
+    let left = shares - fx.shares_repaid_by(repaid).await;
+    fx.sell_close(most, repaid, false).await?;
     assert_eq!(fx.debt().await.1, left);
     assert_eq!(I80F48::from(fx.order_state().await.liability_shares), left);
+    assert_eq!(fx.keeper_collateral_balance().await, most);
     Ok(())
 }
 
 /// The order's collateral is $1,000 of a fixed-price token against a debt of over $1,000. Sold
-/// whole at 1% slippage it repays $990.09 and no close can ask for more.
+/// whole at 1% slippage it must repay $990.09 at the least.
 #[tokio::test]
 async fn a_close_repays_what_the_collateral_covers_when_it_is_worth_less_than_the_debt(
 ) -> anyhow::Result<()> {
@@ -106,9 +96,9 @@ async fn a_close_repays_what_the_collateral_covers_when_it_is_worth_less_than_th
 
     let order = fx.order_state().await;
     assert_eq!(order.filled, usdc(1_000.0));
-    let cover_value = order.collateral_cover(worth).unwrap();
-    let reachable = debt * cover_value / fx.paid_value(debt).await;
     let slippage = u32_to_centi(order.max_slippage);
+    let cover_value = worth / (I80F48::ONE + slippage);
+    let reachable = debt * cover_value / fx.paid_value(debt).await;
     assert_eq!(
         reachable.floor(),
         (I80F48::from_num(usdc(1_000.0)) / (I80F48::ONE + slippage)).floor()
@@ -122,11 +112,6 @@ async fn a_close_repays_what_the_collateral_covers_when_it_is_worth_less_than_th
     let ixs = fx.sell_close_ixs(0, true, repaid - 1, false).await;
     let res = fx.process(&ixs, &fx.keeper).await;
     assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderExcessCollateral);
-    // Part of it sold: the floor asks for all the deposit covers but a granule.
-    let least = fx.least_repay(reachable).await;
-    let sold = fx.sale_allowance(fx.paid_by(least - 1).await).await;
-    let res = fx.sell_close(sold, least - 1, false).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderCloseIncomplete);
 
     let left = shares - fx.shares_repaid_by(repaid).await;
     let ixs = fx.sell_close_ixs(0, true, repaid, false).await;
@@ -135,58 +120,6 @@ async fn a_close_repays_what_the_collateral_covers_when_it_is_worth_less_than_th
     assert_eq!(fx.keeper_collateral_balance().await, held);
     assert_eq!(fx.debt().await.1, left);
     assert_eq!(I80F48::from(fx.order_state().await.liability_shares), left);
-
-    // With the collateral gone the order has nothing to repay the rest from, even out of the
-    // keeper's own funds.
-    let mut ixs = fx.sell_close_ixs(0, false, usdc(1.0), false).await;
-    ixs.remove(1);
-    let res = fx.process(&ixs, &fx.keeper).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNothingToClose);
-    Ok(())
-}
-
-/// The SOL bank is lent out until it can pay only 50 of the borrower's 500 SOL. A close is held to
-/// what those 50 cover, not to the whole deposit it could not withdraw.
-#[tokio::test]
-async fn a_sale_is_bounded_by_what_the_collateral_bank_can_pay_out() -> anyhow::Result<()> {
-    let fx = filled_and_due(selling()).await?;
-    let (sol, fixed) = (fx.sol(), fx.fixed());
-    let liquid = sol.load().await.get_available_liquidity()?;
-    let left = I80F48::from_num(native!(50, "SOL"));
-    let third = fx.test_f.create_marginfi_account().await;
-    let posted = fixed.mint.create_token_account_and_mint_to(100_000.0).await;
-    third
-        .try_bank_deposit(posted.key, fixed, 100_000.0, None)
-        .await?;
-    let taken = sol.mint.create_empty_token_account().await;
-    let borrowed = (liquid - left).to_num::<u64>() as f64 / 1e9;
-    third.try_bank_borrow(taken.key, sol, borrowed).await?;
-    assert_eq!(sol.load().await.get_available_liquidity()?, left);
-
-    let (debt, shares) = fx.debt().await;
-    let held = fx.collateral_held().await;
-    let sellable_value = fx.sold_value().await(held.to_num()) * (left / held);
-    let order = fx.order_state().await;
-    let reachable = order
-        .reachable_by_sale(debt, fx.paid_value(debt).await, sellable_value)
-        .unwrap();
-    // 50 SOL at $10 cover $500 less the 1% slippage: under half of the debt.
-    assert_eq!(
-        reachable.floor().to_num::<u64>(),
-        (I80F48::from_num(usdc(500.0)) / (I80F48::ONE + u32_to_centi(order.max_slippage)))
-            .floor()
-            .to_num::<u64>()
-    );
-
-    let least = fx.least_repay(reachable).await;
-    let sold = fx.sale_allowance(fx.paid_by(least - 1).await).await;
-    let res = fx.sell_close(sold, least - 1, false).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderCloseIncomplete);
-    let sold = fx.sale_allowance(fx.paid_by(least).await).await;
-    let owed = shares - fx.shares_repaid_by(least).await;
-    fx.sell_close(sold, least, false).await?;
-    assert_eq!(fx.debt().await.1, owed);
-    assert_eq!(fx.keeper_collateral_balance().await, sold);
     Ok(())
 }
 
@@ -247,26 +180,24 @@ async fn a_wallet_order_pins_and_sells_only_its_collateral() -> anyhow::Result<(
     Ok(())
 }
 
-/// The borrow order's bank has to sit over the close level on both readings first.
+/// The borrow order's bank has to sit over the close level first.
 #[tokio::test]
 async fn a_sale_waits_for_the_close_level() -> anyhow::Result<()> {
-    let mut fx = setup(selling()).await?;
-    fx.advance(WINDOW).await;
+    let fx = setup(selling()).await?;
     fx.fill(1_000.0).await?;
     fx.fund_keeper_usdc(2_000.0).await;
-    let res = fx.sell_close(1, 1, false).await;
+    let repaid = usdc(100.0);
+    let sold = fx.sale_allowance(fx.paid_by(repaid).await).await;
+    let res = fx.sell_close(sold, repaid, false).await;
     assert_custom_error!(
         res.unwrap_err(),
         MarginfiError::BorrowOrderRateNotHighEnough
     );
 
-    // The spike has not lasted a window yet: the realized reading is still under the level.
     let _driver = fx.spike_utilization(0.8).await?;
-    let res = fx.sell_close(1, 1, false).await;
-    assert_custom_error!(
-        res.unwrap_err(),
-        MarginfiError::BorrowOrderRateNotHighEnough
-    );
+    let sold = fx.sale_allowance(fx.paid_by(repaid).await).await;
+    fx.sell_close(sold, repaid, false).await?;
+    assert_eq!(fx.keeper_collateral_balance().await, sold);
     Ok(())
 }
 
@@ -343,8 +274,7 @@ async fn a_sale_tips_the_keeper_for_what_it_repaid() -> anyhow::Result<()> {
     let pool = fx.account_f.rebalance_fee_pool_pda();
     let pool_before = fx.lamports(pool).await;
 
-    let (debt, _) = fx.debt().await;
-    let repaid = fx.least_repay(debt).await;
+    let repaid = usdc(400.0);
     let paid = fx.paid_by(repaid).await;
     let sold = fx.sale_allowance(paid).await;
     fx.sell_close(sold, repaid, false).await?;

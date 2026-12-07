@@ -4,7 +4,7 @@
 use super::order::execution_events;
 use fixed::types::I80F48;
 use fixed_macro::types::I80F48 as fp;
-use fixtures::marginfi_account::MarginfiAccountFixture;
+use fixtures::marginfi_account::{MarginfiAccountFixture, RebalanceBankMeta};
 use fixtures::prelude::*;
 use fixtures::rebalance::fund_keeper_for_fees;
 use fixtures::test::{
@@ -12,9 +12,10 @@ use fixtures::test::{
     PYTH_SOL_EQUIVALENT_FEED, PYTH_SOL_FEED, PYTH_USDC_FEED,
 };
 use marginfi::events::MarginfiAccountExecuteOrderEvent;
+use marginfi::keeper::order_rates;
+use marginfi::state::order::OrderRates;
 use marginfi_type_crate::constants::{
     INTEREST_DEFAULT_EXIT_BUDGET_SECONDS, INTEREST_MAX_EXIT_BUDGET_SECONDS,
-    INTEREST_MAX_WINDOW_SECONDS,
 };
 use marginfi_type_crate::types::{
     centi_to_u32, milli_to_u32, Bank, InterestTriggerConfig, OrderTrigger, PremiumEntry,
@@ -38,15 +39,12 @@ pub const TAG_LIABILITY: u16 = 200;
 pub const PREMIUM_APR: f64 = 0.25;
 
 // A near-idle borrow (1 SOL against a 1,000 SOL float) so its baseline rate is negligible and
-// whatever a driver does to utilization is the only thing the window measures.
+// the SOL bank's rate is whatever a driver's borrow makes it.
 pub const SPIKE_LENDER_SOL: f64 = 1_000.0;
 const SPIKE_BORROW_SOL: f64 = 1.0;
 pub const SPIKE_BORROW: f64 = 800.0;
 pub const SPIKE_COLLATERAL: f64 = 20_000.0;
-/// The measurement window every fixture here configures.
-pub const TEST_WINDOW_SECONDS: u32 = INTEREST_MAX_WINDOW_SECONDS;
-pub const TEST_WINDOW: i64 = TEST_WINDOW_SECONDS as i64;
-/// Above anything the near-idle baseline produces, below what a held ~90% utilization does.
+/// Above anything the near-idle baseline produces, below what ~80% utilization does.
 const SPIKE_MARGIN_APR: f64 = 0.02;
 
 /// A near-idle borrow at the default size, with a margin small enough that base rates alone
@@ -54,7 +52,6 @@ const SPIKE_MARGIN_APR: f64 = 0.02;
 pub fn premium_params() -> Params {
     Params {
         interest: Some(InterestTriggerConfig {
-            window_seconds: Some(TEST_WINDOW_SECONDS),
             exit_budget_seconds: Some(INTEREST_MAX_EXIT_BUDGET_SECONDS),
             min_negative_apr: Some(milli_to_u32(I80F48::from_num(0.01))),
         }),
@@ -63,11 +60,10 @@ pub fn premium_params() -> Params {
     }
 }
 
-/// The fixture the spike pair shares: identical on both sides so only duration differs.
+/// A near-idle borrow with a margin its baseline rate misses and a driven rate clears.
 pub fn spike_params() -> Params {
     Params {
         interest: Some(InterestTriggerConfig {
-            window_seconds: Some(TEST_WINDOW_SECONDS),
             exit_budget_seconds: Some(INTEREST_MAX_EXIT_BUDGET_SECONDS),
             min_negative_apr: Some(milli_to_u32(I80F48::from_num(SPIKE_MARGIN_APR))),
         }),
@@ -81,9 +77,8 @@ fn slippage(percent: f64) -> u32 {
     centi_to_u32(I80F48::from_num(percent / 100.0))
 }
 
-pub fn interest_config(window: u32, exit_budget: u32) -> InterestTriggerConfig {
+pub fn interest_config(exit_budget: u32) -> InterestTriggerConfig {
     InterestTriggerConfig {
-        window_seconds: Some(window),
         exit_budget_seconds: Some(exit_budget),
         min_negative_apr: None,
     }
@@ -128,22 +123,16 @@ pub struct Params {
     pub lender_sol: f64,
     pub borrow_sol: f64,
     pub max_slippage_pct: f64,
-    /// Seconds between the banks' first readings and the order being placed.
-    pub history_before_placement: i64,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Self {
-            interest: Some(interest_config(
-                TEST_WINDOW_SECONDS,
-                INTEREST_DEFAULT_EXIT_BUDGET_SECONDS,
-            )),
+            interest: Some(interest_config(INTEREST_DEFAULT_EXIT_BUDGET_SECONDS)),
             stop_loss: fp!(1),
             lender_sol: 100.0,
             borrow_sol: LIABILITY_BORROW,
             max_slippage_pct: 5.0,
-            history_before_placement: 0,
         }
     }
 }
@@ -201,18 +190,6 @@ pub async fn setup(p: Params) -> anyhow::Result<InterestFixture> {
         .try_bank_borrow(borrower_sol.key, sol, p.borrow_sol)
         .await?;
 
-    // The borrow priced the SOL bank, which took its first reading. The asset bank has only been
-    // deposited into, which prices nothing, so it is pulsed for its own.
-    test_f
-        .marginfi_group
-        .try_pulse_bank_price_cache(usdc)
-        .await?;
-
-    let now = BASE_TS + p.history_before_placement;
-    if p.history_before_placement > 0 {
-        pin_clock(&test_f, now).await;
-    }
-
     let trigger = OrderTrigger::StopLoss {
         threshold: p.stop_loss.into(),
         max_slippage: slippage(p.max_slippage_pct),
@@ -229,6 +206,10 @@ pub async fn setup(p: Params) -> anyhow::Result<InterestFixture> {
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_sol = sol
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 100_000.0)
@@ -247,7 +228,7 @@ pub async fn setup(p: Params) -> anyhow::Result<InterestFixture> {
         keeper,
         keeper_sol,
         keeper_usdc,
-        now,
+        now: BASE_TS,
         borrow_sol: p.borrow_sol,
     })
 }
@@ -291,20 +272,63 @@ impl InterestFixture {
         pin_clock(&self.test_f, self.now).await;
     }
 
-    pub async fn pulse(&self, mint: &BankMint) -> anyhow::Result<()> {
+    /// Add the fixture's keeper to the group's whitelist, or take it off.
+    pub async fn set_keeper(&self, allowed: bool) -> anyhow::Result<()> {
         self.test_f
             .marginfi_group
-            .try_pulse_bank_price_cache(self.test_f.get_bank(mint))
+            .try_configure_group_keeper(self.keeper.pubkey(), allowed, 0, None)
             .await?;
         Ok(())
     }
 
-    /// Close out the SOL bank's accrual at the current rate, so the next span accrues only at
-    /// whatever rate a driver then sets.
-    pub async fn settle_borrow_rate(&self) -> anyhow::Result<()> {
-        let sol = self.test_f.get_bank(&BankMint::Sol);
-        self.test_f.marginfi_group.try_accrue_interest(sol).await?;
-        Ok(())
+    /// The accounts `start_execute_order` reads for the fixture's order: the USDC bank's block,
+    /// then the account's health set. The order's two banks are `writable` or read-only.
+    async fn start_metas(&self, writable: bool) -> Vec<AccountMeta> {
+        let usdc = self.test_f.get_bank(&BankMint::Usdc).key;
+        let oracle = get_oracle_id_from_feed_id(PYTH_USDC_FEED).unwrap_or(PYTH_USDC_FEED);
+        let bank = if writable {
+            AccountMeta::new(usdc, false)
+        } else {
+            AccountMeta::new_readonly(usdc, false)
+        };
+        let mut metas = vec![bank, AccountMeta::new_readonly(oracle, false)];
+        metas.extend(
+            self.account_f
+                .load_observation_account_metas_with_flags(vec![], vec![], writable, false)
+                .await,
+        );
+        metas
+    }
+
+    /// The order's interest trigger as the keeper's reader gives it from the chain as it stands:
+    /// the pair's rates and the equity-weighted assets and liabilities of its two balances.
+    pub async fn keeper_order_rates(&self) -> (OrderRates, I80F48, I80F48) {
+        let usdc = self.test_f.get_bank(&BankMint::Usdc).key;
+        let oracle = get_oracle_id_from_feed_id(PYTH_USDC_FEED).unwrap_or(PYTH_USDC_FEED);
+        let block = RebalanceBankMeta::new(usdc, vec![AccountMeta::new_readonly(oracle, false)]);
+        let asset_bank = block.fetch(&self.test_f.context).await;
+        let observed = self.account_f.fetch_observation_accounts(vec![]).await;
+        let order = self.account_f.load_order(self.order).await;
+        let account = self.account_f.load().await;
+        let group = self.test_f.marginfi_group.load().await;
+        let clock = self.test_f.get_clock().await;
+        order_rates(&order, &account, &group, &asset_bank, &observed, &clock).unwrap()
+    }
+
+    /// Whether the keeper's reader finds the order's carry negative past its margin.
+    pub async fn keeper_finds_carry_met(&self) -> bool {
+        let order = self.account_f.load_order(self.order).await;
+        let (rates, assets, liabilities) = self.keeper_order_rates().await;
+        let carry = order
+            .net_carry(
+                rates.supply_apr,
+                rates.borrow_apr,
+                assets,
+                liabilities,
+                rates.premium_apr,
+            )
+            .unwrap();
+        order.interest_condition_met(carry, assets).unwrap()
     }
 
     /// Charge `PREMIUM_APR` on the SOL liability, collateralised by the USDC asset balance, and
@@ -348,11 +372,8 @@ impl InterestFixture {
         scale: f64,
         compute_units: u32,
     ) -> std::result::Result<(), BanksClientError> {
-        // Both order banks go in writable: the trigger accrues them before reading their indices.
-        let metas = self
-            .account_f
-            .load_observation_account_metas_with_flags(vec![], vec![], true, false)
-            .await;
+        // Both order banks go in writable: the trigger accrues them before reading their rates.
+        let metas = self.start_metas(true).await;
         self.unwind_inner(scale, metas, compute_units).await
     }
 
@@ -361,10 +382,7 @@ impl InterestFixture {
         &self,
         scale: f64,
     ) -> anyhow::Result<MarginfiAccountExecuteOrderEvent> {
-        let metas = self
-            .account_f
-            .load_observation_account_metas_with_flags(vec![], vec![], true, false)
-            .await;
+        let metas = self.start_metas(true).await;
         let ixs = self.unwind_ixs(scale, metas, 0).await;
         let blockhash = self.test_f.get_latest_blockhash().await;
         let tx = Transaction::new_signed_with_payer(
@@ -451,10 +469,7 @@ impl InterestFixture {
     /// The same sandwich with the observation banks read-only, which the carry condition cannot
     /// read from.
     pub async fn unwind_with_readonly_banks(&self) -> std::result::Result<(), BanksClientError> {
-        let metas = self
-            .account_f
-            .load_observation_account_metas(vec![], vec![])
-            .await;
+        let metas = self.start_metas(false).await;
         let (start_ix, _) = self
             .account_f
             .make_start_execute_ix_with_metas(self.order, self.keeper.pubkey(), Some(metas))
@@ -467,15 +482,19 @@ impl InterestFixture {
         &self,
         scale: f64,
     ) -> std::result::Result<(), BanksClientError> {
-        let metas = self
-            .account_f
-            .load_observation_account_metas(vec![], vec![])
-            .await;
+        let metas = self.start_metas(false).await;
         self.unwind_inner(scale, metas, 0).await
     }
 
     async fn process(&self, ixs: &[Instruction]) -> std::result::Result<(), BanksClientError> {
-        let blockhash = self.test_f.get_latest_blockhash().await;
+        // A retry of a refused unwind is byte-identical, so each send takes a fresh blockhash.
+        let blockhash = self
+            .test_f
+            .context
+            .borrow_mut()
+            .get_new_latest_blockhash()
+            .await
+            .unwrap();
         let tx = Transaction::new_signed_with_payer(
             ixs,
             Some(&self.keeper.pubkey()),

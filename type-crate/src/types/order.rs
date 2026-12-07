@@ -1,16 +1,17 @@
 use crate::{
     assert_struct_align, assert_struct_size,
-    constants::{discriminators, ORDER_ACTIVE_TAGS, ORDER_TAG_PADDING},
+    constants::{discriminators, ORDER_ACTIVE_TAGS, ORDER_TAG_PADDING, SECONDS_PER_YEAR},
 };
 
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
 
 use bytemuck::{Pod, Zeroable};
+use fixed::types::I80F48;
 
 #[cfg(not(feature = "anchor"))]
 use super::Pubkey;
-use super::{WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
+use super::{u32_to_milli, WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
 
 #[repr(u8)]
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
@@ -60,7 +61,6 @@ pub enum OrderTrigger {
 #[cfg_attr(feature = "anchor", derive(AnchorSerialize, AnchorDeserialize))]
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub struct InterestTriggerConfig {
-    pub window_seconds: Option<u32>,
     pub exit_budget_seconds: Option<u32>,
     pub min_negative_apr: Option<u32>,
 }
@@ -97,9 +97,6 @@ pub struct Order {
     pub bump: u8,
     pub pad2: [u8; 6],
 
-    /// Shortest span the realized rates are measured over: each balance's bank is read from its
-    /// youngest rate reading at least this old.
-    pub interest_window_seconds: u32,
     /// The carry loss accrued over this span is the budget the realized unwind cost must fit in.
     pub interest_exit_budget_seconds: u32,
     /// Annualized loss, against the asset balance, required to fire the trigger. Encoded like the
@@ -107,7 +104,7 @@ pub struct Order {
     pub interest_min_negative_apr: u32,
     /// Bit 0 (`INTEREST_TRIGGER_ENABLED`) - the carry condition is active on this order.
     pub interest_flags: u8,
-    pub pad3: [u8; 3],
+    pub pad3: [u8; 7],
 
     _reserved1: [[u8; 16]; 7],
 }
@@ -119,6 +116,43 @@ impl Order {
 
     pub fn interest_trigger_enabled(&self) -> bool {
         self.interest_flags & Self::INTEREST_TRIGGER_ENABLED != 0
+    }
+
+    /// Net carry for the pair in USD per year, negative when interest is a net cost. `liabs`
+    /// includes the accrued premium, which the borrow rate applies to as well. `None` on overflow.
+    pub fn net_carry(
+        &self,
+        supply_apr: I80F48,
+        borrow_apr: I80F48,
+        assets: I80F48,
+        liabs: I80F48,
+        premium_apr: I80F48,
+    ) -> Option<I80F48> {
+        let cost_apr = borrow_apr.checked_add(premium_apr)?;
+        let earned = assets.checked_mul(supply_apr)?;
+        let paid = liabs.checked_mul(cost_apr)?;
+        earned.checked_sub(paid)
+    }
+
+    /// Whether `carry` clears the trigger margin: an annualized loss over
+    /// `interest_min_negative_apr`, measured against `assets`. `None` on overflow.
+    pub fn interest_condition_met(&self, carry: I80F48, assets: I80F48) -> Option<bool> {
+        // The rule is `-carry / assets > min_apr`. Multiply both sides by `assets`, which removes
+        // the division: `-carry > assets * min_apr`, tested as `carry < -margin`.
+        let margin = assets.checked_mul(u32_to_milli(self.interest_min_negative_apr))?;
+        Some(carry < -margin)
+    }
+
+    /// USD the unwind may cost: what the pair loses to `carry` over `interest_exit_budget_seconds`.
+    /// `None` on overflow.
+    pub fn interest_allowed_cost(&self, carry: I80F48) -> Option<I80F48> {
+        if carry >= I80F48::ZERO {
+            return Some(I80F48::ZERO);
+        }
+        // The budget is a year at most: the loss is scaled by a ratio of one or less.
+        let years =
+            I80F48::from_num(self.interest_exit_budget_seconds).checked_div(SECONDS_PER_YEAR)?;
+        carry.checked_neg()?.checked_mul(years)
     }
 }
 
@@ -147,7 +181,7 @@ pub struct ExecuteOrderRecord {
     _reserved0: [u8; 5],
     pub order_start_health: WrappedI80F48,
     /// Net carry in USD per year at start, negative when the pair loses to interest. The end gate
-    /// reads it because the closed liability balance makes it unrecomputable there.
+    /// reads it from here: the liability balance is closed by then.
     pub interest_carry: WrappedI80F48,
 }
 
@@ -177,5 +211,99 @@ impl ExecuteOrderRecord {
 
     pub fn met_interest(&self) -> bool {
         self.met_conditions & Self::MET_INTEREST != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::milli_to_u32;
+
+    const YEAR: u32 = 31_536_000;
+
+    fn f(v: f64) -> I80F48 {
+        I80F48::from_num(v)
+    }
+
+    fn order(exit_budget_seconds: u32, min_negative_apr: u32) -> Order {
+        let mut order = Order::zeroed();
+        order.interest_flags = Order::INTEREST_TRIGGER_ENABLED;
+        order.interest_exit_budget_seconds = exit_budget_seconds;
+        order.interest_min_negative_apr = min_negative_apr;
+        order
+    }
+
+    #[test]
+    fn carry_is_the_pair_rate_difference_and_the_premium_is_a_cost() {
+        let order = order(YEAR, 0);
+        let (supply_apr, borrow_apr) = (f(0.0625), f(0.125));
+        // 6.25% earned on a 1000 lend against 12.5% paid on a 900 borrow: 62.5 - 112.5.
+        assert_eq!(
+            order.net_carry(supply_apr, borrow_apr, f(1000.0), f(900.0), I80F48::ZERO),
+            Some(f(-50.0))
+        );
+        // A 3.125% variable-borrow premium adds to the borrow rate: 900 * 15.625% = 140.625.
+        assert_eq!(
+            order.net_carry(supply_apr, borrow_apr, f(1000.0), f(900.0), f(0.03125)),
+            Some(f(-78.125))
+        );
+        // A side's value times its rate fills the type from `I80F48::MAX / rate`: at 1000%,
+        // about $6e22.
+        let (rate, most, zero) = (f(10.0), I80F48::MAX / f(10.0), I80F48::ZERO);
+        let earned = |assets| order.net_carry(rate, zero, assets, zero, zero);
+        assert_eq!(earned(most), Some(most * rate));
+        assert_eq!(earned(most + I80F48::ONE), None);
+    }
+
+    #[test]
+    fn a_profitable_pair_neither_fires_nor_earns_an_exit_budget() {
+        let order = order(YEAR, 0);
+        let carry = order
+            .net_carry(f(0.25), f(0.0625), f(1000.0), f(900.0), I80F48::ZERO)
+            .unwrap();
+        assert_eq!(carry, f(193.75));
+        assert_eq!(order.interest_condition_met(carry, f(1000.0)), Some(false));
+        assert_eq!(order.interest_allowed_cost(carry), Some(I80F48::ZERO));
+    }
+
+    #[test]
+    fn the_exit_budget_converts_the_annual_loss_into_usd() {
+        assert_eq!(
+            order(YEAR, 0).interest_allowed_cost(f(-50.0)),
+            Some(f(50.0))
+        );
+        assert_eq!(
+            order(YEAR / 4, 0).interest_allowed_cost(f(-50.0)),
+            Some(f(12.5))
+        );
+        // The largest loss the type holds, over the longest budget, does not overflow.
+        assert_eq!(
+            order(YEAR, 0).interest_allowed_cost(-I80F48::MAX),
+            Some(I80F48::MAX)
+        );
+    }
+
+    #[test]
+    fn the_trigger_margin_is_strict_and_scales_with_the_assets() {
+        let stored = milli_to_u32(f(0.0625));
+        let order = order(YEAR, stored);
+        let assets = f(1000.0);
+        // The margin round-trips through the u32 encoding. The check reads the stored value.
+        let margin = assets * u32_to_milli(stored);
+        assert_eq!(order.interest_condition_met(-margin, assets), Some(false));
+        assert_eq!(
+            order.interest_condition_met(-margin - I80F48::DELTA, assets),
+            Some(true)
+        );
+
+        let no_margin = self::order(YEAR, 0);
+        assert_eq!(
+            no_margin.interest_condition_met(-I80F48::DELTA, assets),
+            Some(true)
+        );
+        assert_eq!(
+            no_margin.interest_condition_met(I80F48::ZERO, assets),
+            Some(false)
+        );
     }
 }

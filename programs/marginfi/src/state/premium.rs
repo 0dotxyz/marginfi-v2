@@ -64,7 +64,6 @@ use marginfi_type_crate::{
     constants::EMPTY_BALANCE_THRESHOLD,
     types::{
         Balance, BalanceSide, Bank, MarginfiAccount, MarginfiGroup, MAX_LENDING_ACCOUNT_BALANCES,
-        PREMIUM_TAG_EMPTY,
     },
 };
 
@@ -174,34 +173,10 @@ impl PremiumScratch {
     }
 
     /// The collateral leg of the balance at `balance_index`.
-    fn collateral_at(&self, balance_index: usize) -> Option<&PremiumScratchEntry> {
+    pub(crate) fn collateral_at(&self, balance_index: usize) -> Option<&PremiumScratchEntry> {
         self.entries[..self.count]
             .iter()
             .find(|e| e.is_asset() && e.balance_index as usize == balance_index)
-    }
-
-    /// The premium rate (milli-u32 encoding) debt tagged `liability_tag` would pay if the
-    /// collateral at `balance_index` grew by `growth`, a fraction of its value.
-    pub fn rate_with_collateral_grown(
-        &self,
-        group: &MarginfiGroup,
-        liability_tag: u16,
-        balance_index: Option<usize>,
-        growth: I80F48,
-    ) -> MarginfiResult<u32> {
-        let added = match balance_index.and_then(|index| self.collateral_at(index)) {
-            Some(entry) => (
-                entry.value.checked_mul(growth).ok_or_else(math_error!())?,
-                entry.premium_tag,
-            ),
-            None => (I80F48::ZERO, PREMIUM_TAG_EMPTY),
-        };
-        Ok(group
-            .weighted_premium_rate(
-                self.collateral_legs().chain(core::iter::once(added)),
-                liability_tag,
-            )
-            .ok_or_else(math_error!())?)
     }
 
     /// Whether a deposit into the collateral at `balance_index`, which held `held_before` shares,
@@ -467,6 +442,7 @@ mod tests {
     use marginfi_type_crate::constants::SECONDS_PER_YEAR;
     use marginfi_type_crate::types::{
         milli_to_u32, u32_to_milli, MarginfiGroup, PremiumEntry, MAX_PREMIUM_ENTRIES,
+        PREMIUM_TAG_EMPTY,
     };
 
     const YEAR: u64 = 31_536_000;

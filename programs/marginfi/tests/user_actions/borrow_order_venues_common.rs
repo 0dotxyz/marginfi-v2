@@ -1,7 +1,8 @@
 //! The fixture for borrow orders whose destination banks sit on Kamino, Drift and JupLend: a native
 //! bank of the venues' shared mint to borrow from, a keeper, and each venue's legs and blocks.
 
-use super::borrow_order_common::{apr, full_fills};
+use super::borrow_order_common::{apr, largest_holding};
+use anchor_lang::prelude::Clock;
 use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
 use fixtures::bank::BankFixture;
@@ -12,10 +13,13 @@ use fixtures::rebalance::{
     DRIFT_DST_BORROW_NUM, VENUE_DEPOSIT_NATIVE,
 };
 use fixtures::test::DEFAULT_USDC_TEST_BANK_CONFIG;
+use juplend_mocks::state::TokenReserve;
 use kamino_mocks::state::MinimalReserve;
-use marginfi::state::{bank::BankImpl, marginfi_account::calc_value, rate::underlying_of};
-use marginfi_type_crate::constants::{
-    BORROW_ORDER_FILL_DUST_ATOMS, EXP_10_I80F48, INTEREST_MAX_WINDOW_SECONDS,
+use marginfi::keeper::{deposit_held, fill_dust, open_rates_at, payable, value_at, FetchedBank};
+use marginfi::state::bank::BankImpl;
+use marginfi_type_crate::keeper::{
+    bank::available_liquidity,
+    borrow_order::{premium_apr_after_fill, reachable_from_deposit},
 };
 use marginfi_type_crate::pdas::derive_juplend_token_reserve;
 use marginfi_type_crate::types::{BorrowOrder, PriceBias, WrappedI80F48};
@@ -105,8 +109,6 @@ pub async fn setup(p: VenueParams) -> anyhow::Result<VenueFixture> {
     f.user
         .try_bank_deposit(own.key, &collateral, 1_000.0, None)
         .await?;
-    // A reading a full window old at the idle bank's flat debt index, so an open is judged at once.
-    bank.seed_native_rate_history().await;
 
     let keeper_token = f
         .mint
@@ -145,7 +147,7 @@ impl VenueFixture {
     async fn place(&self, p: &VenueParams) -> Result<(), BanksClientError> {
         let group_f = &self.f.test_f.marginfi_group;
         let keys: Vec<Pubkey> = self.listed.iter().map(|l| self.bank_of(l).key).collect();
-        let (amount, open_below_apr, cooldown_seconds) = (p.amount, p.open_below, Some(0));
+        let (amount, open_below_apr) = (p.amount, p.open_below);
         let ix = match keys[..] {
             [destination] => self.f.user.make_place_borrow_order_ix(
                 group_f,
@@ -155,8 +157,6 @@ impl VenueFixture {
                     amount,
                     open_below_apr: Some(open_below_apr),
                     close_above_apr: p.close_above,
-                    cooldown_seconds,
-                    window_seconds: None,
                     keeper_tip: None,
                     open_above_spread: p.open_spread,
                     close_below_spread: p.close_spread,
@@ -172,8 +172,6 @@ impl VenueFixture {
                     amount,
                     open_below_apr: Some(open_below_apr),
                     close_above_apr: p.close_above,
-                    cooldown_seconds,
-                    window_seconds: None,
                     keeper_tip: None,
                     open_above_spread: p.open_spread,
                     close_below_spread: p.close_spread,
@@ -212,8 +210,6 @@ impl VenueFixture {
                 amount: u64::MAX,
                 open_below_apr: None,
                 close_above_apr: Some(close_above),
-                cooldown_seconds: Some(0),
-                window_seconds: None,
                 keeper_tip: None,
                 max_slippage: Some(max_slippage),
                 fill_to_health: None,
@@ -255,18 +251,20 @@ impl VenueFixture {
         self.process(&ixs).await
     }
 
+    /// A listed bank and the accounts that price it as they stand, the form the keeper's readers
+    /// take, and the clock. With `rewards`, the accounts its supply rate is read with too.
+    pub async fn fetched(&self, listed: &Listed, rewards: bool) -> (FetchedBank, Clock) {
+        let block = self.block(listed, rewards).await;
+        let fetched = block.fetch(&self.f.test_f.context).await;
+        (fetched, self.f.test_f.get_clock().await)
+    }
+
     /// The worth of `shares` of `venue`'s bank at the `bias` end of its price band.
     pub async fn worth(&self, venue: Venue, shares: I80F48, bias: PriceBias) -> I80F48 {
-        let bank_f = self.venue_bank(venue);
-        let bank = bank_f.load().await;
-        let price = self.f.price(bank_f.key, bias).await;
-        calc_value(
-            bank.get_asset_amount(shares).unwrap(),
-            price,
-            bank.get_balance_decimals(),
-            None,
-        )
-        .unwrap()
+        let (fetched, clock) = self.fetched(&Listed::Venue(venue), false).await;
+        let bank = self.venue_bank(venue).load().await;
+        let held = bank.get_asset_amount(shares).unwrap();
+        value_at(&fetched, held, bias, &clock).unwrap()
     }
 
     /// The worth of the account's deposit in `venue`'s bank at the high end of its price band.
@@ -279,11 +277,79 @@ impl VenueFixture {
     /// band.
     pub async fn paid_value(&self) -> impl Fn(u64) -> I80F48 {
         let bank = self.bank.load().await;
-        let price = self.bank.get_price_biased(Some(PriceBias::Low)).await;
+        let listed = Listed::Native(self.bank.clone());
+        let (fetched, clock) = self.fetched(&listed, false).await;
         move |repaid| {
             let shares = bank.get_liability_shares(I80F48::from_num(repaid)).unwrap();
-            calc_value(bank.get_liability_amount(shares).unwrap(), price, 6, None).unwrap()
+            let owed = bank.get_liability_amount(shares).unwrap();
+            value_at(&fetched, owed, PriceBias::Low, &clock).unwrap()
         }
+    }
+
+    /// Whether the keeper's readers have an open of `size` atoms into `venue`'s bank meet the
+    /// order's triggers.
+    pub async fn opens(&self, venue: Venue, size: u64) -> bool {
+        let order = self.order_state().await;
+        let bank = self.bank.load().await;
+        let group = self.f.test_f.marginfi_group.load().await;
+        let account = self.f.user.load().await;
+        let (destination, clock) = self.fetched(&Listed::Venue(venue), true).await;
+        let rates = open_rates_at(&order, &bank, &group, Some(&destination), &clock, size);
+        let bank_of = |key: &Pubkey| (*key == order.bank).then_some(&bank);
+        let into = Some(self.venue_bank(venue).key);
+        let premium = premium_apr_after_fill(&order, into, &account, bank_of, &group, size);
+        order.may_open(rates.unwrap(), premium.unwrap())
+    }
+
+    /// What `venue` can pay out as it stands, read off its own account.
+    pub async fn venue_liquidity(&self, venue: Venue) -> u64 {
+        let test_f = &self.f.test_f;
+        let venue_key = self.venue_bank(venue).load().await.integration_acc_1;
+        match venue {
+            Venue::Kamino => {
+                let reserve: MinimalReserve = test_f.load_and_deserialize(&venue_key).await;
+                reserve.available_amount
+            }
+            Venue::Drift => {
+                let market: MinimalSpotMarket = test_f.load_and_deserialize(&venue_key).await;
+                market.available_liquidity().unwrap()
+            }
+            Venue::Juplend => {
+                let reserve_key = derive_juplend_token_reserve(&self.f.mint.key).0;
+                let account = test_f.try_load(&reserve_key).await.unwrap().unwrap();
+                let size = std::mem::size_of::<TokenReserve>();
+                let reserve = bytemuck::from_bytes::<TokenReserve>(&account.data[8..8 + size]);
+                reserve.available_liquidity().unwrap()
+            }
+        }
+    }
+
+    /// Leave the Drift market `atoms` of its deposits unborrowed.
+    pub async fn leave_drift_available(&self, atoms: u64) {
+        let market_key = self.f.drift_bank.load().await.integration_acc_1;
+        let market: MinimalSpotMarket = self.f.test_f.load_and_deserialize(&market_key).await;
+        let deposits = market.get_deposits().unwrap();
+        self.f
+            .set_drift_borrow_utilization(deposits - u128::from(atoms), deposits)
+            .await;
+    }
+
+    /// The most a close can repay from the account's deposit in `venue`'s bank, as the keeper's
+    /// readers size it, and the rounding its legs may leave.
+    pub async fn reachable(&self, venue: Venue) -> (I80F48, I80F48) {
+        let order = self.order_state().await;
+        let bank = self.bank.load().await;
+        let closable = bank
+            .get_liability_amount(order.closable_shares(self.debt_shares().await))
+            .unwrap();
+        let (fetched, clock) = self.fetched(&Listed::Venue(venue), false).await;
+        let shares = self.f.asset_shares(self.venue_bank(venue).key).await;
+        let held = deposit_held(&fetched, shares, &clock).unwrap();
+        let liquidity = payable(&fetched, I80F48::ZERO, &clock).unwrap();
+        (
+            reachable_from_deposit(closable, held, liquidity),
+            fill_dust(&fetched, &clock).unwrap(),
+        )
     }
 
     pub async fn order_state(&self) -> BorrowOrder {
@@ -507,8 +573,7 @@ impl VenueFixture {
         self.process(&ixs).await
     }
 
-    /// Lift the borrow bank over the order's close level: a driver borrows 80% of it, and its
-    /// history reads 300% over a full window.
+    /// Lift the borrow bank over the order's close level: a driver borrows 80% of it.
     pub async fn spike(&self) -> anyhow::Result<()> {
         let driver = self.f.test_f.create_marginfi_account().await;
         let posted = self.f.mint.create_token_account_and_mint_to(20_000.0).await;
@@ -519,8 +584,6 @@ impl VenueFixture {
         driver
             .try_bank_borrow(taken.key, &self.bank, 8_000.0)
             .await?;
-        let age = i64::from(INTEREST_MAX_WINDOW_SECONDS);
-        self.bank.seed_debt_history(I80F48::from_num(3), age).await;
         Ok(())
     }
 
@@ -546,42 +609,6 @@ impl VenueFixture {
         Ok(())
     }
 
-    /// Give `venue`'s bank one reading a full window old, since which it has realized `apr`.
-    pub async fn seed_supply_history(&self, venue: Venue, apr: I80F48) {
-        let (bank_f, index) = self.f.yield_index(self.venue_bank(venue).key).await;
-        let age = i64::from(INTEREST_MAX_WINDOW_SECONDS);
-        bank_f.seed_rate_history(index, apr, age).await;
-    }
-
-    /// Leave the Drift market `atoms` of its deposits unborrowed. Returns what it can pay out.
-    pub async fn leave_drift_available(&self, atoms: u64) -> u64 {
-        let market_key = self.f.drift_bank.load().await.integration_acc_1;
-        let load = || {
-            self.f
-                .test_f
-                .load_and_deserialize::<MinimalSpotMarket>(&market_key)
-        };
-        let deposits = load().await.get_deposits().unwrap();
-        self.f
-            .set_drift_borrow_utilization(deposits - u128::from(atoms), deposits)
-            .await;
-        load().await.available_liquidity().unwrap()
-    }
-
-    /// What a close's `end` reads as payable by the Drift market after a withdraw of `atoms`: the
-    /// liquidity left once the withdraw's scaled balance is burned, plus that balance's worth.
-    pub async fn drift_payable_after(&self, atoms: u64) -> I80F48 {
-        let market_key = self.f.drift_bank.load().await.integration_acc_1;
-        let mut market: MinimalSpotMarket = self.f.test_f.load_and_deserialize(&market_key).await;
-        let burned = market.get_scaled_balance_decrement(atoms).unwrap();
-        let left = u128::from_le_bytes(market.deposit_balance) - u128::from(burned);
-        market.deposit_balance = left.to_le_bytes();
-        let (worth, _) = self
-            .mint_units(Venue::Drift, I80F48::from_num(burned))
-            .await;
-        I80F48::from_num(market.available_liquidity().unwrap()) + worth
-    }
-
     /// The shares a deposit of each size, in atoms, books in `venue`'s bank: Kamino's cTokens at
     /// the reserve's rate, Drift's nine-decimal scaled balance, JupLend's fTokens one for one.
     pub async fn shares_model(&self, venue: Venue) -> impl Fn(u64) -> I80F48 {
@@ -601,31 +628,25 @@ impl VenueFixture {
         self.shares_model(venue).await(amount)
     }
 
-    /// [`full_fills`] of the order as it stands, for a fill that deposits into `venue`'s bank.
-    pub async fn fills_by_health(&self, venue: Venue) -> (u64, u64) {
+    /// The largest open into `venue`'s bank that leaves the account the health buffer.
+    pub async fn most_by_health(&self, venue: Venue) -> u64 {
         let order = self.order_state().await;
         let destination = self.venue_bank(venue).key;
         let booked = self.shares_model(venue).await;
-        let room = self
-            .f
-            .user
-            .open_room_model(order.bank, Some(destination))
-            .await;
-        let bank = self.bank.load().await;
-        let top = bank.get_available_liquidity().unwrap().floor().to_num();
-        full_fills(&order, top, |fill| room(fill, booked(fill)))
+        let model = self.f.user.open_model(order.bank, Some(destination)).await;
+        let unlent = available_liquidity(&self.bank.load().await);
+        let top = unlent.unwrap().floor().to_num();
+        largest_holding(top, |fill| model.room(fill, booked(fill)).is_some())
     }
 
     /// What `shares` of `venue`'s bank count as in atoms of the mint, and the rounding a leg may
-    /// leave there, as `DestinationUnits::dust` counts it.
+    /// leave there, as the keeper's readers give them.
     pub async fn mint_units(&self, venue: Venue, shares: I80F48) -> (I80F48, I80F48) {
-        let (bank_f, multiplier) = self.f.multiplier(self.venue_bank(venue).key).await;
-        let bank = bank_f.load().await;
-        let held = bank.get_asset_amount(shares).unwrap();
-        let value = underlying_of(held, &bank, multiplier).unwrap()
-            * EXP_10_I80F48[bank.mint_decimals as usize];
-        let dust = I80F48::from_num(BORROW_ORDER_FILL_DUST_ATOMS) * multiplier.max(I80F48::ONE);
-        (value, dust)
+        let (fetched, clock) = self.fetched(&Listed::Venue(venue), false).await;
+        (
+            deposit_held(&fetched, shares, &clock).unwrap(),
+            fill_dust(&fetched, &clock).unwrap(),
+        )
     }
 
     pub async fn tag(&self, bank: Pubkey) -> (u16, u8) {

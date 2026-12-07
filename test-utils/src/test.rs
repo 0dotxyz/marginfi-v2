@@ -546,8 +546,7 @@ pub const PYTH_PUSH_SOL_REAL_FEED: Pubkey = pubkey!("PythPushSo1Rea1Price1111111
 pub const SWITCH_PULL_SOL_REAL_FEED: Pubkey =
     pubkey!("BSzfJs4d1tAkSDqkepnfzEVcx2WtDVnwwXa2giy9PLeP");
 
-/// `program-test` boots at timestamp 0, which a rate reading treats as never written, so tests that
-/// read rate history pin a real time.
+/// The time a test pins its clock to. `program-test` boots at timestamp 0.
 pub const BASE_TS: i64 = 1_700_000_000;
 
 pub fn get_oracle_id_from_feed_id(feed_id: Pubkey) -> Option<Pubkey> {
@@ -1288,8 +1287,7 @@ impl TestFixture {
         self.context.borrow_mut().set_sysvar(&clock);
     }
 
-    /// Pin the Clock sysvar's `unix_timestamp` and republish `feeds` at it, so their prices stay
-    /// fresh across the step.
+    /// Pin the Clock sysvar's `unix_timestamp` and republish `feeds` at it, fresh at that time.
     pub async fn pin_clock(&self, unix_timestamp: i64, feeds: &[Pubkey]) {
         let mut clock: Clock = self.banks_client().get_sysvar().await.unwrap();
         clock.unix_timestamp = unix_timestamp;

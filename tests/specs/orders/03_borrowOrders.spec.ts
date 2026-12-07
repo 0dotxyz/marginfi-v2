@@ -42,6 +42,7 @@ import {
   addBankWithSeedAndOracle,
   advanceBankrunClock,
   buildHealthRemainingAccounts,
+  setGroupKeeper,
 } from "../../utils/tools";
 import { createThrowawayMarginfiAccount } from "../../utils/drift-utils";
 import {
@@ -51,11 +52,6 @@ import {
   deriveRebalanceOrder,
   deriveRebalanceRecord,
 } from "../../utils/pdas";
-import {
-  INTEREST_MAX_WINDOW_SECONDS,
-  INTEREST_MIN_WINDOW_SECONDS,
-  seedRateHistory,
-} from "../../utils/rate-readings";
 import {
   aprToU32,
   expectFailedTxWithError,
@@ -140,7 +136,6 @@ describe("Borrow orders", () => {
   const place = async (args: {
     bank?: PublicKey;
     amount?: BN;
-    windowSeconds?: number | null;
     destinationBanks?: PublicKey[];
     openBelowApr?: number | null;
     closeAboveApr?: number;
@@ -160,8 +155,6 @@ describe("Borrow orders", () => {
       openBelowApr:
         args.openBelowApr === undefined ? aprToU32(1) : args.openBelowApr,
       closeAboveApr: args.closeAboveApr,
-      cooldownSeconds: 0,
-      windowSeconds: args.windowSeconds,
     };
     const listed = args.destinationBanks ?? [];
     const ix =
@@ -439,6 +432,7 @@ describe("Borrow orders", () => {
       ),
       [borrowGroup],
     );
+    await setGroupKeeper(group, keeper.wallet.publicKey);
 
     const config = {
       // Room for the collateral the third-party borrower posts.
@@ -534,23 +528,6 @@ describe("Borrow orders", () => {
     );
   });
 
-  it("rejects a window outside the range the bank ring covers - BorrowOrderInvalidConfig", async () => {
-    await expectFailedTxWithError(
-      async () => {
-        await place({ windowSeconds: INTEREST_MIN_WINDOW_SECONDS - 1 });
-      },
-      "BorrowOrderInvalidConfig",
-      7000,
-    );
-    await expectFailedTxWithError(
-      async () => {
-        await place({ windowSeconds: INTEREST_MAX_WINDOW_SECONDS + 1 });
-      },
-      "BorrowOrderInvalidConfig",
-      7000,
-    );
-  });
-
   it("rejects parking funds in the borrow bank itself - BorrowOrderInvalidConfig", async () => {
     await expectFailedTxWithError(
       async () => {
@@ -567,17 +544,16 @@ describe("Borrow orders", () => {
         await place({ bank: usdcDstBank });
       },
       "BorrowOrderOriginationFee",
-      7019,
+      7014,
     );
   });
 
   it("places a wallet-destination order, live from placement", async () => {
-    order = await place({ windowSeconds: INTEREST_MIN_WINDOW_SECONDS });
+    order = await place({});
     const fetched = await program.account.borrowOrder.fetch(order);
     assert.isTrue(fetched.bank.equals(usdcBank));
     assert.equal(bnToBigIntSafe(fetched.amount), bnToBigIntSafe(AMOUNT));
     assert.equal(bnToBigIntSafe(fetched.filled), 0n);
-    assert.equal(fetched.windowSeconds, INTEREST_MIN_WINDOW_SECONDS);
     assert.equal(fetched.openBelowApr, aprToU32(1));
     assert.equal(fetched.flags, 1); // DESTINATION_WALLET
     assert.equal(fetched.destinationBankCount, 0);
@@ -586,19 +562,12 @@ describe("Borrow orders", () => {
   });
 
   it("updates the order in place", async () => {
-    await update({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS * 2,
-      openBelowApr: aprToU32(0.5),
-    });
+    await update({ openBelowApr: aprToU32(0.5) });
     const fetched = await program.account.borrowOrder.fetch(order);
-    assert.equal(fetched.windowSeconds, INTEREST_MIN_WINDOW_SECONDS * 2);
     assert.equal(fetched.openBelowApr, aprToU32(0.5));
 
-    // Back to the minimum window for the fills below.
-    await update({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
-      openBelowApr: aprToU32(1),
-    });
+    // Back to the level the fills below open under.
+    await update({ openBelowApr: aprToU32(1) });
   });
 
   it("an update cannot give a wallet order a close level with no bank to sell - BorrowOrderNoCloseSide", async () => {
@@ -607,7 +576,7 @@ describe("Borrow orders", () => {
         await update({ closeAboveApr: CLOSE_LEVEL });
       },
       "BorrowOrderNoCloseSide",
-      7005,
+      7003,
     );
   });
 
@@ -629,19 +598,19 @@ describe("Borrow orders", () => {
     assert.isTrue(fetched.collateralBank.equals(PublicKey.default));
   });
 
-  it("cannot fill before the bank's reading is a window old - RateHistoryTooShort", async () => {
-    await advanceBankrunClock(bankrunContext, INTEREST_MIN_WINDOW_SECONDS - 60);
+  it("(keeper) off the group's whitelist cannot fill - KeeperNotWhitelisted", async () => {
+    await setGroupKeeper(group, keeper.wallet.publicKey, false);
     await expectFailedTxWithError(
       async () => {
         await fill(AMOUNT);
       },
-      "RateHistoryTooShort",
-      6145,
+      "KeeperNotWhitelisted",
+      7100,
     );
+    await setGroupKeeper(group, keeper.wallet.publicKey);
   });
 
   it("refuses a wallet fill that delivers to the keeper - BorrowOrderWrongDestination", async () => {
-    await advanceBankrunClock(bankrunContext, 120);
     await expectFailedTxWithError(
       async () => {
         const start = await startBorrowOrderOpenIx(program, {
@@ -677,22 +646,14 @@ describe("Borrow orders", () => {
         );
       },
       "BorrowOrderWrongDestination",
-      7011,
+      7009,
     );
   });
 
-  it("(keeper) an order that fills to health is not full at its amount - BorrowOrderFillNotMaximal", async () => {
+  it("an update turns filling to health on, and off again before any fill", async () => {
     await update({ fillToHealth: true });
     let fetched = await program.account.borrowOrder.fetch(order);
     assert.equal(fetched.flags, 3); // DESTINATION_WALLET | FILL_TO_HEALTH
-    // The borrower's SOL carries far more than the 100 USDC the order names.
-    await expectFailedTxWithError(
-      async () => {
-        await fill(AMOUNT);
-      },
-      "BorrowOrderFillNotMaximal",
-      7015,
-    );
 
     // Turned off before any fill, the order keeps the amount it was placed with.
     await update({ fillToHealth: false });
@@ -701,7 +662,7 @@ describe("Borrow orders", () => {
     assert.equal(bnToBigIntSafe(fetched.amount), bnToBigIntSafe(AMOUNT));
   });
 
-  it("fills through the keeper sandwich once the window has passed", async () => {
+  it("(keeper) fills through the sandwich", async () => {
     const usdcBefore = await getTokenBalance(
       owner.mrgnProgram.provider as any,
       owner.usdcAccount,
@@ -738,7 +699,7 @@ describe("Borrow orders", () => {
         await cancel(order);
       },
       "BorrowOrderHoldsBorrow",
-      7023,
+      7018,
     );
   });
 
@@ -753,7 +714,6 @@ describe("Borrow orders", () => {
 
   it("places a reverse order that lists two banks, with none picked yet", async () => {
     order = await place({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
       destinationBanks: [usdcDstBank, usdcAltBank],
       closeAboveApr: CLOSE_LEVEL,
     });
@@ -812,7 +772,7 @@ describe("Borrow orders", () => {
         await fill(AMOUNT, usdcAltBank);
       },
       "BorrowOrderLegBankMismatch",
-      7010,
+      7008,
     );
 
     // The loan is repaid in the same second it was taken, so both listed banks are idle again.
@@ -863,12 +823,12 @@ describe("Borrow orders", () => {
         await close(AMOUNT);
       },
       "BorrowOrderRateNotHighEnough",
-      7013,
+      7011,
     );
   });
 
-  it("closes from the destination once the rate has risen, taking all it holds", async () => {
-    // A third party lifts utilization past 70% and holds it there for a window.
+  it("(keeper) closes from the destination once the rate has risen", async () => {
+    // A third party lifts utilization past 70% and holds it there for an hour.
     await keeper.mrgnProgram.provider.sendAndConfirm(
       new Transaction().add(
         await borrowIx(keeper.mrgnProgram, {
@@ -883,19 +843,11 @@ describe("Borrow orders", () => {
         }),
       ),
     );
-    await advanceBankrunClock(bankrunContext, INTEREST_MIN_WINDOW_SECONDS);
+    await advanceBankrunClock(bankrunContext, 3_600);
     const sharesBefore = await liabilitySharesIn(usdcBank);
     const before = await program.account.borrowOrder.fetch(order);
     const orderSharesBefore = toI80Scaled(before.liabilityShares);
 
-    // The destination holds the whole deposited amount, so a close must take all of it.
-    await expectFailedTxWithError(
-      async () => {
-        await close(PART);
-      },
-      "BorrowOrderCloseIncomplete",
-      7016,
-    );
     await close(AMOUNT);
 
     const fetched = await program.account.borrowOrder.fetch(order);
@@ -938,7 +890,6 @@ describe("Borrow orders", () => {
   it("an order with no open level takes over the borrow the account already has", async () => {
     const owed = await liabilitySharesIn(usdcBank);
     order = await place({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
       openBelowApr: null,
       closeAboveApr: CLOSE_LEVEL,
       amount: u64MAX_BN,
@@ -963,7 +914,7 @@ describe("Borrow orders", () => {
         await fill(PART);
       },
       "BorrowOrderNoOpenSide",
-      7022,
+      7017,
     );
   });
 
@@ -981,7 +932,7 @@ describe("Borrow orders", () => {
         await sellClose(new BN(sold.toString()));
       },
       "BorrowOrderExcessCollateral",
-      7025,
+      7020,
     );
   });
 
@@ -1064,14 +1015,6 @@ describe("Borrow orders", () => {
     );
   };
 
-  /** Each bank's rate history reads as `aprBps` paid to depositors for a full window, and no
-   * interest charged to borrowers. */
-  const seedHistories = async (histories: [PublicKey, bigint][]) => {
-    for (const [bank, aprBps] of histories) {
-      await seedRateHistory(bank, [oracleFor(bank)], aprBps);
-    }
-  };
-
   it("(keeper) cannot open while the spread sits under the close spread - BorrowOrderRateNotLowEnough", async () => {
     // The third party repays its loan, with a little minted to cover the interest it accrued.
     await bankrunProgram.provider.sendAndConfirm!(
@@ -1095,15 +1038,9 @@ describe("Borrow orders", () => {
         }),
       ),
     );
-    await seedHistories([
-      [usdcBank, 0n],
-      [usdcDstBank, 0n],
-      [usdcAltBank, 0n],
-    ]);
 
     // The idle destination pays nothing, so the spread is under 1% while the borrow is under 100%.
     order = await place({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
       destinationBanks: [usdcDstBank],
       closeBelowSpread: aprToU32(0.01),
     });
@@ -1139,7 +1076,6 @@ describe("Borrow orders", () => {
 
   it("an update replaces a reverse order's banks, on it and on its rebalance order", async () => {
     order = await place({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
       destinationBanks: [usdcDstBank, usdcAltBank],
     });
     const rebalanceOrder = rebalanceOrderOf(ownerAcc);
@@ -1197,7 +1133,7 @@ describe("Borrow orders", () => {
         await fill(AMOUNT, usdcAltBank);
       },
       "BorrowOrderLegBankMismatch",
-      7010,
+      7008,
     );
     await fill(AMOUNT, usdcDstBank);
     fetched = await program.account.borrowOrder.fetch(order);
@@ -1210,12 +1146,8 @@ describe("Borrow orders", () => {
   });
 
   it("(keeper) a rebalance moves the reverse order's deposit, and the order follows", async () => {
-    // The third bank is lent out and has out-paid the second for a full window.
+    // The third bank is lent out, so it pays more than the idle second bank.
     await lendOutAltBank();
-    await seedHistories([
-      [usdcDstBank, 0n],
-      [usdcAltBank, 3_000n],
-    ]);
 
     const refBanks = pricedBankMetas([priced(usdcDstBank), priced(usdcAltBank)]);
     const seq = (await program.account.marginfiAccount.fetch(ownerAcc))
@@ -1306,9 +1238,8 @@ describe("Borrow orders", () => {
   });
 
   it("(keeper) opens a borrow order on its spread alone", async () => {
-    // The third bank has paid 30% for a window and still pays well over the idle bank's cost.
+    // The third bank, half lent out, pays well over the idle bank's cost.
     order = await place({
-      windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
       destinationBanks: [usdcAltBank],
       openBelowApr: 0,
       openAboveSpread: aprToU32(0.05),

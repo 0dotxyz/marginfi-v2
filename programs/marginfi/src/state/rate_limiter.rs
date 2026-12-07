@@ -389,7 +389,7 @@ impl_dual_window_rate_limiter!(
 
 /// Checks if rate limiting should be skipped based on account flags.
 /// True for flashloan, liquidation, deleverage, auto-rebalance and bank-to-bank borrow-order fills.
-/// The last two move tokens between same-mint banks, so they are not protocol outflow.
+/// The last two move tokens between same-mint banks, which is not protocol outflow.
 pub fn should_skip_rate_limit(account_flags: u64) -> bool {
     (account_flags & ACCOUNT_IN_FLASHLOAN) != 0
         || (account_flags & ACCOUNT_IN_RECEIVERSHIP) != 0

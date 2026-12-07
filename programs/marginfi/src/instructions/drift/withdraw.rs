@@ -40,7 +40,6 @@ use marginfi_type_crate::{
     pdas::DRIFT_PROGRAM_ID,
     types::{
         Bank, BankVaultType, HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED,
-        ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
         ACCOUNT_IN_RECEIVERSHIP,
     },
 };
@@ -87,12 +86,8 @@ pub fn drift_withdraw<'info>(
         )?;
 
         // Fetch oracle price for rate limiting and deleverage tracking
-        let in_receivership_or_order_execution = marginfi_account.get_flag(
-            ACCOUNT_IN_RECEIVERSHIP
-                | ACCOUNT_IN_ORDER_EXECUTION
-                | ACCOUNT_IN_REBALANCE
-                | ACCOUNT_IN_BORROW_ORDER,
-        );
+        let in_receivership_or_order_execution =
+            marginfi_account.defers_health_to_end_instruction();
         // When group rate limiter is enabled, oracle is required
         let group_rate_limit_enabled = group.rate_limiter.is_enabled();
         let price = if in_receivership_or_order_execution || group_rate_limit_enabled {

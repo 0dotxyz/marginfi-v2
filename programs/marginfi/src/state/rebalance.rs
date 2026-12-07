@@ -8,7 +8,7 @@ use crate::{
     math_error,
     prelude::MarginfiResult,
     state::{
-        bank::BankImpl,
+        bank::{accrue_bank, BankImpl},
         marginfi_account::{get_remaining_accounts_per_bank, MarginfiAccountImpl},
         order::{snapshot_balances_outside, verify_balances_outside_unchanged},
         rate::RewardsAccounts,
@@ -21,15 +21,15 @@ use anchor_lang::{
 };
 use fixed::types::I80F48;
 use marginfi_type_crate::constants::{
-    ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, EXP_10_I80F48, INTEREST_MAX_WINDOW_SECONDS,
-    INTEREST_MIN_WINDOW_SECONDS, REBALANCE_CONSERVATION_DUST_ATOMS,
-    REBALANCE_DEFAULT_COOLDOWN_SECONDS, REBALANCE_DEFAULT_MIN_IMPROVEMENT, REBALANCE_FEE_POOL_SEED,
-    REBALANCE_SETTLE_DELAY_MAX_SECONDS, REBALANCE_SETTLE_DELAY_MIN_SECONDS,
+    ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, EXP_10_I80F48, PREMIUM_ACTIVE,
+    REBALANCE_CONSERVATION_DUST_ATOMS, REBALANCE_DEFAULT_COOLDOWN_SECONDS,
+    REBALANCE_DEFAULT_MIN_IMPROVEMENT, REBALANCE_FEE_POOL_SEED,
 };
 use marginfi_type_crate::pdas::derive_juplend_rate_model;
 use marginfi_type_crate::types::{
-    Balance, Bank, MarginfiAccount, MarginfiGroup, RebalanceMove, RebalanceOrder, RebalanceRecord,
-    RebalanceRefBank, WrappedI80F48, MAX_ALLOWED_BANKS, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+    Balance, BalanceSide, Bank, MarginfiAccount, MarginfiGroup, RebalanceMove, RebalanceOrder,
+    RebalanceRecord, RebalanceRefBank, WrappedI80F48, MAX_ALLOWED_BANKS, MAX_REBALANCE_BANKS,
+    MAX_REBALANCE_MOVES,
 };
 
 pub trait RebalanceOrderImpl {
@@ -50,14 +50,6 @@ pub trait RebalanceOrderImpl {
 
     /// Replace the venue allowlist, validating the count and zeroing unused slots.
     fn set_allowed_banks(&mut self, allowed_banks: &[Pubkey]) -> MarginfiResult;
-
-    /// Seconds of history a move's realized rates are measured over: the cooldown, held to the
-    /// spans the bank rate readings serve.
-    fn rate_window(&self) -> u32;
-
-    /// Seconds a keeper tip stays escrowed before it can be settled: the cooldown, held to the
-    /// settle delay bounds.
-    fn settle_delay(&self) -> u64;
 }
 
 impl RebalanceOrderImpl for RebalanceOrder {
@@ -103,19 +95,6 @@ impl RebalanceOrderImpl for RebalanceOrder {
             *slot = *bank;
         }
         Ok(())
-    }
-
-    fn rate_window(&self) -> u32 {
-        u32::try_from(self.cooldown_seconds)
-            .unwrap_or(u32::MAX)
-            .clamp(INTEREST_MIN_WINDOW_SECONDS, INTEREST_MAX_WINDOW_SECONDS)
-    }
-
-    fn settle_delay(&self) -> u64 {
-        self.cooldown_seconds.clamp(
-            REBALANCE_SETTLE_DELAY_MIN_SECONDS,
-            REBALANCE_SETTLE_DELAY_MAX_SECONDS,
-        )
     }
 }
 
@@ -362,11 +341,10 @@ impl RebalanceRecordImpl for RebalanceRecord {
                 MarginfiError::RebalanceNotReverseDeposit
             );
             let landed_in = self.ref_banks[m.dst_index as usize].bank;
-            check!(
-                destination.is_none_or(|bank| bank == landed_in),
-                MarginfiError::RebalanceNotReverseDeposit
-            );
-            destination = Some(landed_in);
+            match destination {
+                Some(bank) => check!(bank == landed_in, MarginfiError::RebalanceNotReverseDeposit),
+                None => destination = Some(landed_in),
+            }
         }
         check!(
             marginfi_account
@@ -613,31 +591,50 @@ pub fn accrue_native_bank(
     if is_integration {
         return Ok(());
     }
-    let group = group.load()?;
-    let mut bank = parsed.loader.load_mut()?;
-    bank.accrue_interest(
-        clock.unix_timestamp,
-        &group,
-        #[cfg(not(feature = "client"))]
-        parsed.key,
-    )?;
-    bank.update_bank_cache(&group)?;
-    Ok(())
+    accrue_bank(&parsed.loader, &*group.load()?, clock.unix_timestamp)
+}
+
+/// The premium tags of the banks the account owes with the premium on. Each owed bank is read from
+/// the referenced `banks` or from `owed_banks`, the accounts passed after them.
+pub fn premium_liability_tags<'info>(
+    account: &MarginfiAccount,
+    banks: &[ParsedBank<'info>],
+    owed_banks: &'info [AccountInfo<'info>],
+) -> MarginfiResult<Vec<u16>> {
+    let mut tags = Vec::new();
+    for balance in account.lending_account.balances.iter() {
+        if !balance.is_active() || !matches!(balance.get_side(), Some(BalanceSide::Liabilities)) {
+            continue;
+        }
+        let loader = match banks.iter().find(|b| b.key == balance.bank_pk) {
+            Some(parsed) => parsed.loader.clone(),
+            None => {
+                let bank_ai = owed_banks
+                    .iter()
+                    .find(|ai| *ai.key == balance.bank_pk)
+                    .ok_or_else(|| error!(MarginfiError::RebalanceLiabilityBankMissing))?;
+                AccountLoader::<Bank>::try_from(bank_ai)
+                    .map_err(|_| error!(MarginfiError::InvalidBankAccount))?
+            }
+        };
+        let bank = loader.load()?;
+        if bank.get_flag(PREMIUM_ACTIVE) && !tags.contains(&bank.premium_tag) {
+            tags.push(bank.premium_tag);
+        }
+    }
+    Ok(tags)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RebalanceOrderImpl, RebalanceRecordImpl};
+    use super::RebalanceRecordImpl;
     use crate::errors::MarginfiError;
     use anchor_lang::prelude::Pubkey;
     use bytemuck::Zeroable;
     use fixed::types::I80F48;
-    use marginfi_type_crate::constants::{
-        EXP_10_I80F48, INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
-        REBALANCE_SETTLE_DELAY_MAX_SECONDS, REBALANCE_SETTLE_DELAY_MIN_SECONDS,
-    };
+    use marginfi_type_crate::constants::EXP_10_I80F48;
     use marginfi_type_crate::types::{
-        Balance, MarginfiAccount, RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank,
+        Balance, MarginfiAccount, RebalanceMove, RebalanceRecord, RebalanceRefBank,
     };
 
     fn dust(move_count: u8, mint_decimals: u8, multiplier: f64) -> I80F48 {
@@ -664,32 +661,6 @@ mod tests {
         // A venue settling in tokens worth 2.5 native units rounds by 2.5x as much per leg.
         assert_eq!(dust(1, 6, 2.5), units(7.5, 6));
         assert_eq!(dust(4, 9, 2.5), units(30.0, 9));
-    }
-
-    #[test]
-    fn the_rate_window_is_the_cooldown_held_to_the_reading_spans() {
-        let mut order = RebalanceOrder::zeroed();
-        for (cooldown, window) in [
-            (0, INTEREST_MIN_WINDOW_SECONDS),
-            (86_400, 86_400),
-            (u64::MAX, INTEREST_MAX_WINDOW_SECONDS),
-        ] {
-            order.cooldown_seconds = cooldown;
-            assert_eq!(order.rate_window(), window);
-        }
-    }
-
-    #[test]
-    fn the_settle_delay_is_the_cooldown_held_to_its_bounds() {
-        let mut order = RebalanceOrder::zeroed();
-        for (cooldown, delay) in [
-            (0, REBALANCE_SETTLE_DELAY_MIN_SECONDS),
-            (1_800, 1_800),
-            (u64::MAX, REBALANCE_SETTLE_DELAY_MAX_SECONDS),
-        ] {
-            order.cooldown_seconds = cooldown;
-            assert_eq!(order.settle_delay(), delay);
-        }
     }
 
     fn balance(bank: Pubkey, tag: u16) -> Balance {

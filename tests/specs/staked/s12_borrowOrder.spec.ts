@@ -31,11 +31,10 @@ import { deriveBorrowOrderPda } from "../../utils/pdas";
 import { LST_ATA } from "../../utils/mocks";
 import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
 import {
-  advanceBankrunClock,
   processBankrunTransaction,
+  setGroupKeeper,
 } from "../../utils/tools";
 import { createThrowawayMarginfiAccount } from "../../utils/drift-utils";
-import { INTEREST_MIN_WINDOW_SECONDS } from "../../utils/rate-readings";
 import { aprToU32, u32_MAX, u64MAX_BN, utilToU32 } from "../../utils/types";
 import {
   bnToBigIntSafe,
@@ -59,7 +58,7 @@ describe("Borrow order that sells a staked deposit", () => {
   const solBank = stakedBankKeypairSol.publicKey;
   const BORROWED = new BN(0.05 * 10 ** ecosystem.wsolDecimals);
   const MAX_SLIPPAGE = 0.05;
-  /** Under any rate the SOL bank charges, so the close is due once a window has passed. */
+  /** Under any rate the SOL bank charges, so the close is due at once. */
   const CLOSE_LEVEL = aprToU32(0.0001);
 
   /** The staked bank needs its LST mint, SOL pool and on-ramp alongside the oracle. */
@@ -159,6 +158,7 @@ describe("Borrow order that sells a staked deposit", () => {
 
   before(async () => {
     [user, keeper] = [users[3], users[1]];
+    await setGroupKeeper(group, keeper.wallet.publicKey);
     await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
     userAccount = await createThrowawayMarginfiAccount(user, group);
     [order] = deriveBorrowOrderPda(
@@ -203,7 +203,6 @@ describe("Borrow order that sells a staked deposit", () => {
         amount: u64MAX_BN,
         openBelowApr: null,
         closeAboveApr: CLOSE_LEVEL,
-        windowSeconds: INTEREST_MIN_WINDOW_SECONDS,
         collateralBank: validators[0].bank,
         maxSlippage: utilToU32(MAX_SLIPPAGE),
       }),
@@ -223,8 +222,6 @@ describe("Borrow order that sells a staked deposit", () => {
   });
 
   it("(keeper) cannot sell the whole max slippage at the pool's NAV - BorrowOrderExcessCollateral", async () => {
-    // The placement's reading of the SOL bank is one window old after this step.
-    await advanceBankrunClock(bankrunContext, INTEREST_MIN_WINDOW_SECONDS);
     await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
 
     // A sale prices the LST at the top of the oracle's band and the SOL at the bottom, so the
@@ -237,7 +234,7 @@ describe("Borrow order that sells a staked deposit", () => {
       await sellCloseIxs(worth + allowed),
       true,
     );
-    assertBankrunTxFailed(result, 7025);
+    assertBankrunTxFailed(result, 7020);
   });
 
   it("(keeper) closes the order by selling LST worth the SOL it repays", async () => {

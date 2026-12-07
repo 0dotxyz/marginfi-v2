@@ -13,10 +13,7 @@ use crate::{
         order::{snapshot_balances_outside, verify_balances_outside_unchanged},
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::{OraclePriceFeedAdapter, PriceAdapter},
-        rate::{
-            deposit_capacity_of, maybe_realized_supply_apr, rate_of, underlying_of,
-            venue_available_liquidity, venue_multiplier, yield_index_of,
-        },
+        rate::{rate_of, underlying_of, venue_multiplier},
         rebalance::{accrue_native_bank, parse_rebalance_banks, ParsedBank},
     },
     utils::is_integration_asset_tag,
@@ -27,15 +24,12 @@ use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
         ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
-        ASSET_TAG_STAKED, BORROW_ORDER_DEFAULT_COOLDOWN_SECONDS, BORROW_ORDER_FILL_DUST_ATOMS,
-        EMPTY_BALANCE_THRESHOLD, EXP_10_I80F48, INTEREST_DEFAULT_WINDOW_SECONDS,
-        INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS, PREMIUM_ACTIVE,
+        ASSET_TAG_STAKED, BORROW_ORDER_FILL_DUST_ATOMS, EMPTY_BALANCE_THRESHOLD, EXP_10_I80F48,
     },
     types::{
-        u32_to_milli, BalanceSide, Bank, BorrowOrder, BorrowOrderRecord, HealthCache,
-        HealthPriceMode, MarginfiAccount, MarginfiGroup, OraclePriceType, PriceBias,
-        RequirementType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_BORROW_ORDER_INTERNAL,
-        MAX_BORROW_ORDER_DESTINATIONS,
+        BalanceSide, Bank, BorrowOrder, BorrowOrderRecord, HealthCache, HealthPriceMode,
+        MarginfiAccount, MarginfiGroup, OraclePriceType, PriceBias, RequirementType,
+        ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_BORROW_ORDER_INTERNAL, MAX_BORROW_ORDER_DESTINATIONS,
     },
 };
 
@@ -46,8 +40,6 @@ pub struct BorrowOrderTerms {
     pub amount: Option<u64>,
     pub open_below_apr: Option<u32>,
     pub close_above_apr: Option<u32>,
-    pub cooldown_seconds: Option<u32>,
-    pub window_seconds: Option<u32>,
     pub keeper_tip: Option<u64>,
     pub open_above_spread: Option<u32>,
     pub close_below_spread: Option<u32>,
@@ -136,11 +128,7 @@ pub fn validate_collateral_bank<'info>(
 /// A share-derived delta must match its target within `dust`, the rounding of the legs.
 pub fn check_within_dust(actual: I80F48, expected: I80F48, dust: I80F48) -> MarginfiResult {
     check!(
-        actual
-            .checked_sub(expected)
-            .ok_or_else(math_error!())?
-            .abs()
-            <= dust,
+        BorrowOrder::within_dust(actual, expected, dust).ok_or_else(math_error!())?,
         MarginfiError::BorrowOrderFillMismatch
     );
     Ok(())
@@ -185,93 +173,14 @@ impl DestinationUnits {
             .checked_mul(per_token)
             .ok_or_else(math_error!())?)
     }
-
-    /// The bank's supply index in the mint's units, whose growth is the yield it paid.
-    pub fn yield_index(&self, bank: &Bank) -> MarginfiResult<I80F48> {
-        yield_index_of(bank, self.multiplier.unwrap_or(I80F48::ONE))
-    }
-
-    /// Whether the bank has room for a deposit of `amount` tokens of its mint, under its own
-    /// deposit limit and its venue's.
-    pub fn has_room<'info>(
-        &self,
-        bank: &Bank,
-        oracle_ais: &'info [AccountInfo<'info>],
-        amount: u64,
-        clock: &Clock,
-    ) -> MarginfiResult<bool> {
-        let Some(multiplier) = self.multiplier else {
-            return Ok(bank.get_remaining_deposit_capacity()? >= amount);
-        };
-        let amount = calc_value(
-            I80F48::from_num(amount),
-            I80F48::ONE,
-            bank.mint_decimals,
-            None,
-        )?;
-        Ok(deposit_capacity_of(bank, multiplier, oracle_ais, clock)? >= amount)
-    }
-
-    /// What the bank could pay out before a withdrawal of `withdrawn` mint units ran: the liquidity
-    /// it has now, its own or its venue's, plus what was withdrawn.
-    pub fn payable<'info>(
-        &self,
-        bank: &Bank,
-        oracle_ais: &'info [AccountInfo<'info>],
-        token_reserve: Option<&AccountInfo>,
-        withdrawn: I80F48,
-        clock: &Clock,
-    ) -> MarginfiResult<I80F48> {
-        let liquid = match venue_available_liquidity(bank, oracle_ais, token_reserve, clock)? {
-            Some(native) => I80F48::from_num(native),
-            None => bank.get_available_liquidity()?,
-        };
-        Ok(liquid.checked_add(withdrawn).ok_or_else(math_error!())?)
-    }
 }
 
-/// What a destination bank pays its depositors: the APR it realized over the order's window,
-/// `None` while its rate readings do not reach back that far, and the rate it pays as it stands.
-#[derive(Clone, Copy)]
-pub struct SupplyAprs {
-    pub realized: Option<I80F48>,
-    pub spot: I80F48,
-}
-
-impl SupplyAprs {
-    /// `destination`'s supply APRs over `window` seconds and as it stands, read through its
-    /// priced `block`.
-    pub fn of<'info>(
-        destination: &Bank,
-        block: &ParsedBank<'info>,
-        units: &DestinationUnits,
-        window: u32,
-        clock: &Clock,
-    ) -> MarginfiResult<Self> {
-        let realized = maybe_realized_supply_apr(
-            destination,
-            window,
-            units.yield_index(destination)?,
-            clock.unix_timestamp,
-        )?;
-        let spot = rate_of(
-            destination,
-            block.oracles,
-            block.token_reserve,
-            block.rewards,
-            clock,
-        )?;
-        Ok(Self { realized, spot })
-    }
-}
-
-/// Whether the destination a close withdraws from has paid, and now pays, less than `order`'s
-/// close spread over what the borrow costs. Its block, priced with its rewards, leads `remaining`.
+/// Whether the destination a close withdraws from pays less than `order`'s close spread over what
+/// the borrow costs. Its block, priced with its rewards, leads `remaining`.
 pub fn close_spread_met<'info>(
     order: &BorrowOrder,
     remaining: &'info [AccountInfo<'info>],
     group_loader: &AccountLoader<'info, MarginfiGroup>,
-    realized_apr: I80F48,
     spot_apr: I80F48,
     premium_apr: I80F48,
     clock: &Clock,
@@ -283,49 +192,14 @@ pub fn close_spread_met<'info>(
     let block = priced_bank(&priced, &order.deposit_bank)?;
     accrue_native_bank(block, group_loader, clock)?;
     let destination = block.loader.load()?;
-    let units = DestinationUnits::of(&destination, block.oracles, clock)?;
-    let supply = SupplyAprs::of(&destination, block, &units, order.window_seconds, clock)?;
-    Ok(supply.realized.is_some_and(|realized| {
-        order.under_close_spread(realized, realized_apr, premium_apr)
-            && order.under_close_spread(supply.spot, spot_apr, premium_apr)
-    }))
-}
-
-/// The variable-borrow premium APR `account`'s debt in `bank` would pay after one more granule,
-/// whose deposit grows `destination`'s share of the collateral mix `premium_scratch` holds.
-#[allow(clippy::too_many_arguments)]
-pub fn premium_apr_after_one_more(
-    premium_scratch: &PremiumScratch,
-    group: &MarginfiGroup,
-    account: &MarginfiAccount,
-    bank: &Bank,
-    destination_key: &Pubkey,
-    destination: &Bank,
-    units: &DestinationUnits,
-    granule: u64,
-) -> MarginfiResult<I80F48> {
-    if !bank.get_flag(PREMIUM_ACTIVE) {
-        return Ok(I80F48::ZERO);
-    }
-    let index = account.lending_account.position_of(destination_key);
-    let held = match index {
-        Some(index) => units.mint_units(
-            destination,
-            destination
-                .get_asset_amount(account.lending_account.balances[index].asset_shares.into())?,
-        )?,
-        None => I80F48::ZERO,
-    };
-    let growth = if held > I80F48::ZERO {
-        I80F48::from_num(granule)
-            .checked_div(held)
-            .ok_or_else(math_error!())?
-    } else {
-        I80F48::ZERO
-    };
-    let rate =
-        premium_scratch.rate_with_collateral_grown(group, bank.premium_tag, index, growth)?;
-    Ok(u32_to_milli(rate))
+    let supply_apr = rate_of(
+        &destination,
+        block.oracles,
+        block.token_reserve,
+        block.rewards,
+        clock,
+    )?;
+    Ok(order.under_close_spread(supply_apr, spot_apr, premium_apr))
 }
 
 /// Native tokens a further open could borrow before the health buffer on all the account owes
@@ -385,20 +259,9 @@ pub fn room_under_health_buffer<'info>(
         balances[index].asset_shares = held.into();
     }
 
-    let buffered = |value: I80F48| BorrowOrder::with_health_buffer(value).ok_or_else(math_error!());
-    let room =
-        |plain: (I80F48, I80F48), one_more: (I80F48, I80F48)| -> MarginfiResult<Option<u64>> {
-            let health = plain
-                .0
-                .checked_sub(buffered(plain.1)?)
-                .ok_or_else(math_error!())?;
-            let deposit_worth = one_more.0.checked_sub(plain.0).ok_or_else(math_error!())?;
-            let debt_worth = one_more.1.checked_sub(plain.1).ok_or_else(math_error!())?;
-            let cost = buffered(debt_worth)?
-                .checked_sub(deposit_worth)
-                .ok_or_else(math_error!())?;
-            Ok(BorrowOrder::room_by_health(opened, health, cost))
-        };
+    let room = |plain: (I80F48, I80F48), one_more: (I80F48, I80F48)| {
+        BorrowOrder::room_from_totals(opened, plain, one_more).ok_or_else(math_error!())
+    };
     match (
         room(initial, initial_after_one_more)?,
         room(maintenance, maintenance_after_one_more)?,
@@ -425,15 +288,10 @@ pub fn parse_priced_banks<'info>(
     } else {
         &[]
     };
-    // A supply rate with a deposit in is read from the venue's reward and rate-model accounts.
-    let prices_deposits = opens && order.has_spread();
-    let (banks, health_obs) = parse_rebalance_banks(
-        remaining,
-        group,
-        expected.len(),
-        prices_deposits,
-        prices_deposits,
-    )?;
+    // A supply rate is read with the venue's reward accounts.
+    let reads_supply = opens && order.has_spread();
+    let (banks, health_obs) =
+        parse_rebalance_banks(remaining, group, expected.len(), reads_supply, false)?;
     check!(
         banks
             .iter()
@@ -456,7 +314,7 @@ pub fn priced_bank<'a, 'info>(
 }
 
 /// `bank`'s real-time oracle price, taken at the `bias` end of its confidence band.
-fn oracle_price<'info>(
+pub(crate) fn oracle_price<'info>(
     bank: &Bank,
     oracle_ais: &'info [AccountInfo<'info>],
     bias: PriceBias,
@@ -469,103 +327,57 @@ fn oracle_price<'info>(
     )
 }
 
-/// What a close could have repaid from the deposit `destination` held, in the mint's units, and
-/// the rounding its legs may leave. Refuses a withdrawal of more than `paid`.
-pub fn reachable_from_deposit<'info>(
+/// Refuse a close that withdrew more from the deposit `destination` held than it `paid`, in the
+/// mint's units, past the rounding its legs may leave.
+pub fn check_withdrawal_within_payment<'info>(
     destination: &Bank,
     block: &ParsedBank<'info>,
-    pre_shares: I80F48,
-    post_shares: I80F48,
+    withdrawn_shares: I80F48,
     paid: I80F48,
-    closable: I80F48,
     clock: &Clock,
-) -> MarginfiResult<(I80F48, I80F48)> {
+) -> MarginfiResult {
     let units = DestinationUnits::of(destination, block.oracles, clock)?;
-    let dust = units.dust()?;
-    let withdrawn_shares = pre_shares
-        .checked_sub(post_shares)
-        .ok_or_else(math_error!())?;
     let withdrawn =
         units.mint_units(destination, destination.get_asset_amount(withdrawn_shares)?)?;
     // The keeper may top a payment up from their own funds, never take more than they paid.
     check!(
-        withdrawn <= paid + dust,
+        BorrowOrder::withdrawal_within_payment(withdrawn, paid, units.dust()?)
+            .ok_or_else(math_error!())?,
         MarginfiError::BorrowOrderFillMismatch
     );
-    // What the destination held and could pay out before the withdraw, up to the debt.
-    let held = units.mint_units(destination, destination.get_asset_amount(pre_shares)?)?;
-    let payable = units.payable(
-        destination,
-        block.oracles,
-        block.token_reserve,
-        withdrawn,
-        clock,
-    )?;
-    Ok((closable.min(held).min(payable), dust))
+    Ok(())
 }
 
-/// What a close could have repaid by selling the deposit `collateral` held, and the rounding its
-/// legs may leave. Prices the collateral high and the debt low, and refuses a sale over `paid`.
+/// Refuse a close that sold more of the deposit `collateral` held than `order`'s max slippage
+/// allows for what it `paid`. Prices the collateral high and the debt low.
 #[allow(clippy::too_many_arguments)]
-pub fn reachable_from_collateral<'info>(
+pub fn check_sale_within_slippage<'info>(
     order: &BorrowOrder,
     bank: &Bank,
     bank_block: &ParsedBank<'info>,
     collateral: &Bank,
     collateral_block: &ParsedBank<'info>,
-    pre_shares: I80F48,
-    post_shares: I80F48,
+    withdrawn_shares: I80F48,
     paid: I80F48,
-    closable: I80F48,
     clock: &Clock,
-) -> MarginfiResult<(I80F48, I80F48)> {
+) -> MarginfiResult {
     let collateral_price =
         oracle_price(collateral, collateral_block.oracles, PriceBias::High, clock)?;
-    let collateral_value = |shares: I80F48| {
-        calc_value(
-            collateral.get_asset_amount(shares)?,
-            collateral_price,
-            collateral.get_balance_decimals(),
-            None,
-        )
-    };
+    let withdrawn_value = calc_value(
+        collateral.get_asset_amount(withdrawn_shares)?,
+        collateral_price,
+        collateral.get_balance_decimals(),
+        None,
+    )?;
     let debt_price = oracle_price(bank, bank_block.oracles, PriceBias::Low, clock)?;
-    let debt_value =
-        |amount: I80F48| calc_value(amount, debt_price, bank.get_balance_decimals(), None);
-
-    let withdrawn_shares = pre_shares
-        .checked_sub(post_shares)
-        .ok_or_else(math_error!())?;
-    let allowance = order
-        .collateral_allowance(debt_value(paid)?)
-        .ok_or_else(math_error!())?;
+    let paid_value = calc_value(paid, debt_price, bank.get_balance_decimals(), None)?;
     check!(
-        collateral_value(withdrawn_shares)? <= allowance,
+        order
+            .sale_within_slippage(withdrawn_value, paid_value)
+            .ok_or_else(math_error!())?,
         MarginfiError::BorrowOrderExcessCollateral
     );
-
-    // The share of the deposit the collateral bank could pay out before the withdraw.
-    let units = DestinationUnits::of(collateral, collateral_block.oracles, clock)?;
-    let held = units.mint_units(collateral, collateral.get_asset_amount(pre_shares)?)?;
-    let payable = units.payable(
-        collateral,
-        collateral_block.oracles,
-        collateral_block.token_reserve,
-        units.mint_units(collateral, collateral.get_asset_amount(withdrawn_shares)?)?,
-        clock,
-    )?;
-    let mut sellable_value = collateral_value(pre_shares)?;
-    if payable < held {
-        let share = payable.checked_div(held).ok_or_else(math_error!())?;
-        sellable_value = sellable_value
-            .checked_mul(share)
-            .ok_or_else(math_error!())?;
-    }
-    // The debt that value repays at the order's max slippage, up to what the order owes.
-    let reachable = order
-        .reachable_by_sale(closable, debt_value(closable)?, sellable_value)
-        .ok_or_else(math_error!())?;
-    Ok((reachable, I80F48::from_num(BORROW_ORDER_FILL_DUST_ATOMS)))
+    Ok(())
 }
 
 /// The passes a fill's legs skipped, once over `health_obs`: health at `requirement`, the breaker
@@ -662,8 +474,8 @@ pub trait BorrowOrderImpl {
     /// collateral bank, and an order that fills to the account's health keeps the amount it has.
     fn apply(&mut self, terms: &BorrowOrderTerms);
 
-    /// Reject terms that cannot be acted on: no amount, no trigger, a window out of range, a close
-    /// side that cannot repay or overlaps the open side, a list or flag its kind cannot use.
+    /// Reject terms that cannot be acted on: no amount, no trigger, a close side that cannot repay
+    /// or overlaps the open side, a list or flag its kind cannot use.
     fn validate(&self) -> MarginfiResult;
 
     /// Take over the borrow `account` has in `bank`, up to `amount`, as the order's fill. An order
@@ -689,17 +501,11 @@ pub trait BorrowOrderImpl {
 
     /// A fill of `amount`, booked as `shares`, into `destination` (the default key for a wallet
     /// fill). An order that fills to the account's health takes what it then holds as its amount.
-    fn record_fill(
-        &mut self,
-        amount: u64,
-        shares: I80F48,
-        destination: Pubkey,
-        now: i64,
-    ) -> MarginfiResult;
+    fn record_fill(&mut self, amount: u64, shares: I80F48, destination: Pubkey) -> MarginfiResult;
 
     /// A repayment of `shares` against an account that held `account_shares` before it. `filled`
     /// comes down by the same fraction, and a repayment of everything clears the deposit bank.
-    fn record_repay(&mut self, shares: I80F48, account_shares: I80F48, now: i64) -> MarginfiResult;
+    fn record_repay(&mut self, shares: I80F48, account_shares: I80F48) -> MarginfiResult;
 
     /// A rebalance moved the order's deposit whole into `destination`, a bank the order lists.
     fn follow_deposit(&mut self, destination: Pubkey) -> MarginfiResult;
@@ -726,8 +532,6 @@ impl BorrowOrderImpl for BorrowOrder {
         self.marginfi_account = marginfi_account;
         self.authority = authority;
         self.bank = bank;
-        self.cooldown_seconds = BORROW_ORDER_DEFAULT_COOLDOWN_SECONDS;
-        self.window_seconds = INTEREST_DEFAULT_WINDOW_SECONDS;
         if destinations.is_empty() {
             self.flags = BorrowOrder::DESTINATION_WALLET;
         }
@@ -744,8 +548,6 @@ impl BorrowOrderImpl for BorrowOrder {
             amount,
             open_below_apr,
             close_above_apr,
-            cooldown_seconds,
-            window_seconds,
             keeper_tip,
             open_above_spread,
             close_below_spread,
@@ -762,8 +564,6 @@ impl BorrowOrderImpl for BorrowOrder {
         }
         self.open_below_apr = open_below_apr.unwrap_or(self.open_below_apr);
         self.close_above_apr = close_above_apr.unwrap_or(self.close_above_apr);
-        self.cooldown_seconds = cooldown_seconds.unwrap_or(self.cooldown_seconds);
-        self.window_seconds = window_seconds.unwrap_or(self.window_seconds);
         self.keeper_tip = keeper_tip.unwrap_or(self.keeper_tip);
         self.open_above_spread = open_above_spread.unwrap_or(self.open_above_spread);
         self.close_below_spread = close_below_spread.unwrap_or(self.close_below_spread);
@@ -785,11 +585,6 @@ impl BorrowOrderImpl for BorrowOrder {
         );
         check!(
             !self.fills_to_health() || self.has_open_side(),
-            MarginfiError::BorrowOrderInvalidConfig
-        );
-        check!(
-            (INTEREST_MIN_WINDOW_SECONDS..=INTEREST_MAX_WINDOW_SECONDS)
-                .contains(&self.window_seconds),
             MarginfiError::BorrowOrderInvalidConfig
         );
         check!(
@@ -894,13 +689,7 @@ impl BorrowOrderImpl for BorrowOrder {
         .ok_or_else(|| error!(MarginfiError::BorrowOrderFillBreaksHealthBuffer))
     }
 
-    fn record_fill(
-        &mut self,
-        amount: u64,
-        shares: I80F48,
-        destination: Pubkey,
-        now: i64,
-    ) -> MarginfiResult {
+    fn record_fill(&mut self, amount: u64, shares: I80F48, destination: Pubkey) -> MarginfiResult {
         check!(
             amount > 0 && (self.fills_to_health() || amount <= self.remaining()),
             MarginfiError::BorrowOrderExceedsRemaining
@@ -914,11 +703,10 @@ impl BorrowOrderImpl for BorrowOrder {
             .ok_or_else(math_error!())?
             .into();
         self.deposit_bank = destination;
-        self.last_exec_timestamp = now;
         Ok(())
     }
 
-    fn record_repay(&mut self, shares: I80F48, account_shares: I80F48, now: i64) -> MarginfiResult {
+    fn record_repay(&mut self, shares: I80F48, account_shares: I80F48) -> MarginfiResult {
         let tracked = I80F48::from(self.liability_shares);
         let held = tracked.min(account_shares);
         if shares >= held {
@@ -934,7 +722,6 @@ impl BorrowOrderImpl for BorrowOrder {
             self.filled = principal.round().to_num();
             self.liability_shares = left.into();
         }
-        self.last_exec_timestamp = now;
         Ok(())
     }
 
@@ -948,10 +735,10 @@ impl BorrowOrderImpl for BorrowOrder {
     }
 
     fn forget_emptied_deposit_bank(&mut self, account: &MarginfiAccount) {
-        let emptied = account
-            .lending_account
-            .get_balance(&self.deposit_bank)
-            .is_none_or(|balance| balance.is_empty(BalanceSide::Assets));
+        let emptied = match account.lending_account.get_balance(&self.deposit_bank) {
+            Some(balance) => balance.is_empty(BalanceSide::Assets),
+            None => true,
+        };
         if emptied {
             self.deposit_bank = Pubkey::default();
         }
@@ -977,8 +764,8 @@ fn can_list(bank: &Pubkey, listed: &[Pubkey], destination: &Pubkey) -> bool {
 }
 
 pub trait BorrowOrderRecordImpl {
-    /// Snapshot every non-empty active balance outside `excluded` (the order's two banks), so `end`
-    /// can prove the fill touched nothing else.
+    /// Snapshot every non-empty active balance outside `excluded`, the order's two banks. `end`
+    /// checks the fill against it.
     fn snapshot_others(&mut self, account: &MarginfiAccount, excluded: &[Pubkey])
         -> MarginfiResult;
 
@@ -1018,7 +805,6 @@ impl BorrowOrderRecordImpl for BorrowOrderRecord {
     }
 }
 
-/// The order arithmetic a fill moves, and the rate read off the bank's ring.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,7 +815,6 @@ mod tests {
     };
     use marginfi_type_crate::types::milli_to_u32;
 
-    const WINDOW: u32 = INTEREST_MIN_WINDOW_SECONDS;
     const BANK: Pubkey = Pubkey::new_from_array([9; 32]);
     const DST: Pubkey = Pubkey::new_from_array([7; 32]);
     const COLLATERAL: Pubkey = Pubkey::new_from_array([6; 32]);
@@ -1044,7 +829,6 @@ mod tests {
             amount: Some(amount),
             open_below_apr: Some(open),
             close_above_apr: close,
-            cooldown_seconds: Some(0),
             ..Default::default()
         }
     }
@@ -1074,14 +858,10 @@ mod tests {
         amount: u64,
         open: u32,
         close: Option<u32>,
-        window: Option<u32>,
         destinations: &[Pubkey],
     ) -> MarginfiResult<BorrowOrder> {
         place_with(
-            &BorrowOrderTerms {
-                window_seconds: window,
-                ..terms(amount, open, close)
-            },
+            &terms(amount, open, close),
             destinations,
             None,
             (destinations.len() > 1).then_some(REBALANCE_ORDER),
@@ -1089,23 +869,21 @@ mod tests {
     }
 
     fn order(open_bps: u32) -> BorrowOrder {
-        place(1_000, milli(open_bps), None, None, &[Pubkey::new_unique()]).unwrap()
+        place(1_000, milli(open_bps), None, &[Pubkey::new_unique()]).unwrap()
     }
 
     #[test]
     fn a_repayment_reduces_the_principal_by_the_share_of_the_debt_it_retired() {
         let mut o = order(500);
         // Shares are booked at an index of 1.25, so 1,000 tokens are 800 shares.
-        o.record_fill(1_000, I80F48::from_num(800), DST, 10)
-            .unwrap();
+        o.record_fill(1_000, I80F48::from_num(800), DST).unwrap();
         // 320 of 800 shares is 40% of the debt, interest included, so 40% of the principal.
-        o.record_repay(I80F48::from_num(320), I80F48::from_num(800), 20)
+        o.record_repay(I80F48::from_num(320), I80F48::from_num(800))
             .unwrap();
         assert_eq!(o.filled, 600);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::from_num(480));
-        assert_eq!(o.last_exec_timestamp, 20);
         // A repayment of everything held clears both, however interest inflated it.
-        o.record_repay(I80F48::from_num(481), I80F48::from_num(480), 30)
+        o.record_repay(I80F48::from_num(481), I80F48::from_num(480))
             .unwrap();
         assert_eq!(o.filled, 0);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::ZERO);
@@ -1116,15 +894,14 @@ mod tests {
     #[test]
     fn a_repayment_after_a_hand_repayment_counts_from_what_the_account_still_owes() {
         let mut o = order(500);
-        o.record_fill(1_000, I80F48::from_num(1_000), DST, 10)
-            .unwrap();
+        o.record_fill(1_000, I80F48::from_num(1_000), DST).unwrap();
         // Half of the 600 the account still owes: the principal follows the same ratio.
-        o.record_repay(I80F48::from_num(300), I80F48::from_num(600), 20)
+        o.record_repay(I80F48::from_num(300), I80F48::from_num(600))
             .unwrap();
         assert_eq!(o.filled, 300);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::from_num(300));
         // The rest of it: the order is empty even though it never saw the hand repayment.
-        o.record_repay(I80F48::from_num(300), I80F48::from_num(300), 30)
+        o.record_repay(I80F48::from_num(300), I80F48::from_num(300))
             .unwrap();
         assert_eq!(o.filled, 0);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::ZERO);
@@ -1133,20 +910,18 @@ mod tests {
     /// `filled` times the shares left passes I80F48 from about 7.8e11 of each, which is 780 SOL.
     #[test]
     fn a_partial_repayment_of_a_large_order_keeps_its_books() {
-        let large = |amount: u64| place(amount, milli(500), None, None, &[DST]).unwrap();
+        let large = |amount: u64| place(amount, milli(500), None, &[DST]).unwrap();
         // 1,000 SOL in lamports, 30% of it repaid.
         let mut o = large(1_000_000_000_000);
         o.record_fill(
             1_000_000_000_000,
             I80F48::from_num(1_000_000_000_000u64),
             DST,
-            10,
         )
         .unwrap();
         o.record_repay(
             I80F48::from_num(300_000_000_000u64),
             I80F48::from_num(1_000_000_000_000u64),
-            20,
         )
         .unwrap();
         assert_eq!(o.filled, 700_000_000_000);
@@ -1158,8 +933,8 @@ mod tests {
         // The largest order there can be, half of it repaid.
         let mut o = large(u64::MAX);
         let all = I80F48::from_num(u64::MAX);
-        o.record_fill(u64::MAX, all, DST, 10).unwrap();
-        o.record_repay(all / 2, all, 20).unwrap();
+        o.record_fill(u64::MAX, all, DST).unwrap();
+        o.record_repay(all / 2, all).unwrap();
         assert_eq!(o.filled, 1 << 63);
         assert_eq!(I80F48::from(o.liability_shares), all / 2);
     }
@@ -1169,43 +944,31 @@ mod tests {
         let mut o = order(500);
         assert_eq!(o.remaining(), 1_000);
 
-        o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
+        o.record_fill(400, I80F48::from_num(400), DST).unwrap();
         assert_eq!(o.filled, 400);
         assert_eq!(o.remaining(), 600);
-        assert_eq!(o.last_exec_timestamp, 10);
 
-        assert!(o.record_fill(601, I80F48::ONE, DST, 20).is_err());
-        assert!(o.record_fill(0, I80F48::ZERO, DST, 20).is_err());
-        o.record_fill(600, I80F48::from_num(600), DST, 20).unwrap();
+        assert!(o.record_fill(601, I80F48::ONE, DST).is_err());
+        assert!(o.record_fill(0, I80F48::ZERO, DST).is_err());
+        o.record_fill(600, I80F48::from_num(600), DST).unwrap();
         assert_eq!(o.remaining(), 0);
         assert_eq!(I80F48::from(o.liability_shares), I80F48::from_num(1_000));
     }
 
     #[test]
-    fn initialize_defaults_the_policy_and_rejects_it_out_of_range() {
+    fn initialize_sets_the_terms_and_rejects_them_out_of_range() {
         let to_bank = [DST];
-        let o = place(1_000, milli(500), None, None, &to_bank).unwrap();
-        assert_eq!(o.window_seconds, INTEREST_DEFAULT_WINDOW_SECONDS);
-        assert_eq!(o.cooldown_seconds, 0);
+        let o = place(1_000, milli(500), None, &to_bank).unwrap();
         assert!(o.to_bank() && !o.to_wallet() && !o.has_deposit_bank());
         assert_eq!(o.destinations(), to_bank);
 
-        assert!(place(0, milli(500), None, None, &to_bank).is_err());
-        assert!(place(1_000, 0, None, None, &to_bank).is_err());
-        assert!(place(1_000, milli(500), None, Some(WINDOW - 1), &to_bank).is_err());
-        assert!(place(
-            1_000,
-            milli(500),
-            None,
-            Some(INTEREST_MAX_WINDOW_SECONDS + 1),
-            &to_bank
-        )
-        .is_err());
+        assert!(place(0, milli(500), None, &to_bank).is_err());
+        assert!(place(1_000, 0, None, &to_bank).is_err());
         // A close level must sit above the open level and needs a destination to repay from.
-        assert!(place(1_000, milli(500), Some(milli(500)), None, &to_bank).is_err());
-        assert!(place(1_000, milli(500), Some(milli(1_500)), None, &to_bank).is_ok());
-        assert!(place(1_000, milli(500), Some(milli(1_500)), None, &[]).is_err());
-        let wallet = place(1_000, milli(500), None, None, &[]).unwrap();
+        assert!(place(1_000, milli(500), Some(milli(500)), &to_bank).is_err());
+        assert!(place(1_000, milli(500), Some(milli(1_500)), &to_bank).is_ok());
+        assert!(place(1_000, milli(500), Some(milli(1_500)), &[]).is_err());
+        let wallet = place(1_000, milli(500), None, &[]).unwrap();
         assert!(wallet.to_wallet() && !wallet.to_bank());
     }
 
@@ -1236,11 +999,11 @@ mod tests {
 
         // Each fill sets the amount to what the order then holds, and a repayment leaves it, so
         // closes are measured against what the order held after its last fill.
-        o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
-        o.record_repay(I80F48::from_num(100), I80F48::from_num(400), 20)
+        o.record_fill(400, I80F48::from_num(400), DST).unwrap();
+        o.record_repay(I80F48::from_num(100), I80F48::from_num(400))
             .unwrap();
-        assert_eq!((o.amount, o.filled, o.granule()), (400, 300, 4));
-        o.record_fill(250, I80F48::from_num(250), DST, 30).unwrap();
+        assert_eq!((o.amount, o.filled), (400, 300));
+        o.record_fill(250, I80F48::from_num(250), DST).unwrap();
         assert_eq!((o.amount, o.filled, o.remaining()), (550, 550, 0));
 
         // Turned off, the order keeps its amount, or takes the one given.
@@ -1267,6 +1030,26 @@ mod tests {
         assert!(wallet.to_wallet() && wallet.fills_to_health());
         wallet.apply(&to_health(700, Some(false)));
         assert!(wallet.to_wallet() && !wallet.fills_to_health());
+    }
+
+    /// Opens in parts add up to one tip. A fixed order measures each against its amount, and one
+    /// that fills to health against what it holds with the open plus the room its health leaves.
+    #[test]
+    fn opens_split_in_parts_add_up_to_one_tip() {
+        let tips = |mut o: BorrowOrder| {
+            o.keeper_tip = 1_000_000;
+            let mut paid = Vec::new();
+            // Each part, and the room it leaves where the account's health admits 800.
+            for (part, room) in [(100u64, 700u64), (100, 600), (200, 400), (400, 0)] {
+                paid.push(o.tip_for(part, o.open_total(part, room), u64::MAX));
+                o.record_fill(part, I80F48::from_num(part), DST).unwrap();
+            }
+            paid
+        };
+        let fixed = place_with(&to_health(800, None), &[DST], None, None).unwrap();
+        assert_eq!(tips(fixed), [125_000, 125_000, 250_000, 500_000]);
+        let filling = place_with(&to_health(0, Some(true)), &[DST], None, None).unwrap();
+        assert_eq!(tips(filling), [125_000, 125_000, 250_000, 500_000]);
     }
 
     #[test]
@@ -1300,15 +1083,15 @@ mod tests {
             .map(|n| Pubkey::new_from_array([n; 32]))
             .collect();
         let full = &keys[..MAX_BORROW_ORDER_DESTINATIONS];
-        let o = place(1_000, milli(500), None, None, full).unwrap();
+        let o = place(1_000, milli(500), None, full).unwrap();
         assert_eq!(o.destinations(), full);
         // One more than the list holds, the same bank twice, and the default key.
-        assert!(place(1_000, milli(500), None, None, &keys).is_err());
-        assert!(place(1_000, milli(500), None, None, &[keys[0], keys[1], keys[0]]).is_err());
-        assert!(place(1_000, milli(500), None, None, &[Pubkey::default()]).is_err());
+        assert!(place(1_000, milli(500), None, &keys).is_err());
+        assert!(place(1_000, milli(500), None, &[keys[0], keys[1], keys[0]]).is_err());
+        assert!(place(1_000, milli(500), None, &[Pubkey::default()]).is_err());
 
         // Depositing into the borrow bank itself would net the position out.
-        assert!(place(1_000, milli(500), None, None, &[keys[0], BANK]).is_err());
+        assert!(place(1_000, milli(500), None, &[keys[0], BANK]).is_err());
     }
 
     fn place_kind(
@@ -1450,8 +1233,7 @@ mod tests {
         // With no deposit held there is nothing to follow.
         assert!(o.follow_deposit(keys[1]).is_err());
 
-        o.record_fill(400, I80F48::from_num(400), keys[0], 10)
-            .unwrap();
+        o.record_fill(400, I80F48::from_num(400), keys[0]).unwrap();
         assert!(o.follow_deposit(keys[2]).is_err());
         assert_eq!(o.deposit_bank, keys[0]);
         o.follow_deposit(keys[1]).unwrap();
@@ -1462,8 +1244,7 @@ mod tests {
     fn the_listed_banks_are_replaced_whole_around_the_deposit() {
         let keys: Vec<Pubkey> = (1..=9u8).map(|n| Pubkey::new_from_array([n; 32])).collect();
         let mut o = place_kind(&keys[..3], Some(REBALANCE_ORDER)).unwrap();
-        o.record_fill(400, I80F48::from_num(400), keys[1], 10)
-            .unwrap();
+        o.record_fill(400, I80F48::from_num(400), keys[1]).unwrap();
 
         // The bank holding the deposit stays listed. A refused list changes nothing.
         assert!(o.set_destinations(&[keys[0], keys[2]]).is_err());
@@ -1495,7 +1276,7 @@ mod tests {
         assert!(single.validate().is_err());
         single.set_destinations(&keys[1..2]).unwrap();
         single
-            .record_fill(400, I80F48::from_num(400), keys[1], 10)
+            .record_fill(400, I80F48::from_num(400), keys[1])
             .unwrap();
         assert!(single.set_destinations(&keys[..1]).is_err());
     }
@@ -1504,13 +1285,13 @@ mod tests {
     fn an_order_needs_one_trigger_and_either_side_alone_is_enough() {
         let one_bank = [DST];
         let (open, close) = (milli(500), Some(milli(1_200)));
-        let open_only = place(1_000, open, None, None, &one_bank).unwrap();
+        let open_only = place(1_000, open, None, &one_bank).unwrap();
         assert!(open_only.has_open_side() && !open_only.has_close_side());
-        let close_only = place(1_000, 0, close, None, &one_bank).unwrap();
+        let close_only = place(1_000, 0, close, &one_bank).unwrap();
         assert!(!close_only.has_open_side() && close_only.has_close_side());
-        let both = place(1_000, open, close, None, &one_bank).unwrap();
+        let both = place(1_000, open, close, &one_bank).unwrap();
         assert!(both.has_open_side() && both.has_close_side());
-        assert!(place(1_000, 0, None, None, &one_bank).is_err());
+        assert!(place(1_000, 0, None, &one_bank).is_err());
 
         // A close spread alone is a close side, and an open spread alone an open side.
         let on_spreads = |open_spread, close_spread| {
@@ -1598,7 +1379,10 @@ mod tests {
         bank.liability_share_value = (I80F48::ONE + I80F48::from_num(1) / 3).into();
         let shares = I80F48::from_num(1_000_000) + I80F48::DELTA;
         let owed = bank.get_liability_amount(shares).unwrap();
-        assert!(bank.get_liability_shares(owed).unwrap() < shares);
+        assert_eq!(
+            bank.get_liability_shares(owed).unwrap(),
+            shares - I80F48::DELTA
+        );
 
         let mut o = wallet_close_only(u64::MAX).unwrap();
         o.adopt_borrow(&account_with(shares, &[COLLATERAL], I80F48::ONE), &bank)
@@ -1644,7 +1428,6 @@ mod tests {
         assert_eq!((o.amount, o.filled), (1_000, 1_000));
         assert_eq!(I80F48::from(o.liability_shares), shares);
         assert_eq!(o.remaining(), 0);
-        assert_eq!(o.last_exec_timestamp, 0);
 
         // No more than the amount asked for: 400 tokens are 320 shares.
         let mut o = close_only(400);
@@ -1683,9 +1466,8 @@ mod tests {
     fn an_order_that_takes_over_a_borrow_takes_the_listed_bank_holding_a_deposit() {
         let (bank, shares) = (indexed_bank(), I80F48::from_num(800));
         let other = Pubkey::new_from_array([8; 32]);
-        let close_only = |destinations: &[Pubkey]| {
-            place(u64::MAX, 0, Some(milli(1_200)), None, destinations).unwrap()
-        };
+        let close_only =
+            |destinations: &[Pubkey]| place(u64::MAX, 0, Some(milli(1_200)), destinations).unwrap();
 
         let mut single = close_only(&[DST]);
         single
@@ -1722,8 +1504,7 @@ mod tests {
         // Nothing borrowed yet, whatever the account owes by hand.
         assert!(!o.holds_borrow(&owing(I80F48::from_num(500))));
 
-        o.record_fill(1_000, I80F48::from_num(800), DST, 10)
-            .unwrap();
+        o.record_fill(1_000, I80F48::from_num(800), DST).unwrap();
         assert!(o.holds_borrow(&owing(I80F48::from_num(800))));
         assert!(o.holds_borrow(&owing(EMPTY_BALANCE_THRESHOLD)));
         // The user repaid it by hand down to dust: the order holds nothing a close could repay.
@@ -1736,8 +1517,8 @@ mod tests {
     fn an_order_forgets_a_destination_the_account_holds_nothing_in() {
         let other = Pubkey::new_from_array([8; 32]);
         let filled = || {
-            let mut o = place(1_000, milli(500), None, None, &[DST, other]).unwrap();
-            o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
+            let mut o = place(1_000, milli(500), None, &[DST, other]).unwrap();
+            o.record_fill(400, I80F48::from_num(400), DST).unwrap();
             o
         };
         let holding = |bank: Pubkey, shares: I80F48| {
@@ -1768,19 +1549,19 @@ mod tests {
     #[test]
     fn a_fill_joins_the_deposit_and_a_close_of_everything_frees_the_first_listed_bank() {
         let other = Pubkey::new_from_array([8; 32]);
-        let mut o = place(1_000, milli(500), None, None, &[DST, other]).unwrap();
+        let mut o = place(1_000, milli(500), None, &[DST, other]).unwrap();
         assert!(o.may_deposit_into(&DST) && !o.may_deposit_into(&other));
-        o.record_fill(400, I80F48::from_num(400), DST, 10).unwrap();
+        o.record_fill(400, I80F48::from_num(400), DST).unwrap();
         // A rebalance moves the deposit, and a fill joins it where it sits.
         o.follow_deposit(other).unwrap();
         assert_eq!(o.deposit_bank, other);
         assert!(o.may_deposit_into(&other) && !o.may_deposit_into(&DST));
 
         // A partial repayment leaves the deposit bank in place.
-        o.record_repay(I80F48::from_num(100), I80F48::from_num(400), 20)
+        o.record_repay(I80F48::from_num(100), I80F48::from_num(400))
             .unwrap();
         assert_eq!(o.deposit_bank, other);
-        o.record_repay(I80F48::from_num(300), I80F48::from_num(300), 30)
+        o.record_repay(I80F48::from_num(300), I80F48::from_num(300))
             .unwrap();
         assert_eq!(o.deposit_bank, Pubkey::default());
         assert!(o.may_deposit_into(&DST) && !o.may_deposit_into(&other));

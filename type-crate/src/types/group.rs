@@ -13,6 +13,9 @@ use super::{
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
 
+/// Most keepers a group whitelists.
+pub const MAX_GROUP_KEEPERS: usize = 16;
+
 assert_struct_size!(MarginfiGroup, 9248);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -117,7 +120,10 @@ pub struct MarginfiGroup {
     /// This is the first 32 bytes of post-v1 reserved space; renaming the field does not alter
     /// any serialized account bytes.
     pub governance_admin: Pubkey,
-    pub _padding_2: [[u64; 32]; 31],
+    /// The keys that may run the keeper instructions of borrow orders, rebalance orders and
+    /// interest triggers. An unused slot holds the default key.
+    pub keepers: [Pubkey; MAX_GROUP_KEEPERS],
+    pub _padding_2: [[u64; 32]; 29],
     pub _padding_3: [u64; 28],
 }
 
@@ -130,6 +136,11 @@ impl MarginfiGroup {
 
     pub fn program_fees_enabled(&self) -> bool {
         (self.group_flags & PROGRAM_FEES_ENABLED) != 0
+    }
+
+    /// Whether `key` is one of the group's whitelisted keepers.
+    pub fn is_keeper(&self, key: &Pubkey) -> bool {
+        *key != Pubkey::default() && self.keepers.contains(key)
     }
 }
 

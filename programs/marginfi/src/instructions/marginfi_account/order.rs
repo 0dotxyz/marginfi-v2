@@ -13,19 +13,15 @@ use crate::state::marginfi_account::{
     is_signer_authorized, run_cb_price_gate,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
-use crate::state::rate::{
-    debt_index_of, realized_borrow_apr, realized_supply_apr, venue_multiplier, yield_index_of,
-};
-use crate::utils::{is_integration_asset_tag, oracle_accounts_for_bank};
+use crate::state::rebalance::parse_rebalance_banks;
 use crate::{
     check,
     constants::PROGRAM_VERSION,
     prelude::*,
     state::{
-        bank::BankImpl,
         marginfi_account::{LendingAccountImpl, MarginfiAccountImpl},
         marginfi_group::MarginfiGroupImpl,
-        order::{is_order_balance, ExecuteOrderRecordImpl, OrderImpl},
+        order::{is_order_balance, read_order_rates, ExecuteOrderRecordImpl, OrderImpl},
     },
 };
 use anchor_lang::prelude::*;
@@ -36,7 +32,7 @@ use marginfi_type_crate::{
         ix_discriminators, EXECUTE_ORDER_SEED, FEE_STATE_SEED, ORDER_ACTIVE_TAGS, ORDER_SEED,
     },
     types::{
-        BalanceSide, Bank, ExecuteOrderRecord, FeeState, HealthCache, HealthPriceMode,
+        BalanceSide, ExecuteOrderRecord, FeeState, HealthCache, HealthPriceMode,
         InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order, OrderTagType, OrderTrigger,
         OrderTriggerType, RequirementType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_ORDER_EXECUTION,
         ACCOUNT_IN_REBALANCE, ORDER_BLOCKING_FLAGS,
@@ -51,8 +47,8 @@ pub fn place_order(
     init_order(ctx, bank_keys, trigger, None)
 }
 
-/// [`place_order`] with a carry-exit policy. The rates are measured from the two balances' banks,
-/// so the order needs no accounts beyond [`PlaceOrder`] and is live from placement.
+/// [`place_order`] with a carry-exit policy. It takes the accounts of [`PlaceOrder`], and its
+/// rates are read from the two balances' banks at execution.
 pub fn place_interest_order(
     ctx: Context<PlaceOrder>,
     bank_keys: Vec<Pubkey>,
@@ -147,7 +143,6 @@ fn init_order(
         stop_loss: order.stop_loss,
         take_profit: order.take_profit,
         tags,
-        interest_window_seconds: order.interest_window_seconds,
         interest_exit_budget_seconds: order.interest_exit_budget_seconds,
         interest_min_negative_apr: order.interest_min_negative_apr,
     });
@@ -269,92 +264,6 @@ pub fn set_keeper_close_flags(
     Ok(())
 }
 
-/// The rates an interest order's two balances realized, read once their banks are accrued.
-struct OrderRates {
-    supply_apr: I80F48,
-    borrow_apr: I80F48,
-    premium_apr: I80F48,
-}
-
-/// Accrue the order's two banks and read the rate each realized over `window`. `remaining_ais` is
-/// laid out as the health check expects.
-fn read_order_rates<'info>(
-    marginfi_account: &MarginfiAccount,
-    remaining_ais: &'info [AccountInfo<'info>],
-    order_tags: &[u16; ORDER_ACTIVE_TAGS],
-    group: &MarginfiGroup,
-    clock: &Clock,
-    window: u32,
-) -> MarginfiResult<OrderRates> {
-    let mut supply_apr: Option<I80F48> = None;
-    let mut borrow_apr: Option<I80F48> = None;
-    let mut premium_apr = I80F48::ZERO;
-
-    for balance in marginfi_account
-        .lending_account
-        .balances
-        .iter()
-        .filter(|b| b.is_active() && order_tags.contains(&b.tag))
-    {
-        let bank_ai = remaining_ais
-            .iter()
-            .find(|ai| *ai.key == balance.bank_pk)
-            .ok_or(MarginfiError::InvalidBankAccount)?;
-        check!(
-            bank_ai.is_writable,
-            MarginfiError::OrderInterestBankNotWritable
-        );
-        let side = balance
-            .get_side()
-            .ok_or_else(|| error!(MarginfiError::IllegalBalanceState))?;
-        let bank_al = AccountLoader::<Bank>::try_from(bank_ai)?;
-
-        {
-            let mut bank = bank_al.load_mut()?;
-            if !is_integration_asset_tag(bank.config.asset_tag) {
-                bank.accrue_interest(
-                    clock.unix_timestamp,
-                    group,
-                    #[cfg(not(feature = "client"))]
-                    *bank_ai.key,
-                )?;
-                bank.update_bank_cache(group)?;
-            }
-        }
-
-        let bank = bank_al.load()?;
-        let oracle_ais = oracle_accounts_for_bank(&balance.bank_pk, &bank, remaining_ais)?;
-        let multiplier = venue_multiplier(&bank, oracle_ais, clock)?;
-        match side {
-            BalanceSide::Assets => {
-                supply_apr = Some(realized_supply_apr(
-                    &bank,
-                    window,
-                    yield_index_of(&bank, multiplier)?,
-                    clock.unix_timestamp,
-                )?);
-            }
-            BalanceSide::Liabilities => {
-                borrow_apr = Some(realized_borrow_apr(
-                    &bank,
-                    window,
-                    debt_index_of(&bank, multiplier)?,
-                    clock.unix_timestamp,
-                )?);
-                premium_apr = balance
-                    .premium_apr(bank_ai.key, &bank)
-                    .ok_or(MarginfiError::InvalidBankAccount)?;
-            }
-        }
-    }
-
-    Ok(OrderRates {
-        supply_apr: supply_apr.ok_or(MarginfiError::LendingAccountBalanceNotFound)?,
-        borrow_apr: borrow_apr.ok_or(MarginfiError::LendingAccountBalanceNotFound)?,
-        premium_apr,
-    })
-}
-
 pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>) -> MarginfiResult {
     let StartExecuteOrder {
         marginfi_account: marginfi_account_loader,
@@ -372,35 +281,51 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
 
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
 
-    // Both banks are accrued first, so the equity below and the rates share one accrued state. A
-    // rates error surfaces only if the price condition does not carry the execution.
-    let (rates, rates_error) = if order.interest_trigger_enabled() {
-        let group = ctx.accounts.group.load()?;
-        match read_order_rates(
-            &marginfi_account,
+    // An order with an interest trigger leads its accounts with the asset balance's bank, priced
+    // with its rewards. The health observation set follows.
+    let (asset_block, health_ais) = if order.interest_trigger_enabled() {
+        let (mut priced, health_ais) = parse_rebalance_banks(
             ctx.remaining_accounts,
-            &order.tags,
-            &group,
-            &clock,
-            order.interest_window_seconds,
-        ) {
-            Ok(rates) => (Some(rates), None),
-            Err(err) => (None, Some(err)),
-        }
+            &ctx.accounts.group.key(),
+            1,
+            true,
+            false,
+        )?;
+        (priced.pop(), health_ais)
     } else {
-        (None, None)
+        (None, ctx.remaining_accounts)
+    };
+
+    // The rates are read for a whitelisted keeper alone, with both banks accrued first. An error
+    // here surfaces only if the price condition does not carry the execution.
+    let (rates, rates_error) = match &asset_block {
+        Some(asset_block) => {
+            let rates = if ctx.accounts.group.load()?.is_keeper(executor.key) {
+                read_order_rates(
+                    &marginfi_account,
+                    asset_block,
+                    health_ais,
+                    &order.tags,
+                    &ctx.accounts.group,
+                    &clock,
+                )
+            } else {
+                err!(MarginfiError::KeeperNotWhitelisted)
+            };
+            match rates {
+                Ok(rates) => (Some(rates), None),
+                Err(err) => (None, Some(err)),
+            }
+        }
+        None => (None, None),
     };
 
     // Gate at start: the order can close a tagged balance before the end gate runs, so a bank
     // whose breaching price sets the trigger must be caught here while it's still active.
-    run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+    run_cb_price_gate(&marginfi_account, health_ais)?;
 
     let (order_assets_in_equity, order_liabs_in_equity, order_asset_count, order_liab_count) =
-        get_tagged_account_health_components(
-            &marginfi_account,
-            ctx.remaining_accounts,
-            &order.tags,
-        )?;
+        get_tagged_account_health_components(&marginfi_account, health_ais, &order.tags, &clock)?;
 
     check!(
         order_asset_count + order_liab_count == ORDER_ACTIVE_TAGS,
@@ -430,17 +355,19 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
 
     let (interest_met, interest_carry) = match rates {
         Some(rates) => {
-            let carry = order.realized_carry(
-                rates.supply_apr,
-                rates.borrow_apr,
-                order_assets_in_equity,
-                order_liabs_in_equity,
-                rates.premium_apr,
-            )?;
-            (
-                order.interest_condition_met(carry, order_assets_in_equity)?,
-                carry,
-            )
+            let carry = order
+                .net_carry(
+                    rates.supply_apr,
+                    rates.borrow_apr,
+                    order_assets_in_equity,
+                    order_liabs_in_equity,
+                    rates.premium_apr,
+                )
+                .ok_or_else(math_error!())?;
+            let met = order
+                .interest_condition_met(carry, order_assets_in_equity)
+                .ok_or_else(math_error!())?;
+            (met, carry)
         }
         None => (false, I80F48::ZERO),
     };
@@ -511,8 +438,9 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     let execute_record = execute_record_loader.load()?;
     let fee_state = fee_state_loader.load()?;
 
+    let clock = Clock::get()?;
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = Clock::get()?.unix_timestamp;
+    health_cache.timestamp = clock.unix_timestamp;
     let group = ctx.accounts.group.load()?;
     let mut premium_scratch = PremiumScratch::default();
     let (
@@ -542,6 +470,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 &marginfi_account,
                 ctx.remaining_accounts,
                 &order.tags,
+                &clock,
             )?,
             is_healthy,
         )
@@ -611,15 +540,18 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
             net >= sl.checked_mul(slippage_frac).ok_or_else(math_error!())?
         };
 
-    // The user's slippage ceiling binds on top, so the budget never widens the exit past it.
+    // The user's slippage ceiling binds on top of the budget.
     let (interest_ok, over_carry_budget) = if execute_record.met_interest() {
         let carry: I80F48 = execute_record.interest_carry.into();
         let realized_cost = start_health.checked_sub(net).ok_or_else(math_error!())?;
-        let ceiling = start_health
+        let allowed_net = start_health
             .checked_mul(slippage_frac)
             .ok_or_else(math_error!())?;
-        let within_budget = realized_cost <= order.interest_allowed_cost(carry)?;
-        (within_budget && net >= ceiling, !within_budget)
+        let allowed_cost = order
+            .interest_allowed_cost(carry)
+            .ok_or_else(math_error!())?;
+        let within_budget = realized_cost <= allowed_cost;
+        (within_budget && net >= allowed_net, !within_budget)
     } else {
         (false, false)
     };

@@ -875,7 +875,6 @@ export type OrderTriggerArgs =
     };
 
 export type InterestTriggerArgs = {
-  windowSeconds: number | null;
   exitBudgetSeconds: number | null;
   minNegativeApr: number | null;
 };
@@ -967,10 +966,8 @@ export type BorrowOrderPlacementArgs = {
   amount: BN;
   /** Omit for an order that never borrows and only closes the borrow it takes over. */
   openBelowApr?: number | null;
-  /** Repay once the realized rate rises over this. Omit to leave the borrow open. */
+  /** Repay once the rate rises over this. Omit to leave the borrow open. */
   closeAboveApr?: number | null;
-  cooldownSeconds?: number | null;
-  windowSeconds?: number | null;
   /** Lamports paid to the keeper from the account's fee pool per open and per close. */
   keeperTip?: BN | null;
   /**
@@ -1029,8 +1026,6 @@ export const placeWalletBorrowOrderIx = async (
       args.amount,
       args.openBelowApr ?? null,
       args.closeAboveApr ?? null,
-      args.cooldownSeconds ?? null,
-      args.windowSeconds ?? null,
       args.keeperTip ?? null,
       args.maxSlippage ?? null,
       args.fillToHealth ?? null,
@@ -1066,8 +1061,6 @@ export const placeBorrowOrderIx = async (
       args.amount,
       args.openBelowApr ?? null,
       args.closeAboveApr ?? null,
-      args.cooldownSeconds ?? null,
-      args.windowSeconds ?? null,
       args.keeperTip ?? null,
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
@@ -1107,8 +1100,6 @@ export const placeReverseBorrowOrderIx = async (
       args.amount,
       args.openBelowApr ?? null,
       args.closeAboveApr ?? null,
-      args.cooldownSeconds ?? null,
-      args.windowSeconds ?? null,
       args.keeperTip ?? null,
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
@@ -1142,8 +1133,6 @@ export type UpdateBorrowOrderArgs = {
   /** Zero removes a level or a spread. */
   openBelowApr?: number | null;
   closeAboveApr?: number | null;
-  cooldownSeconds?: number | null;
-  windowSeconds?: number | null;
   keeperTip?: BN | null;
   openAboveSpread?: number | null;
   closeBelowSpread?: number | null;
@@ -1161,8 +1150,6 @@ export const updateBorrowOrderIx = (
       args.amount ?? null,
       args.openBelowApr ?? null,
       args.closeAboveApr ?? null,
-      args.cooldownSeconds ?? null,
-      args.windowSeconds ?? null,
       args.keeperTip ?? null,
       args.openAboveSpread ?? null,
       args.closeBelowSpread ?? null,
@@ -1433,10 +1420,14 @@ export type StartExecuteOrderArgs = {
   feePayer: PublicKey;
   executor: PublicKey;
   order: PublicKey;
+  /**
+   * The account's health accounts. For an order with an interest trigger, the bank of its lending
+   * position and that bank's pricing accounts lead them.
+   */
   remaining: PublicKey[];
   /**
    * The order's two banks, if it carries an interest trigger, which accrues them before reading
-   * their share indices. Only those banks need the write lock, and only on `start`.
+   * their rates. Only those banks need the write lock, and only on `start`.
    */
   bankWritable?: PublicKey[];
 };

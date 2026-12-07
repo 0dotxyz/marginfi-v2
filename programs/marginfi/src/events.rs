@@ -150,6 +150,16 @@ pub struct LendingPoolGroupPremiumConfigureEvent {
 }
 
 #[event]
+pub struct LendingPoolGroupKeeperConfigureEvent {
+    pub header: GroupEventHeader,
+    pub keeper: Pubkey,
+    pub allowed: bool,
+    pub index: u8,
+    /// The key the slot held before the call. Default when it was empty.
+    pub old_keeper: Pubkey,
+}
+
+#[event]
 pub struct LendingPoolBankPremiumConfigureEvent {
     pub header: GroupEventHeader,
     pub bank: Pubkey,
@@ -322,7 +332,6 @@ pub struct MarginfiAccountPlaceOrderEvent {
     pub take_profit: WrappedI80F48,
     pub tags: [u16; ORDER_ACTIVE_TAGS],
     /// Zero when the order carries no interest trigger.
-    pub interest_window_seconds: u32,
     pub interest_exit_budget_seconds: u32,
     pub interest_min_negative_apr: u32,
 }
@@ -339,8 +348,6 @@ pub struct BorrowOrderPlacedEvent {
     pub close_above_apr: u32,
     pub open_above_spread: u32,
     pub close_below_spread: u32,
-    pub window_seconds: u32,
-    pub cooldown_seconds: u32,
     pub keeper_tip: u64,
     /// Empty when the funds go to the authority's wallet.
     pub destination_banks: Vec<Pubkey>,
@@ -364,8 +371,6 @@ impl BorrowOrderPlacedEvent {
             close_above_apr: order.close_above_apr,
             open_above_spread: order.open_above_spread,
             close_below_spread: order.close_below_spread,
-            window_seconds: order.window_seconds,
-            cooldown_seconds: order.cooldown_seconds,
             keeper_tip: order.keeper_tip,
             destination_banks: order.destinations().to_vec(),
             collateral_bank: order.collateral_bank,
@@ -384,8 +389,6 @@ pub struct BorrowOrderUpdatedEvent {
     pub close_above_apr: u32,
     pub open_above_spread: u32,
     pub close_below_spread: u32,
-    pub window_seconds: u32,
-    pub cooldown_seconds: u32,
     pub keeper_tip: u64,
     /// Empty when the funds go to the authority's wallet.
     pub destination_banks: Vec<Pubkey>,
@@ -407,8 +410,6 @@ impl BorrowOrderUpdatedEvent {
             close_above_apr: order.close_above_apr,
             open_above_spread: order.open_above_spread,
             close_below_spread: order.close_below_spread,
-            window_seconds: order.window_seconds,
-            cooldown_seconds: order.cooldown_seconds,
             keeper_tip: order.keeper_tip,
             destination_banks: order.destinations().to_vec(),
             collateral_bank: order.collateral_bank,
@@ -432,9 +433,8 @@ pub struct BorrowOrderFilledEvent {
     /// Still to borrow after this fill. Zero means the order is fully filled. For an order that
     /// fills to the account's health, the room its health left.
     pub remaining: u64,
-    /// The realized borrow APR that opened the fill, the spot rate the fill left behind, and the
-    /// variable-borrow premium APR the position pays on top of either.
-    pub realized_apr: WrappedI80F48,
+    /// The bank's borrow APR the fill left behind, and the variable-borrow premium APR the
+    /// position pays on top of it.
     pub spot_apr_after: WrappedI80F48,
     pub premium_apr: WrappedI80F48,
 }
@@ -452,9 +452,9 @@ pub struct BorrowOrderRepaidEvent {
     /// still holds after it.
     pub amount: u64,
     pub filled: u64,
-    /// The realized borrow APR that closed the position, and the variable-borrow premium APR the
+    /// The bank's borrow APR that closed the position, and the variable-borrow premium APR the
     /// debt paid on top of it.
-    pub realized_apr: WrappedI80F48,
+    pub spot_apr: WrappedI80F48,
     pub premium_apr: WrappedI80F48,
 }
 
@@ -578,19 +578,7 @@ pub struct RebalanceExecutedEvent {
     pub executor: Pubkey,
     pub bank_count: u8,
     pub value_moved: WrappedI80F48,
-    /// Lamports escrowed into the rebalance record, released later by `settle_rebalance_tip`.
-    pub tip_escrowed: u64,
-}
-
-#[event]
-pub struct RebalanceTipSettledEvent {
-    pub header: AccountEventHeader,
-    pub rebalance_order: Pubkey,
-    pub executor: Pubkey,
-    /// Whether every move's destination out-yielded its source over the settlement window.
-    pub realized: bool,
-    /// Lamports the executor received. Nonzero without `realized` when the escrow was forfeited
-    /// because the fee pool had been drained below its rent-exempt reserve.
+    /// Lamports paid to the executor from the account's fee pool.
     pub tip_paid: u64,
 }
 

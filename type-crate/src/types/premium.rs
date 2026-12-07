@@ -132,7 +132,8 @@ impl MarginfiGroup {
         if added_rate == 0 {
             return Some(true);
         }
-        // `excess` sums each leg's value times how far the added pair rate sits over the leg's own.
+        // `added_rate <= sum(value * rate) / sum(value)`, times `sum(value)` and moved left, is
+        // `excess = sum(value * (added_rate - rate)) <= 0`, with no division to round.
         let (mut excess, mut total_usd) = (I80F48::ZERO, I80F48::ZERO);
         for (usd_value, leg_tag) in collateral {
             if usd_value <= I80F48::ZERO {

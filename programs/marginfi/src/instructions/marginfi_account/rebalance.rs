@@ -4,40 +4,37 @@
 //! sandwich that reuses the existing per-venue withdraw/deposit instructions. The order is NOT
 //! consumed on execution; it persists until cancelled.
 //!
-//! On-chain guarantees: every referenced bank holds the order's mint and is in the allowed set; each
-//! move's destination, priced with every declared deposit into it counted, beats the move's source
-//! by `min_improvement` before the legs run and still does after they land, and has out-yielded it
-//! by `min_improvement` over the order's rate window (its cooldown, held between
-//! `INTEREST_MIN_WINDOW_SECONDS` and `INTEREST_MAX_WINDOW_SECONDS`), measured from the two banks'
-//! rate readings, which must reach back that far; no other referenced bank with deposit capacity,
-//! measured as the tighter of the bank's own limit and its venue's, would pay the move's tokens
-//! more, counting that bank's own declared inflow; a bank is either a source or a destination
-//! within one execution; an order-tagged balance moves whole, alone, into a bank the account holds
-//! nothing in, and its tag follows it, unless an interest trigger or borrow order tagged it, in
-//! which case it does not move; the total tokens moved are capped by the order's `amount`
-//! budget (uncapped when the order is unlimited); token principal is conserved per bank up to a
-//! small dust tolerance; every withdraw/deposit leg acts on the rebalanced account and one of the
-//! referenced banks; the non-referenced balance set is unchanged, neither altered nor added to;
-//! the account stays healthy at the maintenance requirement if it borrows; collateral moves only
-//! into a bank whose premium tag pays no more against the tag of each debt the account pays a
-//! premium on, and a bank whose tag pays more is not counted as a better venue; a move between a
-//! bank the premium counts as collateral and one it leaves out is held to a stricter rule: into
-//! the counted bank only if its tag pays nothing against those debts, out of it only if no tag
-//! pays more against them; and a per-order cooldown.
+//! On-chain guarantees: the executor is on the group's keeper whitelist; every referenced bank
+//! holds the order's mint and is in the allowed set; each move's destination, priced with every
+//! declared deposit into it counted, beats the move's source by `min_improvement` before the legs
+//! run and still does after they land; no other referenced bank with deposit capacity, measured as
+//! the tighter of the bank's own limit and its venue's, would pay the move's tokens more, counting
+//! that bank's own declared inflow; a bank is either a source or a destination within one
+//! execution; an order-tagged balance moves whole, alone, into a bank the account holds nothing
+//! in, and its tag follows it, unless an interest trigger or borrow order tagged it, in which case
+//! it does not move; the total tokens moved are capped by the order's `amount` budget (uncapped
+//! when the order is unlimited); token principal is conserved per bank up to a small dust
+//! tolerance; every withdraw/deposit leg acts on the rebalanced account and one of the referenced
+//! banks; the non-referenced balance set is unchanged, neither altered nor added to; the account
+//! stays healthy at the maintenance requirement if it borrows; collateral moves only into a bank
+//! whose premium tag pays no more against the tag of each debt the account pays a premium on, and
+//! a bank whose tag pays more is not counted as a better venue; a move between a bank the premium
+//! counts as collateral and one it leaves out is held to a stricter rule: into the counted bank
+//! only if its tag pays nothing against those debts, out of it only if no tag pays more against
+//! them; and a per-order cooldown.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
 //! remaining accounts, each block being the bank, then the venue accounts its rate needs, then its
-//! oracles. Every venue account is bound to the bank's own state. `settle_rebalance_tip` reads only
-//! yield indices and so omits the reward accounts.
+//! oracles. Every venue account is bound to the bank's own state.
 //!
-//! A tipped execution escrows the tip in the record until `settle_rebalance_tip`; an untipped one
-//! closes the record at `end_rebalance`. The record's lifetime is independent of the order's and
-//! the account's.
+//! `end_rebalance` pays the keeper's tip and closes the record `start_rebalance` created in the
+//! same transaction.
 //!
-//! Residual risk (accepted): the sandwich trusts any transfer hook on the listed order mint, and
-//! tip settlement compares venue yield indices from the move until settlement without tracking
-//! later position moves.
+//! Residual risk (accepted): the sandwich restricts in-transaction rate manipulation, trusting any
+//! transfer hook on the listed order mint. A whitelisted keeper can spike a destination's
+//! utilization-derived rate in a PRIOR transaction, pass both rate gates, and unwind afterwards,
+//! so the move itself can be induced and its tip earned.
 
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
@@ -46,7 +43,7 @@ use crate::{
     events::{
         AccountEventHeader, KeeperCloseRebalanceOrderEvent,
         MarginfiAccountCloseRebalanceOrderEvent, RebalanceExecutedEvent,
-        RebalanceFeePoolTopUpEvent, RebalanceFeePoolWithdrawEvent, RebalanceTipSettledEvent,
+        RebalanceFeePoolTopUpEvent, RebalanceFeePoolWithdrawEvent,
     },
     ix_utils::{
         get_discrim_hash, validate_not_cpi_by_stack_height, validate_rebalance_instructions,
@@ -64,12 +61,12 @@ use crate::{
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         rate::{
-            deposit_capacity_of, rate_at, rate_of, realized_supply_apr, to_native, underlying_of,
-            venue_multiplier, yield_index_of, NativeRateModel,
+            deposit_capacity_of, rate_at, rate_of, to_native, underlying_of, venue_multiplier,
+            NativeRateModel,
         },
         rebalance::{
             accrue_native_bank, emit_rebalance_order_updated, fee_pool_spendable,
-            init_rebalance_order, parse_rebalance_banks, pay_from_fee_pool, ParsedBank,
+            init_rebalance_order, parse_rebalance_banks, pay_from_fee_pool, premium_liability_tags,
             RebalanceOrderImpl, RebalanceRecordImpl,
         },
     },
@@ -84,8 +81,7 @@ use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
-        ASSET_TAG_SOLEND, PREMIUM_ACTIVE, REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED,
-        REBALANCE_RECORD_SEED,
+        ASSET_TAG_SOLEND, REBALANCE_FEE_POOL_SEED, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED,
     },
     types::{
         BalanceSide, Bank, BorrowOrder, HealthCache, MarginfiAccount, MarginfiGroup, OrderTagType,
@@ -449,37 +445,6 @@ pub struct WithdrawRebalanceFeePool<'info> {
     pub system_program: Program<'info, System>,
 }
 
-/// The premium tags of the banks the account owes with the premium on. Each owed bank is read from
-/// the referenced `banks` or from `owed_banks`, the accounts passed after them.
-fn premium_liability_tags<'info>(
-    account: &MarginfiAccount,
-    banks: &[ParsedBank<'info>],
-    owed_banks: &'info [AccountInfo<'info>],
-) -> MarginfiResult<Vec<u16>> {
-    let mut tags = Vec::new();
-    for balance in account.lending_account.balances.iter() {
-        if !balance.is_active() || !matches!(balance.get_side(), Some(BalanceSide::Liabilities)) {
-            continue;
-        }
-        let loader = match banks.iter().find(|b| b.key == balance.bank_pk) {
-            Some(parsed) => parsed.loader.clone(),
-            None => {
-                let bank_ai = owed_banks
-                    .iter()
-                    .find(|ai| *ai.key == balance.bank_pk)
-                    .ok_or_else(|| error!(MarginfiError::RebalanceLiabilityBankMissing))?;
-                AccountLoader::<Bank>::try_from(bank_ai)
-                    .map_err(|_| error!(MarginfiError::InvalidBankAccount))?
-            }
-        };
-        let bank = loader.load()?;
-        if bank.get_flag(PREMIUM_ACTIVE) && !tags.contains(&bank.premium_tag) {
-            tags.push(bank.premium_tag);
-        }
-    }
-    Ok(tags)
-}
-
 /// The highest bank index a keeper move list references, plus one.
 fn referenced_bank_count(moves: &[RebalanceMove]) -> usize {
     moves
@@ -529,8 +494,6 @@ pub fn start_rebalance<'info>(
         MarginfiError::RebalanceBankNotAllowed
     );
     let allowed = &order.allowed_banks[..bank_count];
-    let min_imp = I80F48::from(order.min_improvement);
-    let window = order.rate_window();
 
     let (banks, owed_banks) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
 
@@ -549,10 +512,8 @@ pub fn start_rebalance<'info>(
     let mut ref_banks: Vec<RebalanceRefBank> = Vec::with_capacity(banks.len());
     // Native banks price from their own curve and totals, captured once here and reused below.
     let mut models: Vec<Option<NativeRateModel>> = Vec::with_capacity(banks.len());
-    // Realized supply APR over the window, measured only for the banks a move touches.
-    let mut realized = vec![I80F48::ZERO; banks.len()];
     let mut mix_tags: Vec<Option<u16>> = Vec::with_capacity(banks.len());
-    for (i, parsed) in banks.iter().enumerate() {
+    for parsed in banks.iter() {
         // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
         // membership here makes the parsed set the allowlist exactly.
         check!(
@@ -585,17 +546,6 @@ pub fn start_rebalance<'info>(
         };
         let multiplier = venue_multiplier(&bank, parsed.oracles, &clock)?;
         let pre = bank_underlying(&account, &parsed.key, &bank, multiplier)?;
-        if moves
-            .iter()
-            .any(|m| m.src_index as usize == i || m.dst_index as usize == i)
-        {
-            realized[i] = realized_supply_apr(
-                &bank,
-                window,
-                yield_index_of(&bank, multiplier)?,
-                clock.unix_timestamp,
-            )?;
-        }
         rates.push(rate);
         mix_tags.push(bank.premium_mix_tag());
         capacity.push(deposit_capacity_of(
@@ -735,18 +685,9 @@ pub fn start_rebalance<'info>(
         );
         // The destination must beat the source, as the source stands today, by the margin.
         check!(
-            landed[d]
-                > rates[m.src_index as usize]
-                    .checked_add(min_imp)
-                    .ok_or_else(math_error!())?,
-            MarginfiError::RebalanceNotImproving
-        );
-        // The same margin on `realized`: each bank's APR since its reading at least a window old.
-        check!(
-            realized[d]
-                > realized[m.src_index as usize]
-                    .checked_add(min_imp)
-                    .ok_or_else(math_error!())?,
+            order
+                .improves(rates[m.src_index as usize], landed[d])
+                .ok_or_else(math_error!())?,
             MarginfiError::RebalanceNotImproving
         );
         // A tagged balance is priced as its whole pile, the destination's entire inflow.
@@ -840,6 +781,9 @@ pub struct StartRebalance<'info> {
     #[account(has_one = marginfi_account @ MarginfiError::Unauthorized)]
     pub rebalance_order: AccountLoader<'info, RebalanceOrder>,
     /// CHECK: the keeper; gains temporary withdraw/deposit authority for the sandwich.
+    #[account(
+        constraint = group.load()?.is_keeper(executor.key) @ MarginfiError::KeeperNotWhitelisted
+    )]
     pub executor: UncheckedAccount<'info>,
     #[account(
         init,
@@ -875,17 +819,9 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
 
-    let (ref_keys, order_amount, keeper_tip, settle_delay, min_imp) = {
+    let (ref_keys, order_amount) = {
         let record = ctx.accounts.rebalance_record.load()?;
         let order = ctx.accounts.rebalance_order.load()?;
-        // A record is finalized (move_timestamp set) exactly once. Exactly one start runs per
-        // transaction and any record from a prior transaction is already finalized or closed, so this
-        // forces `end` to finalize only the fresh record its paired `start` just created, binding the
-        // sandwich and blocking a start(order_A) + end(order_B) tip re-escrow.
-        check!(
-            record.move_timestamp == 0,
-            MarginfiError::RebalanceMalformedSandwich
-        );
         check!(
             order.is_reverse() == ctx.accounts.borrow_order.is_some(),
             MarginfiError::RebalanceNotReverseDeposit
@@ -897,9 +833,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
                 .map(|r| r.bank)
                 .collect::<Vec<_>>(),
             order.amount,
-            order.keeper_tip,
-            order.settle_delay(),
-            I80F48::from(order.min_improvement),
         )
     };
 
@@ -913,16 +846,14 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
 
     let mut health_cache = HealthCache::zeroed();
     health_cache.timestamp = clock.unix_timestamp;
-    let (value_moved, tip_pending, move_yield_indices) = {
+    let (value_moved, tip_paid) = {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
 
         // Every referenced bank holds the order's mint, so one decimals value scales all of them.
         let mint_decimals = banks[0].loader.load()?.mint_decimals;
 
-        // Measure every referenced bank once: its post-move underlying-token amount (for
-        // reconciliation) and its yield index (recorded so settlement can measure realized yield).
+        // Measure every referenced bank's post-move underlying-token amount, for reconciliation.
         let mut post_underlying: Vec<I80F48> = Vec::with_capacity(banks.len());
-        let mut yield_indices: Vec<I80F48> = Vec::with_capacity(banks.len());
         // Venues settle in whole accounting tokens, so the widest multiplier is the largest
         // rounding unit any leg can produce. Seeded at 1 so a native-only set keeps the raw bound.
         let mut max_multiplier = I80F48::ONE;
@@ -931,12 +862,12 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             let multiplier = venue_multiplier(&bank, parsed.oracles, &clock)?;
             max_multiplier = max_multiplier.max(multiplier);
             post_underlying.push(bank_underlying(&account, &parsed.key, &bank, multiplier)?);
-            yield_indices.push(yield_index_of(&bank, multiplier)?);
         }
 
         // Every move must not have inverted its rate advantage (the destination still beats the source
         // after the move's own market impact).
         let record = ctx.accounts.rebalance_record.load()?;
+        let order = ctx.accounts.rebalance_order.load()?;
         let mut post_rates = [None; MAX_REBALANCE_BANKS];
         for m in record.active_moves() {
             let d = m.dst_index as usize;
@@ -959,7 +890,9 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             };
             let pre_src = I80F48::from(record.pre_rate[m.src_index as usize]);
             check!(
-                post_rate > pre_src.checked_add(min_imp).ok_or_else(math_error!())?,
+                order
+                    .improves(pre_src, post_rate)
+                    .ok_or_else(math_error!())?,
                 MarginfiError::RebalanceOvershoot
             );
         }
@@ -1034,33 +967,12 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         let target_value = amount_budget
             .map(|cap| cap.min(total_ref_pre))
             .unwrap_or(total_ref_pre);
-        let tip_paid = if keeper_tip == 0 || target_value <= I80F48::ZERO {
-            0
-        } else {
-            let fraction = total_moved
-                .checked_div(target_value)
-                .ok_or_else(math_error!())?
-                .min(I80F48::from_num(1));
-            let owed = I80F48::from_num(keeper_tip)
-                .checked_mul(fraction)
-                .ok_or_else(math_error!())?;
-            owed.floor().to_num::<u64>().min(spendable)
-        };
-        (total_moved, tip_paid, yield_indices)
+        let tip_paid = order
+            .tip_for(total_moved, target_value, spendable)
+            .ok_or_else(math_error!())?;
+        (total_moved, tip_paid)
     };
 
-    // Record the move-time yield indices, the timestamp, and the tip. The tip is NOT paid here: it is
-    // escrowed into the record and released later by `settle_rebalance_tip` only if the destinations
-    // realized more yield than the sources over the settlement window.
-    {
-        let mut record = ctx.accounts.rebalance_record.load_mut()?;
-        for (i, idx) in move_yield_indices.iter().enumerate() {
-            record.move_yield_index[i] = (*idx).into();
-        }
-        record.move_timestamp = clock.unix_timestamp as u64;
-        record.pending_tip = tip_pending;
-        record.settle_delay = settle_delay;
-    }
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
         account.set_health_cache(health_cache);
@@ -1075,22 +987,14 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         order.last_exec_timestamp = clock.unix_timestamp as u64;
     }
 
-    // Escrow the tip out of the fee pool into the record so a later pool withdrawal can't strip the
-    // keeper's earned tip before settlement.
     pay_from_fee_pool(
         &ctx.accounts.fee_pool,
-        &ctx.accounts.rebalance_record.to_account_info(),
+        &ctx.accounts.executor.to_account_info(),
         &ctx.accounts.system_program,
         &ctx.accounts.marginfi_account.key(),
         ctx.bumps.fee_pool,
-        tip_pending,
+        tip_paid,
     )?;
-
-    if tip_pending == 0 {
-        ctx.accounts
-            .rebalance_record
-            .close(ctx.accounts.executor.to_account_info())?;
-    }
 
     let (authority, group) = {
         let account = ctx.accounts.marginfi_account.load()?;
@@ -1107,7 +1011,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         executor: ctx.accounts.executor.key(),
         bank_count: ref_keys.len() as u8,
         value_moved: value_moved.into(),
-        tip_escrowed: tip_pending,
+        tip_paid,
     });
     Ok(())
 }
@@ -1158,13 +1062,23 @@ pub struct EndRebalance<'info> {
         has_one = rebalance_order @ MarginfiError::RebalanceNotReverseDeposit,
     )]
     pub borrow_order: Option<AccountLoader<'info, BorrowOrder>>,
-    // Closed here only when nothing is escrowed; otherwise it holds the tip and the move-time yield
-    // indices until `settle_rebalance_tip`.
+    /// The record `start_rebalance` created in this transaction, under the sequence it consumed.
     #[account(
         mut,
         has_one = executor @ MarginfiError::Unauthorized,
         constraint = rebalance_record.load()?.order == rebalance_order.key()
             @ MarginfiError::Unauthorized,
+        seeds = [
+            REBALANCE_RECORD_SEED.as_bytes(),
+            marginfi_account.key().as_ref(),
+            &marginfi_account
+                .load()?
+                .rebalance_execution_seq
+                .saturating_sub(1)
+                .to_le_bytes(),
+        ],
+        bump,
+        close = executor,
     )]
     pub rebalance_record: AccountLoader<'info, RebalanceRecord>,
     #[account(mut)]
@@ -1183,176 +1097,5 @@ pub struct EndRebalance<'info> {
 impl<'info> Hashable for EndRebalance<'info> {
     fn get_hash() -> [u8; 8] {
         get_discrim_hash("global", "marginfi_account_end_rebalance")
-    }
-}
-
-/// (permissionless) Settle a rebalance's escrowed keeper tip after the settlement delay. Measures the
-/// realized supply yield each referenced bank earned since the move (current yield index vs the
-/// recorded move-time index) and pays the escrowed tip to the recorded executor only if every move's
-/// destination out-yielded its source; otherwise the tip is refunded to the fee pool, or forfeited to
-/// the executor when the pool was drained below its rent-exempt reserve. Either way the record is
-/// closed and its rent returns to the recorded executor, who fronted it at `start_rebalance`. Anyone
-/// may call it; both the tip and the rent always go to the recorded keeper, not the caller. It also
-/// runs after the marginfi account is closed, so a record can never be stranded.
-pub fn settle_rebalance_tip<'info>(
-    ctx: Context<'info, SettleRebalanceTip<'info>>,
-) -> MarginfiResult {
-    let clock = Clock::get()?;
-    let group_key = ctx.accounts.group.key();
-    let remaining = ctx.remaining_accounts;
-
-    let (ref_keys, move_ts, pending_tip, move_indices, settle_delay, order_key) = {
-        let record = ctx.accounts.rebalance_record.load()?;
-        let n = record.ref_bank_count as usize;
-        (
-            record.ref_banks[..n]
-                .iter()
-                .map(|r| r.bank)
-                .collect::<Vec<_>>(),
-            record.move_timestamp,
-            record.pending_tip,
-            record.move_yield_index[..n]
-                .iter()
-                .map(|w| I80F48::from(*w))
-                .collect::<Vec<_>>(),
-            record.settle_delay,
-            record.order,
-        )
-    };
-
-    check!(
-        (clock.unix_timestamp as u64)
-            >= move_ts
-                .checked_add(settle_delay)
-                .ok_or_else(math_error!())?,
-        MarginfiError::RebalanceSettleTooEarly
-    );
-
-    let (banks, _tail) =
-        parse_rebalance_banks(remaining, &group_key, ref_keys.len(), false, false)?;
-    for (parsed, key) in banks.iter().zip(ref_keys.iter()) {
-        require_keys_eq!(parsed.key, *key, MarginfiError::InvalidBankAccount);
-    }
-
-    // Bring native banks' `asset_share_value` current so the realized-yield read reflects interest
-    // accrued over the whole window (integration multipliers are refreshed by the caller's venue crank
-    // and staleness-checked in `venue_multiplier`).
-    let mut current_indices: Vec<I80F48> = Vec::with_capacity(banks.len());
-    for parsed in banks.iter() {
-        accrue_native_bank(parsed, &ctx.accounts.group, &clock)?;
-        let bank = parsed.loader.load()?;
-        let multiplier = venue_multiplier(&bank, parsed.oracles, &clock)?;
-        current_indices.push(yield_index_of(&bank, multiplier)?);
-    }
-
-    // A move realized its intended improvement iff the destination's index grew strictly more than
-    // the source's over the window: `cur[dst]/move[dst] > cur[src]/move[src]`. Cross-multiplied to
-    // avoid division (all indices are positive). A transient rate spike leaves no index growth, and a
-    // move to a merely-equal venue realizes no benefit, so both fail here and pay nothing.
-    let realized = {
-        let record = ctx.accounts.rebalance_record.load()?;
-        let mut ok = true;
-        for m in record.active_moves() {
-            let (s, d) = (m.src_index as usize, m.dst_index as usize);
-            let lhs = current_indices[d]
-                .checked_mul(move_indices[s])
-                .ok_or_else(math_error!())?;
-            let rhs = current_indices[s]
-                .checked_mul(move_indices[d])
-                .ok_or_else(math_error!())?;
-            if lhs <= rhs {
-                ok = false;
-                break;
-            }
-        }
-        ok
-    };
-
-    // Release the escrowed tip: to the keeper if the move realized yield, else back to the fee pool.
-    // The record is program-owned, so move lamports directly; Anchor's `close` returns the base rent
-    // to the recorded executor afterward.
-    let record_ai = ctx.accounts.rebalance_record.to_account_info();
-    // The pool is credited only while it is already rent-exempt. An authority who drained it between
-    // the move and settlement forfeits the refund to the executor, since crediting a drained pool
-    // would leave it rent-paying and the runtime rejects that outright.
-    let refunded = !realized && ctx.accounts.fee_pool.lamports() >= Rent::get()?.minimum_balance(0);
-    let dest_ai = if refunded {
-        ctx.accounts.fee_pool.to_account_info()
-    } else {
-        ctx.accounts.executor.to_account_info()
-    };
-    if pending_tip > 0 {
-        **record_ai.try_borrow_mut_lamports()? = record_ai
-            .lamports()
-            .checked_sub(pending_tip)
-            .ok_or_else(math_error!())?;
-        **dest_ai.try_borrow_mut_lamports()? = dest_ai
-            .lamports()
-            .checked_add(pending_tip)
-            .ok_or_else(math_error!())?;
-    }
-
-    let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
-    // Loading the account is only for event metadata. A closed legacy-keypair account may have been
-    // recreated with unrelated data, so a load failure must not prevent settlement.
-    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)
-        .ok()
-        .flatten()
-    {
-        Some(account) => (account.authority, account.group),
-        None => (Pubkey::default(), Pubkey::default()),
-    };
-    emit!(RebalanceTipSettledEvent {
-        header: AccountEventHeader {
-            signer: Some(ctx.accounts.caller.key()),
-            marginfi_account: ctx.accounts.marginfi_account.key(),
-            marginfi_account_authority: authority,
-            marginfi_group: group,
-        },
-        rebalance_order: order_key,
-        executor: ctx.accounts.executor.key(),
-        realized,
-        tip_paid: if refunded { 0 } else { pending_tip },
-    });
-    Ok(())
-}
-
-#[derive(Accounts)]
-pub struct SettleRebalanceTip<'info> {
-    pub group: AccountLoader<'info, MarginfiGroup>,
-    /// CHECK: unchecked so settlement still works after the marginfi account is closed. The
-    /// record's `has_one` pins this key; `group` is pinned by the recorded banks, which must belong
-    /// to it.
-    pub marginfi_account: UncheckedAccount<'info>,
-    #[account(
-        mut,
-        close = executor,
-        has_one = marginfi_account @ MarginfiError::Unauthorized,
-    )]
-    pub rebalance_record: AccountLoader<'info, RebalanceRecord>,
-    /// CHECK: the recorded keeper; receives the tip and the record's rent. Validated to equal
-    /// `record.executor`.
-    #[account(
-        mut,
-        constraint = executor.key() == rebalance_record.load()?.executor
-            @ MarginfiError::Unauthorized,
-    )]
-    pub executor: UncheckedAccount<'info>,
-    #[account(
-        mut,
-        seeds = [REBALANCE_FEE_POOL_SEED.as_bytes(), marginfi_account.key().as_ref()],
-        bump,
-    )]
-    pub fee_pool: SystemAccount<'info>,
-    /// The permissionless caller; pays the tx.
-    #[account(mut)]
-    pub caller: Signer<'info>,
-    // Referenced banks follow in remaining_accounts (same layout as start/end):
-    // [bank, (JupLend reserve), oracles]...
-}
-
-impl<'info> Hashable for SettleRebalanceTip<'info> {
-    fn get_hash() -> [u8; 8] {
-        get_discrim_hash("global", "marginfi_account_settle_rebalance_tip")
     }
 }

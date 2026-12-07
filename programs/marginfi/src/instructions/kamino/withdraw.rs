@@ -47,9 +47,8 @@ use marginfi_type_crate::{
     constants::{LIQUIDITY_VAULT_AUTHORITY_SEED, LIQUIDITY_VAULT_SEED},
     pdas::{FARMS_PROGRAM_ID, KAMINO_PROGRAM_ID},
     types::{
-        Bank, HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED,
-        ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        Bank, HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED, ACCOUNT_IN_DELEVERAGE,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 
@@ -145,12 +144,8 @@ pub fn kamino_withdraw<'info>(
         let mut bank = ctx.accounts.bank.load_mut()?;
         let group = ctx.accounts.group.load()?;
 
-        let in_receivership_or_order_execution = marginfi_account.get_flag(
-            ACCOUNT_IN_RECEIVERSHIP
-                | ACCOUNT_IN_ORDER_EXECUTION
-                | ACCOUNT_IN_REBALANCE
-                | ACCOUNT_IN_BORROW_ORDER,
-        );
+        let in_receivership_or_order_execution =
+            marginfi_account.defers_health_to_end_instruction();
         // Fetch oracle price for rate limiting and deleverage tracking. When group rate limiting is
         // enabled, this must happen after any reserve refresh so wrapped-bank prices use the same
         // exchange rate as the actual redemption.

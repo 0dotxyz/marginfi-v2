@@ -34,7 +34,11 @@ import {
   ORACLE_SETUP_PYTH_PUSH,
 } from "./types";
 import { composeRemainingAccounts } from "./user-instructions";
-import { addBankWithSeed, configureBankOracle } from "./group-instructions";
+import {
+  addBankWithSeed,
+  configGroupKeeper,
+  configureBankOracle,
+} from "./group-instructions";
 import {
   globalProgramAdmin,
   bankrunContext,
@@ -791,6 +795,33 @@ export const addBankWithSeedAndOracle = async (
         bank,
         type: ORACLE_SETUP_PYTH_PUSH,
         oracle,
+      }),
+    ),
+  );
+};
+
+/**
+ * Add `keeper` to `group`'s keeper whitelist in its first empty slot, or with `allowed` false
+ * clear it from the slot it holds. A keeper already in the state asked for is left as it is.
+ */
+export const setGroupKeeper = async (
+  group: PublicKey,
+  keeper: PublicKey,
+  allowed = true,
+) => {
+  const { keepers } = await bankrunProgram.account.marginfiGroup.fetch(group);
+  if (keepers.some((key) => key.equals(keeper)) === allowed) {
+    return;
+  }
+  // An add goes into the first empty slot, and a removal clears the keeper's own.
+  const held = allowed ? PublicKey.default : keeper;
+  await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+    new Transaction().add(
+      await configGroupKeeper(groupAdmin.mrgnProgram, {
+        marginfiGroup: group,
+        keeper,
+        allowed,
+        index: keepers.findIndex((key) => key.equals(held)),
       }),
     ),
   );

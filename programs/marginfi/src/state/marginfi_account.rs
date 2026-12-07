@@ -102,7 +102,7 @@ pub trait MarginfiAccountImpl {
 /// Checks if a signer is authorized to perform actions on a marginfi account.
 ///
 /// Sandwich contexts a non-authority signer may act under, passed to [`is_signer_authorized`] as a
-/// mask. Opt-in per instruction, so a flag can never authorize one that did not consider it.
+/// mask. Each instruction passes the contexts it admits.
 pub const ALLOW_RECEIVERSHIP: u8 = 1 << 0;
 pub const ALLOW_ORDER_EXECUTION: u8 = 1 << 1;
 pub const ALLOW_REBALANCE: u8 = 1 << 2;
@@ -1374,13 +1374,13 @@ pub fn get_tagged_account_health_components<'info>(
     marginfi_account: &MarginfiAccount,
     remaining_ais: &'info [AccountInfo<'info>],
     balance_tags: &[u16],
+    clock: &Clock,
 ) -> MarginfiResult<(I80F48, I80F48, usize, usize)> {
     if balance_tags.is_empty() {
         return Ok((I80F48::ZERO, I80F48::ZERO, 0, 0));
     }
 
     let lending_account = &marginfi_account.lending_account;
-    let clock = Clock::get()?;
 
     let emode_checkpoint = heap_pos();
     let reconciled_emode_config = EmodeConfigIterator::new(
@@ -1440,7 +1440,7 @@ pub fn get_tagged_account_health_components<'info>(
 
         let (asset_val, liab_val) = {
             let price_adapter_result =
-                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock, false);
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, clock, false);
 
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
@@ -4032,9 +4032,8 @@ mod test {
             assert_eq!(err, MarginfiError::IllegalBalanceState.into());
         }
 
-        /// A single ulp of asset shares on a bank whose share value is one ulp above one: the
-        /// amount converts back to zero shares, so the withdraw must burn the balance's own
-        /// share count.
+        /// One ulp of asset shares, at a share value one ulp above one, converts back to zero
+        /// shares. The withdraw burns the balance's own share count.
         #[test]
         fn withdraw_of_the_entire_position_burns_every_share() {
             let asset_shares = I80F48::DELTA;
@@ -4062,8 +4061,7 @@ mod test {
         }
 
         /// A liquidator's `withdraw_ignore_borrow_cap` that flips an asset position into a
-        /// liability burns the whole position; converting the amount back to shares would strand
-        /// one ulp.
+        /// liability burns the whole position, with no ulp left behind.
         #[test]
         fn flipping_an_asset_position_into_a_liability_leaves_no_asset_dust() {
             let asset_shares = I80F48::from_num(1_000_000) + I80F48::DELTA;

@@ -169,11 +169,6 @@ pub enum AccountCommand {
         interest: bool,
         #[clap(
             long,
-            help = "Seconds the realized rates are measured over (default 24h, 6h to 48h)"
-        )]
-        interest_window_seconds: Option<u32>,
-        #[clap(
-            long,
             help = "Days of carry loss the exit may cost, i.e. the exit budget (default 14)"
         )]
         interest_exit_budget_days: Option<u32>,
@@ -206,14 +201,7 @@ pub enum AccountCommand {
         close_above_apr_bps: Option<u32>,
         #[clap(
             long,
-            help = "Seconds the realized rate is measured over (default 24h, 6h to 48h)"
-        )]
-        window_seconds: Option<u32>,
-        #[clap(long, help = "Seconds between fills (default 1h)")]
-        cooldown_seconds: Option<u32>,
-        #[clap(
-            long,
-            help = "Lamports paid to the keeper from the account's fee pool per open and per close"
+            help = "Lamports paid to the keeper from the account's fee pool for an open or a close of the whole amount, and in proportion for less"
         )]
         keeper_tip: Option<u64>,
         #[clap(
@@ -237,7 +225,7 @@ pub enum AccountCommand {
         )]
         destination_bank: String,
     },
-    /// Place a wallet borrow order: its funds go to the wallet. It borrows while the realized rate
+    /// Place a wallet borrow order: its funds go to the wallet. It borrows while the bank's rate
     /// plus premium is under the open level, and repays over the close level by selling collateral
     PlaceWalletBorrowOrder {
         #[clap(long, help = "Bank to borrow from")]
@@ -259,14 +247,7 @@ pub enum AccountCommand {
         close_above_apr_bps: Option<u32>,
         #[clap(
             long,
-            help = "Seconds the realized rate is measured over (default 24h, 6h to 48h)"
-        )]
-        window_seconds: Option<u32>,
-        #[clap(long, help = "Seconds between fills (default 1h)")]
-        cooldown_seconds: Option<u32>,
-        #[clap(
-            long,
-            help = "Lamports paid to the keeper from the account's fee pool per open and per close"
+            help = "Lamports paid to the keeper from the account's fee pool for an open or a close of the whole amount, and in proportion for less"
         )]
         keeper_tip: Option<u64>,
         #[clap(
@@ -304,14 +285,7 @@ pub enum AccountCommand {
         close_above_apr_bps: Option<u32>,
         #[clap(
             long,
-            help = "Seconds the realized rate is measured over (default 24h, 6h to 48h)"
-        )]
-        window_seconds: Option<u32>,
-        #[clap(long, help = "Seconds between fills (default 1h)")]
-        cooldown_seconds: Option<u32>,
-        #[clap(
-            long,
-            help = "Lamports paid to the keeper from the account's fee pool per open, per close and per move of the deposit"
+            help = "Lamports paid to the keeper from the account's fee pool for an open or a close of the whole amount, in proportion for less, and per move of the deposit"
         )]
         keeper_tip: Option<u64>,
         #[clap(
@@ -360,10 +334,6 @@ pub enum AccountCommand {
         #[clap(long, help = "Zero removes the close side")]
         close_above_apr_bps: Option<u32>,
         #[clap(long)]
-        window_seconds: Option<u32>,
-        #[clap(long)]
-        cooldown_seconds: Option<u32>,
-        #[clap(long)]
         keeper_tip: Option<u64>,
         #[clap(long, help = "Zero removes the open spread")]
         open_above_spread_bps: Option<u32>,
@@ -400,14 +370,14 @@ pub enum AccountCommand {
         #[clap(long, help = "Recipient of returned rent (defaults to signer)")]
         fee_recipient: Option<Pubkey>,
     },
-    /// Keeper: open (fill) a borrow order in one transaction, borrowing all its triggers admit, or
-    /// its health buffer when it fills to health. Deposits into native banks only
+    /// Whitelisted keeper: open (fill) a borrow order in one transaction, borrowing all its
+    /// triggers and the account's health admit. Deposits into native banks only
     FillBorrowOrder {
         #[clap(long)]
         order: Pubkey,
     },
-    /// Keeper: repay a borrow order's borrow once a close trigger is met, with all its deposit
-    /// can cover. Withdraws from native banks only, and sells no collateral
+    /// Whitelisted keeper: repay a borrow order's borrow once a close trigger is met, with all its
+    /// deposit can cover. Withdraws from native banks only, and sells no collateral
     RepayBorrowOrder {
         #[clap(long)]
         order: Pubkey,
@@ -570,7 +540,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             take_profit,
             max_slippage_bps,
             interest,
-            interest_window_seconds,
             interest_exit_budget_days,
             interest_min_negative_apr_bps,
         } => {
@@ -585,7 +554,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 })
                 .transpose()?;
             let interest = interest.then(|| InterestTriggerConfig {
-                window_seconds: interest_window_seconds,
                 exit_budget_seconds,
                 min_negative_apr: interest_min_negative_apr_bps.map(bps_to_milli),
             });
@@ -599,8 +567,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             amount,
             open_below_apr_bps,
             close_above_apr_bps,
-            window_seconds,
-            cooldown_seconds,
             keeper_tip,
             open_above_spread_bps,
             close_below_spread_bps,
@@ -617,8 +583,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 amount,
                 open_below_apr_bps.map(bps_to_milli),
                 close_above_apr_bps.map(bps_to_milli),
-                window_seconds,
-                cooldown_seconds,
                 keeper_tip,
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),
@@ -631,8 +595,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             amount,
             open_below_apr_bps,
             close_above_apr_bps,
-            window_seconds,
-            cooldown_seconds,
             keeper_tip,
             collateral_bank,
             max_slippage_bps,
@@ -649,8 +611,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 amount,
                 open_below_apr_bps.map(bps_to_milli),
                 close_above_apr_bps.map(bps_to_milli),
-                window_seconds,
-                cooldown_seconds,
                 keeper_tip,
                 collateral_pk,
                 max_slippage_bps.map(bps_to_centi),
@@ -662,8 +622,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             amount,
             open_below_apr_bps,
             close_above_apr_bps,
-            window_seconds,
-            cooldown_seconds,
             keeper_tip,
             open_above_spread_bps,
             close_below_spread_bps,
@@ -684,8 +642,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 amount,
                 open_below_apr_bps.map(bps_to_milli),
                 close_above_apr_bps.map(bps_to_milli),
-                window_seconds,
-                cooldown_seconds,
                 keeper_tip,
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),
@@ -700,8 +656,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             amount,
             open_below_apr_bps,
             close_above_apr_bps,
-            window_seconds,
-            cooldown_seconds,
             keeper_tip,
             open_above_spread_bps,
             close_below_spread_bps,
@@ -720,8 +674,6 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
                 amount,
                 open_below_apr_bps.map(bps_to_milli),
                 close_above_apr_bps.map(bps_to_milli),
-                window_seconds,
-                cooldown_seconds,
                 keeper_tip,
                 open_above_spread_bps.map(bps_to_milli),
                 close_below_spread_bps.map(bps_to_milli),

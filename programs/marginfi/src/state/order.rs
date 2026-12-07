@@ -1,19 +1,26 @@
 use crate::{
-    check, check_eq, constants::MAX_ORDER_SLIPPAGE, errors::MarginfiError, math_error,
-    prelude::MarginfiResult, state::marginfi_account::LendingAccountImpl,
+    check, check_eq,
+    constants::MAX_ORDER_SLIPPAGE,
+    errors::MarginfiError,
+    prelude::MarginfiResult,
+    state::{
+        bank::accrue_bank,
+        marginfi_account::LendingAccountImpl,
+        rate::{borrow_rate_at, rate_of},
+        rebalance::{accrue_native_bank, ParsedBank},
+    },
+    utils::is_integration_asset_tag,
 };
 use anchor_lang::prelude::*;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
-        INTEREST_DEFAULT_EXIT_BUDGET_SECONDS, INTEREST_DEFAULT_WINDOW_SECONDS,
-        INTEREST_MAX_EXIT_BUDGET_SECONDS, INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
-        ORDER_ACTIVE_TAGS, SECONDS_PER_YEAR,
+        INTEREST_DEFAULT_EXIT_BUDGET_SECONDS, INTEREST_MAX_EXIT_BUDGET_SECONDS, ORDER_ACTIVE_TAGS,
     },
     types::{
-        u32_to_milli, Balance, BalanceSide, ExecuteOrderBalanceRecord, ExecuteOrderRecord,
-        InterestTriggerConfig, MarginfiAccount, Order, OrderTrigger, OrderTriggerType,
-        WrappedI80F48, MAX_EXECUTE_RECORD_BALANCES,
+        Balance, BalanceSide, Bank, ExecuteOrderBalanceRecord, ExecuteOrderRecord,
+        InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order, OrderTrigger,
+        OrderTriggerType, WrappedI80F48, MAX_EXECUTE_RECORD_BALANCES,
     },
 };
 
@@ -27,24 +34,6 @@ pub trait OrderImpl {
         bump: u8,
         current_timestamp: i64,
     ) -> MarginfiResult;
-
-    /// Net carry for the pair in USD per year, negative when interest is a net cost. `liabs`
-    /// includes the accrued premium, so the borrow rate applies to it too.
-    fn realized_carry(
-        &self,
-        supply_apr: I80F48,
-        borrow_apr: I80F48,
-        assets: I80F48,
-        liabs: I80F48,
-        premium_apr: I80F48,
-    ) -> MarginfiResult<I80F48>;
-
-    /// Whether `carry` clears the trigger margin: an annualized loss of at least
-    /// `interest_min_negative_apr` measured against `assets`.
-    fn interest_condition_met(&self, carry: I80F48, assets: I80F48) -> MarginfiResult<bool>;
-
-    /// USD the unwind may cost: what the pair loses to `carry` over `interest_exit_budget_seconds`.
-    fn interest_allowed_cost(&self, carry: I80F48) -> MarginfiResult<I80F48>;
 }
 
 impl OrderImpl for Order {
@@ -117,21 +106,13 @@ impl OrderImpl for Order {
         );
 
         if let Some(config) = interest {
-            let window = config
-                .window_seconds
-                .unwrap_or(INTEREST_DEFAULT_WINDOW_SECONDS);
             let exit_budget = config
                 .exit_budget_seconds
                 .unwrap_or(INTEREST_DEFAULT_EXIT_BUDGET_SECONDS);
             check!(
-                (INTEREST_MIN_WINDOW_SECONDS..=INTEREST_MAX_WINDOW_SECONDS).contains(&window),
-                MarginfiError::OrderInterestInvalidConfig
-            );
-            check!(
                 (1..=INTEREST_MAX_EXIT_BUDGET_SECONDS).contains(&exit_budget),
                 MarginfiError::OrderInterestInvalidConfig
             );
-            self.interest_window_seconds = window;
             self.interest_exit_budget_seconds = exit_budget;
             self.interest_min_negative_apr = config.min_negative_apr.unwrap_or(0);
             self.interest_flags = Order::INTEREST_TRIGGER_ENABLED;
@@ -143,44 +124,88 @@ impl OrderImpl for Order {
 
         Ok(())
     }
+}
 
-    fn realized_carry(
-        &self,
-        supply_apr: I80F48,
-        borrow_apr: I80F48,
-        assets: I80F48,
-        liabs: I80F48,
-        premium_apr: I80F48,
-    ) -> MarginfiResult<I80F48> {
-        let cost_apr = borrow_apr
-            .checked_add(premium_apr)
-            .ok_or_else(math_error!())?;
-        let earned = assets.checked_mul(supply_apr).ok_or_else(math_error!())?;
-        let paid = liabs.checked_mul(cost_apr).ok_or_else(math_error!())?;
-        earned
-            .checked_sub(paid)
-            .ok_or_else(math_error!())
-            .map_err(Into::into)
-    }
+/// The rates an interest order's two balances earn and cost as they stand, read once their banks
+/// are accrued.
+pub struct OrderRates {
+    pub supply_apr: I80F48,
+    pub borrow_apr: I80F48,
+    pub premium_apr: I80F48,
+}
 
-    fn interest_condition_met(&self, carry: I80F48, assets: I80F48) -> MarginfiResult<bool> {
-        let margin = assets
-            .checked_mul(u32_to_milli(self.interest_min_negative_apr))
-            .ok_or_else(math_error!())?;
-        Ok(carry < -margin)
-    }
+/// Accrue the order's two banks and read the rate of each as it stands. `asset_block` is the asset
+/// balance's bank, priced with its rewards. `health_ais` is laid out as the health check expects.
+pub fn read_order_rates<'info>(
+    marginfi_account: &MarginfiAccount,
+    asset_block: &ParsedBank<'info>,
+    health_ais: &'info [AccountInfo<'info>],
+    order_tags: &[u16; ORDER_ACTIVE_TAGS],
+    group_loader: &AccountLoader<'info, MarginfiGroup>,
+    clock: &Clock,
+) -> MarginfiResult<OrderRates> {
+    let mut supply_apr: Option<I80F48> = None;
+    let mut borrow_apr: Option<I80F48> = None;
+    let mut premium_apr = I80F48::ZERO;
 
-    fn interest_allowed_cost(&self, carry: I80F48) -> MarginfiResult<I80F48> {
-        if carry >= I80F48::ZERO {
-            return Ok(I80F48::ZERO);
+    for balance in marginfi_account
+        .lending_account
+        .balances
+        .iter()
+        .filter(|b| b.is_active() && order_tags.contains(&b.tag))
+    {
+        let side = balance
+            .get_side()
+            .ok_or_else(|| error!(MarginfiError::IllegalBalanceState))?;
+        match side {
+            BalanceSide::Assets => {
+                let bank_ai = asset_block.loader.as_ref();
+                check!(
+                    *bank_ai.key == balance.bank_pk,
+                    MarginfiError::InvalidBankAccount
+                );
+                check!(
+                    bank_ai.is_writable,
+                    MarginfiError::OrderInterestBankNotWritable
+                );
+                accrue_native_bank(asset_block, group_loader, clock)?;
+                supply_apr = Some(rate_of(
+                    &*asset_block.loader.load()?,
+                    asset_block.oracles,
+                    asset_block.token_reserve,
+                    asset_block.rewards,
+                    clock,
+                )?);
+            }
+            BalanceSide::Liabilities => {
+                let bank_ai = health_ais
+                    .iter()
+                    .find(|ai| *ai.key == balance.bank_pk)
+                    .ok_or(MarginfiError::InvalidBankAccount)?;
+                check!(
+                    bank_ai.is_writable,
+                    MarginfiError::OrderInterestBankNotWritable
+                );
+                let bank_al = AccountLoader::<Bank>::try_from(bank_ai)?;
+                let group = group_loader.load()?;
+                let is_integration = is_integration_asset_tag(bank_al.load()?.config.asset_tag);
+                if !is_integration {
+                    accrue_bank(&bank_al, &group, clock.unix_timestamp)?;
+                }
+                let bank = bank_al.load()?;
+                borrow_apr = Some(borrow_rate_at(&bank, &group, 0)?);
+                premium_apr = balance
+                    .premium_apr(bank_ai.key, &bank)
+                    .ok_or(MarginfiError::InvalidBankAccount)?;
+            }
         }
-        carry
-            .checked_neg()
-            .and_then(|loss| loss.checked_mul(I80F48::from_num(self.interest_exit_budget_seconds)))
-            .and_then(|budget| budget.checked_div(SECONDS_PER_YEAR))
-            .ok_or_else(math_error!())
-            .map_err(Into::into)
     }
+
+    Ok(OrderRates {
+        supply_apr: supply_apr.ok_or(MarginfiError::LendingAccountBalanceNotFound)?,
+        borrow_apr: borrow_apr.ok_or(MarginfiError::LendingAccountBalanceNotFound)?,
+        premium_apr,
+    })
 }
 
 pub trait ExecuteOrderRecordImpl {
@@ -468,31 +493,16 @@ mod interest_trigger {
     use bytemuck::Zeroable;
     use fixed::types::I80F48;
     use marginfi_type_crate::constants::{
-        INTEREST_DEFAULT_EXIT_BUDGET_SECONDS, INTEREST_DEFAULT_WINDOW_SECONDS,
-        INTEREST_MAX_EXIT_BUDGET_SECONDS, INTEREST_MAX_WINDOW_SECONDS, INTEREST_MIN_WINDOW_SECONDS,
+        INTEREST_DEFAULT_EXIT_BUDGET_SECONDS, INTEREST_MAX_EXIT_BUDGET_SECONDS,
     };
-    use marginfi_type_crate::types::{
-        milli_to_u32, u32_to_milli, InterestTriggerConfig, Order, OrderTrigger,
-    };
-
-    const YEAR: i64 = 31_536_000;
+    use marginfi_type_crate::types::{InterestTriggerConfig, Order, OrderTrigger};
 
     fn f(v: f64) -> I80F48 {
         I80F48::from_num(v)
     }
 
-    fn order(exit_budget_seconds: u32, min_negative_apr: u32) -> Order {
-        let mut order = Order::zeroed();
-        order.interest_flags = Order::INTEREST_TRIGGER_ENABLED;
-        order.interest_window_seconds = INTEREST_DEFAULT_WINDOW_SECONDS;
-        order.interest_exit_budget_seconds = exit_budget_seconds;
-        order.interest_min_negative_apr = min_negative_apr;
-        order
-    }
-
-    fn config(window: Option<u32>, exit_budget: Option<u32>) -> InterestTriggerConfig {
+    fn config(exit_budget: Option<u32>) -> InterestTriggerConfig {
         InterestTriggerConfig {
-            window_seconds: window,
             exit_budget_seconds: exit_budget,
             min_negative_apr: None,
         }
@@ -515,81 +525,9 @@ mod interest_trigger {
     }
 
     #[test]
-    fn carry_is_the_pair_rate_difference_and_the_premium_is_a_cost() {
-        let order = order(YEAR as u32, 0);
-        let (supply_apr, borrow_apr) = (f(0.0625), f(0.125));
-        // 6.25% earned on a 1000 lend against 12.5% paid on a 900 borrow: 62.5 - 112.5.
-        assert_eq!(
-            order
-                .realized_carry(supply_apr, borrow_apr, f(1000.0), f(900.0), I80F48::ZERO)
-                .unwrap(),
-            f(-50.0)
-        );
-        // A 3.125% variable-borrow premium adds to the borrow rate: 900 * 15.625% = 140.625.
-        assert_eq!(
-            order
-                .realized_carry(supply_apr, borrow_apr, f(1000.0), f(900.0), f(0.03125))
-                .unwrap(),
-            f(-78.125)
-        );
-    }
-
-    #[test]
-    fn a_profitable_pair_neither_fires_nor_earns_an_exit_budget() {
-        let order = order(YEAR as u32, 0);
-        let carry = order
-            .realized_carry(f(0.25), f(0.0625), f(1000.0), f(900.0), I80F48::ZERO)
-            .unwrap();
-        assert_eq!(carry, f(193.75));
-        assert!(!order.interest_condition_met(carry, f(1000.0)).unwrap());
-        assert_eq!(order.interest_allowed_cost(carry).unwrap(), I80F48::ZERO);
-    }
-
-    #[test]
-    fn the_exit_budget_converts_the_annual_loss_into_usd() {
-        assert_eq!(
-            order(YEAR as u32, 0)
-                .interest_allowed_cost(f(-50.0))
-                .unwrap(),
-            f(50.0)
-        );
-        assert_eq!(
-            order(YEAR as u32 / 4, 0)
-                .interest_allowed_cost(f(-50.0))
-                .unwrap(),
-            f(12.5)
-        );
-    }
-
-    #[test]
-    fn the_trigger_margin_is_strict_and_scales_with_the_assets() {
-        let stored = milli_to_u32(f(0.0625));
-        let order = order(YEAR as u32, stored);
-        let assets = f(1000.0);
-        // The margin round-trips through the u32 encoding, so compare against the stored value.
-        let margin = assets * u32_to_milli(stored);
-        assert!(!order.interest_condition_met(-margin, assets).unwrap());
-        assert!(order
-            .interest_condition_met(-margin - I80F48::DELTA, assets)
-            .unwrap());
-
-        let no_margin = self::order(YEAR as u32, 0);
-        assert!(no_margin
-            .interest_condition_met(-I80F48::DELTA, assets)
-            .unwrap());
-        assert!(!no_margin
-            .interest_condition_met(I80F48::ZERO, assets)
-            .unwrap());
-    }
-
-    #[test]
     fn initialize_defaults_the_policy_and_rejects_it_out_of_range() {
-        let order = placed(Some(config(None, None))).unwrap();
+        let order = placed(Some(config(None))).unwrap();
         assert!(order.interest_trigger_enabled());
-        assert_eq!(
-            order.interest_window_seconds,
-            INTEREST_DEFAULT_WINDOW_SECONDS
-        );
         assert_eq!(
             order.interest_exit_budget_seconds,
             INTEREST_DEFAULT_EXIT_BUDGET_SECONDS
@@ -597,14 +535,8 @@ mod interest_trigger {
 
         assert!(!placed(None).unwrap().interest_trigger_enabled());
 
-        assert!(placed(Some(config(Some(INTEREST_MIN_WINDOW_SECONDS - 1), None))).is_err());
-        assert!(placed(Some(config(Some(INTEREST_MAX_WINDOW_SECONDS + 1), None))).is_err());
-        assert!(placed(Some(config(Some(INTEREST_MAX_WINDOW_SECONDS), None))).is_ok());
-        assert!(placed(Some(config(None, Some(0)))).is_err());
-        assert!(placed(Some(config(
-            None,
-            Some(INTEREST_MAX_EXIT_BUDGET_SECONDS + 1)
-        )))
-        .is_err());
+        assert!(placed(Some(config(Some(0)))).is_err());
+        assert!(placed(Some(config(Some(INTEREST_MAX_EXIT_BUDGET_SECONDS)))).is_ok());
+        assert!(placed(Some(config(Some(INTEREST_MAX_EXIT_BUDGET_SECONDS + 1)))).is_err());
     }
 }

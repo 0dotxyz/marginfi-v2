@@ -3,28 +3,28 @@
 
 use fixed::types::I80F48;
 use fixtures::bank::BankFixture;
-use fixtures::marginfi_account::{MarginfiAccountFixture, RebalanceBankMeta};
+use fixtures::marginfi_account::{MarginfiAccountFixture, OpenModel, RebalanceBankMeta};
 use fixtures::rebalance::{
     drive_rate, fund_keeper_for_fees, fund_lender, rebalance_move, record_pda_at,
 };
 use fixtures::spl::{balance_of, TokenAccountFixture};
 use fixtures::test::{BASE_TS, DEFAULT_USDC_TEST_BANK_CONFIG, PYTH_SOL_FEED, PYTH_USDC_FEED};
 use fixtures::{native, prelude::*};
+use marginfi::keeper::{open_rates_at, FetchedBank};
 use marginfi::state::{
     bank::BankImpl,
     marginfi_account::calc_value,
-    rate::{
-        borrow_rate_at, debt_index_of, maybe_realized_supply_apr, realized_borrow_apr,
-        yield_index_of, NativeRateModel,
-    },
+    rate::{borrow_rate_at, NativeRateModel},
 };
-use marginfi_type_crate::constants::{
-    BORROW_ORDER_FILL_DUST_ATOMS, INTEREST_MIN_WINDOW_SECONDS, PREMIUM_ACTIVE,
+use marginfi_type_crate::constants::PREMIUM_ACTIVE;
+use marginfi_type_crate::keeper::{
+    bank::available_liquidity,
+    borrow_order::{largest_fit, largest_open_by_triggers},
 };
 use marginfi_type_crate::types::{
-    centi_to_u32, milli_to_u32, u32_to_milli, Balance, BalanceSide, BankConfigOpt, BorrowOrder,
-    BorrowOrderRates, EmodeEntry, InterestRateConfigOpt, PremiumEntry, PriceBias, RebalanceOrder,
-    RequirementType, WrappedI80F48,
+    accrued_premium_total, centi_to_u32, milli_to_u32, premium_elapsed_seconds, u32_to_milli,
+    Balance, BalanceSide, BankConfigOpt, BorrowOrder, BorrowOrderRates, EmodeEntry,
+    InterestRateConfigOpt, PremiumEntry, PriceBias, RebalanceOrder, RequirementType, WrappedI80F48,
 };
 use solana_program_test::BanksClientError;
 use solana_sdk::{
@@ -35,7 +35,8 @@ use solana_sdk::{
     transaction::Transaction,
 };
 
-pub const WINDOW: i64 = INTEREST_MIN_WINDOW_SECONDS as i64;
+/// Six hours, the span the tests let pass for interest to accrue.
+pub const SIX_HOURS: i64 = 21_600;
 /// USDC the lender floats, against which the order borrows.
 pub const FLOAT: f64 = 10_000.0;
 /// SOL the borrower posts, at the $10 test oracle.
@@ -74,52 +75,9 @@ pub fn level_under(apr: I80F48) -> u32 {
     level
 }
 
-/// The largest open up to `top` for which `fits` holds. `fits` may fail for small sizes and hold
-/// for larger ones, so the search walks down from the top a `granule` at a time.
-fn largest_fit(top: u64, granule: u64, fits: impl Fn(u64) -> bool) -> u64 {
-    let mut lo = top;
-    while lo > 0 && !fits(lo) {
-        lo = lo.saturating_sub(granule);
-    }
-    let mut hi = lo.saturating_add(granule.saturating_sub(1)).min(top);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-/// The smallest and the largest full open of `order` up to `top`, by `room`: the largest clears
-/// the health buffer, and the smallest leaves no more room than a granule of its total.
-pub fn full_fills(order: &BorrowOrder, top: u64, room: impl Fn(u64) -> Option<u64>) -> (u64, u64) {
-    let (mut lo, mut hi) = (0, top);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if room(mid).is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let most = lo;
-    let leaves_a_granule_at_most = |fill: u64| {
-        let room = room(fill).unwrap();
-        room <= BorrowOrder::granule_of(order.open_total(fill, room))
-    };
-    let (mut lo, mut hi) = (1, most);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if leaves_a_granule_at_most(mid) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    (lo, most)
+/// The largest open up to `top` for which `holds` is true, where it is true for every smaller one.
+pub fn largest_holding(top: u64, holds: impl Fn(u64) -> bool) -> u64 {
+    largest_fit(top, top.max(1), |size| Ok::<bool, ()>(holds(size))).unwrap()
 }
 
 /// An update that leaves every field of the order as it is.
@@ -128,8 +86,6 @@ pub fn no_update() -> marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
         amount: None,
         open_below_apr: None,
         close_above_apr: None,
-        cooldown_seconds: None,
-        window_seconds: None,
         keeper_tip: None,
         open_above_spread: None,
         close_below_spread: None,
@@ -172,17 +128,15 @@ pub struct BorrowOrderFixture {
 pub struct Params {
     /// Zero sets no open level.
     pub open_below: u32,
-    /// Repay once the realized rate rises over this; `None` opens only.
+    /// Repay once the rate rises over this; `None` opens only.
     pub close_above: Option<u32>,
     pub amount: f64,
-    pub cooldown: u32,
-    pub window: u32,
-    /// Lamports the keeper is paid per fill from the account's fee pool.
+    /// Lamports the keeper is paid from the account's fee pool for filling all of `amount`.
     pub keeper_tip: u64,
     /// Same-mint banks the order may deposit into: none for a wallet order, two or more for a
     /// reverse order.
     pub destinations: usize,
-    /// USDC a third party borrows before the first reading, so the bank charges a real rate.
+    /// USDC a third party borrows first, so the bank charges a real rate.
     pub utilize: f64,
     /// Charge a 1% premium on USDC borrowed against SOL.
     pub premium: bool,
@@ -215,8 +169,6 @@ impl Default for Params {
             open_below: apr(100.0),
             close_above: None,
             amount: 1_000.0,
-            cooldown: 0,
-            window: INTEREST_MIN_WINDOW_SECONDS,
             keeper_tip: 0,
             destinations: 0,
             utilize: 0.0,
@@ -321,6 +273,10 @@ pub async fn setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     // A full close's repay rounds up to the atom, which the keeper covers out of a small float.
     let keeper_usdc = usdc
         .mint
@@ -459,7 +415,6 @@ impl BorrowOrderFixture {
     ) -> Result<(), BanksClientError> {
         let group_f = &self.test_f.marginfi_group;
         let (amount, open_below_apr) = (usdc(p.amount), Some(p.open_below));
-        let (cooldown_seconds, window_seconds) = (Some(p.cooldown), Some(p.window));
         let (close_above_apr, keeper_tip) = (p.close_above, Some(p.keeper_tip));
         let (open_above_spread, close_below_spread) = (p.open_spread, p.close_spread);
         let fill_to_health = p.fill_to_health.then_some(true);
@@ -472,8 +427,6 @@ impl BorrowOrderFixture {
                     amount,
                     open_below_apr,
                     close_above_apr,
-                    cooldown_seconds,
-                    window_seconds,
                     keeper_tip,
                     max_slippage: p.max_slippage,
                     fill_to_health,
@@ -487,8 +440,6 @@ impl BorrowOrderFixture {
                     amount,
                     open_below_apr,
                     close_above_apr,
-                    cooldown_seconds,
-                    window_seconds,
                     keeper_tip,
                     open_above_spread,
                     close_below_spread,
@@ -504,8 +455,6 @@ impl BorrowOrderFixture {
                     amount,
                     open_below_apr,
                     close_above_apr,
-                    cooldown_seconds,
-                    window_seconds,
                     keeper_tip,
                     open_above_spread,
                     close_below_spread,
@@ -1043,18 +992,6 @@ impl BorrowOrderFixture {
         self.paid().await(repaid)
     }
 
-    /// The fewest USDC atoms a close may repay when the order's source can cover `reachable`.
-    pub async fn least_repay(&self, reachable: I80F48) -> u64 {
-        let floor = I80F48::from_num(self.order_state().await.close_floor(reachable));
-        let dust = I80F48::from_num(BORROW_ORDER_FILL_DUST_ATOMS);
-        let paid = self.paid().await;
-        let mut repaid = (floor - dust).to_num::<u64>();
-        while paid(repaid) + dust < floor {
-            repaid += 1;
-        }
-        repaid
-    }
-
     /// The worth of atoms of the collateral at `price`.
     async fn sold_value_at(&self, price: I80F48) -> impl Fn(u64) -> I80F48 {
         let bank = self.sold().load().await;
@@ -1089,19 +1026,11 @@ impl BorrowOrderFixture {
         move |paid| {
             let paid_value = calc_value(paid, paid_price, 6, None).unwrap();
             let allowance = order.collateral_allowance(paid_value).unwrap();
-            let (mut lo, mut hi) = (0u64, 1u64);
-            while value_of(hi) <= allowance {
-                hi *= 2;
+            let mut top = 1u64;
+            while value_of(top) <= allowance {
+                top *= 2;
             }
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                if value_of(mid) <= allowance {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            lo
+            largest_holding(top, |amount| value_of(amount) <= allowance)
         }
     }
 
@@ -1218,25 +1147,6 @@ impl BorrowOrderFixture {
         drive_rate(&self.test_f, bank, borrowed, borrowed / 10.0 * 3.0).await
     }
 
-    /// [`Self::lend_out`], then a full window of history at the rate each listed bank now pays, so
-    /// a rebalance between them is judged on those rates at once.
-    pub async fn lend_out_with_history(
-        &self,
-        bank: &BankFixture,
-        lent: f64,
-        borrowed: f64,
-    ) -> anyhow::Result<()> {
-        self.lend_out(bank, lent, borrowed).await?;
-        for listed in &self.destinations {
-            self.test_f
-                .marginfi_group
-                .try_accrue_interest(listed)
-                .await?;
-            listed.seed_native_rate_history().await;
-        }
-        Ok(())
-    }
-
     /// The supply rate `bank` pays with `extra` more USDC atoms deposited into it.
     pub async fn supply_rate_with(&self, bank: &BankFixture, extra: u64) -> I80F48 {
         NativeRateModel::new(&bank.load().await)
@@ -1340,7 +1250,7 @@ impl BorrowOrderFixture {
     pub async fn leave_dust_in_destination(&mut self) -> anyhow::Result<I80F48> {
         fund_lender(&self.test_f, self.dst()).await?;
         drive_rate(&self.test_f, self.dst(), 500.0, 200.0).await?;
-        self.advance(WINDOW).await;
+        self.advance(SIX_HOURS).await;
         self.user_tops_up_destination(1.0).await?;
         self.user_withdraws_from_destination(0.999_999).await?;
         let bank = self.dst().load().await;
@@ -1426,69 +1336,80 @@ impl BorrowOrderFixture {
         self.premium_rate_after_fill(self.fixed_low()).await
     }
 
-    /// Whether the order may open at each size, at the `premium` that size leaves. A spread is
-    /// read off what the first destination has paid and pays with the fill in.
-    async fn fits(&self, premium: impl Fn(u64) -> I80F48) -> impl Fn(u64) -> bool {
-        let (realized, _) = self.bank_rates().await;
+    /// `bank` and the accounts that price it as they stand, the form the keeper's readers take.
+    pub async fn fetched(&self, bank: Pubkey) -> FetchedBank {
+        self.priced_bank_meta(bank)
+            .fetch(&self.test_f.context)
+            .await
+    }
+
+    /// The rates an open of each size leaves, as the keeper's reader gives them. A spread is
+    /// read off what the first destination pays with the fill in.
+    async fn rates_after_fill(&self) -> impl Fn(u64) -> BorrowOrderRates {
+        self.sync().await;
         let order = self.order_state().await;
         let bank = self.usdc().load().await;
         let group = self.test_f.marginfi_group.load().await;
-        let supply = match self.destinations.first() {
-            Some(destination) if order.has_spread() => Some(self.supply_model(destination).await),
+        let destination = match self.destinations.first() {
+            Some(destination) if order.has_spread() => {
+                let group_f = &self.test_f.marginfi_group;
+                group_f.try_accrue_interest(destination).await.unwrap();
+                Some(self.fetched(destination.key).await)
+            }
             _ => None,
         };
-        move |x| {
-            let realized = BorrowOrderRates {
-                borrow_apr: realized,
-                supply_apr: supply.as_ref().and_then(|(realized, _)| *realized),
-            };
-            let left = BorrowOrderRates {
-                borrow_apr: borrow_rate_at(&bank, &group, x).unwrap(),
-                supply_apr: supply.as_ref().map(|(_, model)| model.rate_at(x).unwrap()),
-            };
-            order.may_open(realized, left, premium(x))
+        let clock = self.test_f.get_clock().await;
+        move |size| {
+            open_rates_at(&order, &bank, &group, destination.as_ref(), &clock, size).unwrap()
         }
     }
 
-    /// What `bank` has paid its depositors over the order's window, `None` while its readings do
-    /// not reach back that far, and its rate model as of now.
-    pub async fn supply_model(&self, bank: &BankFixture) -> (Option<I80F48>, NativeRateModel) {
-        self.test_f
-            .marginfi_group
-            .try_accrue_interest(bank)
-            .await
-            .unwrap();
-        let state = bank.load().await;
-        let window = self.order_state().await.window_seconds;
-        let index = yield_index_of(&state, I80F48::ONE).unwrap();
-        let realized = maybe_realized_supply_apr(&state, window, index, self.now).unwrap();
-        (realized, NativeRateModel::new(&state).unwrap())
+    /// Whether the order may open at each size, at the `premium` that size leaves.
+    async fn fits(&self, premium: impl Fn(u64) -> I80F48) -> impl Fn(u64) -> bool {
+        let rates_at = self.rates_after_fill().await;
+        let order = self.order_state().await;
+        move |size| order.may_open(rates_at(size), premium(size))
+    }
+
+    /// The largest open the order's triggers admit at the `premium` each size leaves.
+    async fn largest_open(&self, premium: impl Fn(u64) -> I80F48) -> u64 {
+        let rates_at = self.rates_after_fill().await;
+        let top = self.open_bound().await;
+        let order = self.order_state().await;
+        largest_open_by_triggers(
+            &order,
+            top,
+            |size| Ok::<_, ()>(rates_at(size)),
+            |size| Ok(premium(size)),
+        )
+        .unwrap()
     }
 
     /// The most an open may take before the order's amount stops it, or the bank's liquidity when
-    /// the order fills to health, and the step a search down from there takes.
-    async fn open_bound(&self) -> (u64, u64) {
+    /// the order fills to health.
+    async fn open_bound(&self) -> u64 {
         let order = self.order_state().await;
-        if !order.fills_to_health() {
-            return (order.remaining(), order.granule());
+        if order.fills_to_health() {
+            let unlent = available_liquidity(&self.usdc().load().await);
+            unlent.unwrap().floor().to_num()
+        } else {
+            order.remaining()
         }
-        let bank = self.usdc().load().await;
-        let top: u64 = bank.get_available_liquidity().unwrap().floor().to_num();
-        (top, (top / 100).max(1))
     }
 
     /// The largest open the order's triggers admit at the premium it will pay.
     pub async fn max_fill(&self) -> u64 {
-        let fits = self.fits(self.premium_after_fill().await).await;
-        let (top, granule) = self.open_bound().await;
-        largest_fit(top, granule, fits)
+        self.largest_open(self.premium_after_fill().await).await
+    }
+
+    /// The largest open the order's triggers admit at the premium the keeper's reader prices.
+    pub async fn max_fill_at_the_oracles(&self) -> u64 {
+        self.largest_open(self.premium_after_open().await).await
     }
 
     /// The largest open whose spot rate plus `premium` still prices under the order's level.
     pub async fn max_fill_at(&self, premium: I80F48) -> u64 {
-        let fits = self.fits(move |_| premium).await;
-        let (top, granule) = self.open_bound().await;
-        largest_fit(top, granule, fits)
+        self.largest_open(move |_| premium).await
     }
 
     /// The smallest open that prices under the order's level at the premium it will pay. More
@@ -1507,9 +1428,9 @@ impl BorrowOrderFixture {
         lo
     }
 
-    /// The room an open of each size leaves under the order's health buffer, as the order stands.
-    /// A fill that deposits goes into the first destination.
-    pub async fn room_by_health(&self) -> impl Fn(u64) -> Option<u64> {
+    /// The keeper's readers of an open, as the order stands, and the asset shares the deposit of
+    /// each size books. A fill that deposits goes into the first destination.
+    async fn open_model(&self) -> (OpenModel, impl Fn(u64) -> I80F48) {
         self.sync().await;
         let order = self.order_state().await;
         let destination = self.destinations.first();
@@ -1522,21 +1443,56 @@ impl BorrowOrderFixture {
             None => None,
         };
         let asset_bank = destination.map(|bank| bank.key);
-        let room = self.account_f.open_room_model(order.bank, asset_bank).await;
-        move |fill| {
-            let booked = match &state {
-                Some(state) => state.get_asset_shares(I80F48::from_num(fill)).unwrap(),
-                None => I80F48::ZERO,
-            };
-            room(fill, booked)
-        }
+        let model = self.account_f.open_model(order.bank, asset_bank).await;
+        let booked = move |fill: u64| match &state {
+            Some(state) => state.get_asset_shares(I80F48::from_num(fill)).unwrap(),
+            None => I80F48::ZERO,
+        };
+        (model, booked)
     }
 
-    /// [`full_fills`] of the order as it stands.
-    pub async fn fills_by_health(&self) -> (u64, u64) {
+    /// The room an open of each size leaves under the order's health buffer, as the order stands.
+    pub async fn room_by_health(&self) -> impl Fn(u64) -> Option<u64> {
+        let (model, booked) = self.open_model().await;
+        move |fill| model.room(fill, booked(fill))
+    }
+
+    /// The largest open that leaves the account the health buffer, as the order stands.
+    pub async fn most_by_health(&self) -> u64 {
         let room = self.room_by_health().await;
-        let (top, _) = self.open_bound().await;
-        full_fills(&self.order_state().await, top, room)
+        largest_holding(self.open_bound().await, |fill| room(fill).is_some())
+    }
+
+    /// The largest open the account passes initial health with, as the order stands.
+    pub async fn most_by_initial_health(&self) -> u64 {
+        let (model, booked) = self.open_model().await;
+        largest_holding(self.open_bound().await, |fill| {
+            let (assets, liabilities) = model.health(fill, booked(fill));
+            assets >= liabilities
+        })
+    }
+
+    /// The premium the order's debt pays once an open of each size lands, as the keeper's reader
+    /// prices it at the oracles.
+    pub async fn premium_after_open(&self) -> impl Fn(u64) -> I80F48 {
+        let (model, booked) = self.open_model().await;
+        move |fill| model.premium_apr(fill, booked(fill))
+    }
+
+    /// Whether the deposit of an open of `fill` keeps every other debt's premium, as the keeper's
+    /// reader judges it at the oracles.
+    pub async fn open_keeps_other_premiums(&self, fill: u64) -> bool {
+        let (model, booked) = self.open_model().await;
+        model.keeps_other_premiums(fill, booked(fill))
+    }
+
+    /// What an open of `fill` to the account's health is measured against, as the order stands:
+    /// what the order holds with it plus the room it leaves.
+    pub async fn open_total(&self, fill: u64) -> u64 {
+        let room = self.room_by_health().await;
+        self.order_state()
+            .await
+            .open_total(fill, room(fill).unwrap())
     }
 
     /// Set SOL's price and its average to `native`, in the oracle's units, with no confidence band.
@@ -1568,20 +1524,12 @@ impl BorrowOrderFixture {
         Ok((assets.into(), liabilities.into()))
     }
 
-    /// The bank's realized borrow APR over the order's window and its spot rate, both as of now.
-    pub async fn bank_rates(&self) -> (I80F48, I80F48) {
+    /// The bank's borrow APR with `extra` more USDC atoms borrowed from it, as of now.
+    pub async fn rate_with(&self) -> impl Fn(u64) -> I80F48 {
         self.sync().await;
-        let order = self.order_state().await;
         let bank = self.usdc().load().await;
         let group = self.test_f.marginfi_group.load().await;
-        let realized = realized_borrow_apr(
-            &bank,
-            order.window_seconds,
-            debt_index_of(&bank, I80F48::ONE).unwrap(),
-            self.now,
-        )
-        .unwrap();
-        (realized, borrow_rate_at(&bank, &group, 0).unwrap())
+        move |extra| borrow_rate_at(&bank, &group, extra).unwrap()
     }
 
     /// The variable-borrow premium APR the account pays on its USDC debt.
@@ -1593,6 +1541,22 @@ impl BorrowOrderFixture {
             .get_balance(&key)
             .and_then(|b| b.premium_apr(&key, &bank))
             .unwrap_or(I80F48::ZERO)
+    }
+
+    /// The premium the account's USDC debt has run up and not yet paid, in native units.
+    pub async fn premium_accrued(&self) -> I80F48 {
+        self.sync().await;
+        let account = self.account_f.load().await;
+        let (key, bank) = (self.usdc().key, self.usdc().load().await);
+        let balance = account.lending_account.get_balance(&key).unwrap();
+        let owed = bank.get_liability_amount(balance.liability_shares.into());
+        accrued_premium_total(
+            owed.unwrap(),
+            balance.premium_rate_snapshot,
+            balance.premium_outstanding.into(),
+            premium_elapsed_seconds(balance, bank.premium_activated_at, self.now as u64),
+        )
+        .unwrap()
     }
 
     /// The borrower takes `ui` USDC by hand, outside the order.
@@ -1685,16 +1649,6 @@ impl BorrowOrderFixture {
         principal.round().to_num::<u64>()
     }
 
-    /// A close that repays `ui` USDC out of the keeper's own float and withdraws nothing.
-    pub async fn close_from_own_funds(&self, ui: f64) -> Result<(), BanksClientError> {
-        let ixs = [
-            self.start_close_ix(),
-            self.repay_ix(self.usdc(), ui, false).await,
-            self.end_close_ix(vec![]).await,
-        ];
-        self.process(&ixs, &self.keeper).await
-    }
-
     /// A third party borrows `fraction` of the float, funded to repay in full later.
     pub async fn spike_utilization(
         &self,
@@ -1754,17 +1708,16 @@ impl BorrowOrderFixture {
         Ok(())
     }
 
-    /// Open the round trip, then hold 90% utilization for a window (252% on the test curve).
+    /// Open the round trip, then hold 80% utilization for six hours.
     pub async fn open_then_spike(&mut self) -> anyhow::Result<(MarginfiAccountFixture, Pubkey)> {
-        self.advance(WINDOW).await;
         self.fill(1_000.0).await?;
         self.come_due().await
     }
 
-    /// Hold the borrow bank over the tests' close level for a window.
+    /// Hold the borrow bank over the tests' close level for six hours, so the debt accrues at it.
     pub async fn come_due(&mut self) -> anyhow::Result<(MarginfiAccountFixture, Pubkey)> {
         let driver = self.spike_utilization(0.8).await?;
-        self.advance(WINDOW).await;
+        self.advance(SIX_HOURS).await;
         Ok(driver)
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     assert_struct_align, assert_struct_size,
-    constants::{discriminators, BORROW_ORDER_FILL_GRANULE_BPS, BORROW_ORDER_HEALTH_BUFFER},
+    constants::{discriminators, BORROW_ORDER_HEALTH_BUFFER},
 };
 use fixed::types::I80F48;
 
@@ -22,7 +22,7 @@ pub const MAX_BORROW_ORDER_DESTINATIONS: usize = MAX_ALLOWED_BANKS;
 
 // A persistent order on a borrow of `amount` from `bank`: its open triggers borrow while the cost
 // is low, its close triggers repay once it is high. With no open trigger it takes over a borrow.
-assert_struct_size!(BorrowOrder, 552);
+assert_struct_size!(BorrowOrder, 536);
 assert_struct_align!(BorrowOrder, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -40,19 +40,12 @@ pub struct BorrowOrder {
     /// Borrowed so far, or taken over. `amount - filled` is what a further fill may take, unless
     /// the order fills to the account's health.
     pub filled: u64,
-    /// Unix timestamp (seconds) of the last fill.
-    pub last_exec_timestamp: i64,
     /// Borrow APR, the account's variable-borrow premium included, under which a fill may open.
     /// Encoded via `milli_to_u32` (0-1000%). Zero sets no level.
     pub open_below_apr: u32,
     /// Borrow APR, premium included, over which the borrow is repaid: from the destination bank,
     /// or by selling `collateral_bank`'s deposit. Zero sets no level.
     pub close_above_apr: u32,
-    /// Minimum wall-clock seconds between fills.
-    pub cooldown_seconds: u32,
-    /// Shortest span the realized rate is measured over: the bank's youngest reading at least
-    /// this old is the start of the span.
-    pub window_seconds: u32,
     /// Bit 0 (`DESTINATION_WALLET`) - borrowed funds go to the authority's ATA.
     /// Bit 1 (`FILL_TO_HEALTH`) - opens are measured against the account's health and set `amount`.
     pub flags: u8,
@@ -69,8 +62,8 @@ pub struct BorrowOrder {
     /// Liability shares in `bank` the order's fills hold, net of its closes. Interest included,
     /// this is the most a close may repay.
     pub liability_shares: WrappedI80F48,
-    /// Lamports paid to the keeper from the account's fee pool for each open and each close, as far
-    /// as the pool's spendable balance goes.
+    /// Lamports paid to the keeper from the account's fee pool for an open or a close of all the
+    /// order is measured against, and in proportion for less, as far as the pool's balance goes.
     pub keeper_tip: u64,
     /// The rebalance order a reverse order is placed with, which moves its deposit between
     /// `destination_banks` and closes with it. Default for any other order.
@@ -184,27 +177,6 @@ impl BorrowOrder {
         paid_value.checked_mul(I80F48::ONE.checked_add(u32_to_centi(self.max_slippage))?)
     }
 
-    /// The least debt, by value, a close must pay for collateral worth `collateral_value`: the
-    /// inverse of `collateral_allowance`. `None` on overflow.
-    pub fn collateral_cover(&self, collateral_value: I80F48) -> Option<I80F48> {
-        collateral_value.checked_div(I80F48::ONE.checked_add(u32_to_centi(self.max_slippage))?)
-    }
-
-    /// The debt a close could repay, out of `closable` worth `closable_value`, by selling
-    /// collateral worth `sellable_value` at the max slippage. `None` on overflow.
-    pub fn reachable_by_sale(
-        &self,
-        closable: I80F48,
-        closable_value: I80F48,
-        sellable_value: I80F48,
-    ) -> Option<I80F48> {
-        let cover_value = self.collateral_cover(sellable_value)?;
-        if cover_value >= closable_value {
-            return Some(closable);
-        }
-        closable.checked_mul(cover_value.checked_div(closable_value)?)
-    }
-
     /// The keeper's tip for an open or close that moved `moved` of the `total` it is measured
     /// against, as far as `spendable` lamports go.
     pub fn tip_for(&self, moved: u64, total: u64, spendable: u64) -> u64 {
@@ -223,12 +195,6 @@ impl BorrowOrder {
     /// Native tokens a further fill may still take, unless the order fills to the account's health.
     pub fn remaining(&self) -> u64 {
         self.amount.saturating_sub(self.filled)
-    }
-
-    /// Whether `cooldown_seconds` has passed since the last fill.
-    pub fn cooldown_elapsed(&self, now: i64) -> bool {
-        self.last_exec_timestamp == 0
-            || now.saturating_sub(self.last_exec_timestamp) >= i64::from(self.cooldown_seconds)
     }
 
     /// Whether the bank's `borrow_apr` plus the account's `premium_apr` is under the open level.
@@ -273,7 +239,7 @@ impl BorrowOrder {
     }
 
     /// The open triggers `rates` meet at `premium_apr`: the level, and the spread.
-    fn open_triggers_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> (bool, bool) {
+    pub fn open_triggers_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> (bool, bool) {
         let spread = rates.supply_apr.is_some_and(|supply_apr| {
             self.over_open_spread(supply_apr, rates.borrow_apr, premium_apr)
         });
@@ -281,44 +247,49 @@ impl BorrowOrder {
     }
 
     /// Whether `rates` meet a close trigger at `premium_apr`: over the level, or under the spread.
-    fn close_trigger_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> bool {
+    pub fn close_trigger_met(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> bool {
         self.over_close_level(rates.borrow_apr, premium_apr)
             || rates.supply_apr.is_some_and(|supply_apr| {
                 self.under_close_spread(supply_apr, rates.borrow_apr, premium_apr)
             })
     }
 
-    /// Whether a fill may open on the window's `realized` rates and the `spot` rates it leaves:
-    /// at `premium_apr` both meet the same open trigger and neither meets a close trigger.
-    pub fn may_open(
+    /// Whether a fill may open on the `rates` it leaves: at `premium_apr` they meet an open
+    /// trigger, under the level or over the spread, and no close trigger.
+    pub fn may_open(&self, rates: BorrowOrderRates, premium_apr: I80F48) -> bool {
+        let (level, spread) = self.open_triggers_met(rates, premium_apr);
+        (level || spread) && !self.close_trigger_met(rates, premium_apr)
+    }
+
+    /// Whether `actual` is within `dust` of `expected`. `None` on overflow.
+    pub fn within_dust(actual: I80F48, expected: I80F48, dust: I80F48) -> Option<bool> {
+        Some(actual.checked_sub(expected)?.abs() <= dust)
+    }
+
+    /// Whether a close that paid `paid` withdrew no more than that from the order's deposit, past
+    /// the `dust` its legs may leave. `None` on overflow.
+    pub fn withdrawal_within_payment(
+        withdrawn: I80F48,
+        paid: I80F48,
+        dust: I80F48,
+    ) -> Option<bool> {
+        Some(withdrawn <= paid.checked_add(dust)?)
+    }
+
+    /// Whether a sale of collateral worth `collateral_value` stays within the order's max slippage
+    /// for a payment worth `paid_value`. `None` on overflow.
+    pub fn sale_within_slippage(
         &self,
-        realized: BorrowOrderRates,
-        spot: BorrowOrderRates,
-        premium_apr: I80F48,
-    ) -> bool {
-        let (level, spread) = self.open_triggers_met(realized, premium_apr);
-        let (level_spot, spread_spot) = self.open_triggers_met(spot, premium_apr);
-        ((level && level_spot) || (spread && spread_spot))
-            && !self.close_trigger_met(realized, premium_apr)
-            && !self.close_trigger_met(spot, premium_apr)
+        collateral_value: I80F48,
+        paid_value: I80F48,
+    ) -> Option<bool> {
+        Some(collateral_value <= self.collateral_allowance(paid_value)?)
     }
 
     /// Liability shares a close may repay: what the order's fills hold, capped at what the account
     /// still holds in the bank.
     pub fn closable_shares(&self, account_shares: I80F48) -> I80F48 {
         I80F48::from(self.liability_shares).min(account_shares)
-    }
-
-    /// The slack a fill is allowed: [`Self::granule_of`] its `amount`.
-    pub fn granule(&self) -> u64 {
-        Self::granule_of(self.amount)
-    }
-
-    /// The slack a fill measured against `total` is allowed: `BORROW_ORDER_FILL_GRANULE_BPS` of
-    /// it, at least one unit.
-    pub fn granule_of(total: u64) -> u64 {
-        let granule = u128::from(total) * u128::from(BORROW_ORDER_FILL_GRANULE_BPS) / 10_000;
-        u64::try_from(granule).unwrap_or(u64::MAX).max(1)
     }
 
     /// `value` with the health buffer on top: `value * (1 + BORROW_ORDER_HEALTH_BUFFER)`. `None`
@@ -344,6 +315,20 @@ impl BorrowOrder {
         Some(room.checked_to_num::<u64>().unwrap_or(u64::MAX))
     }
 
+    /// The room an open of `opened` leaves under the health buffer, from the account's `(assets,
+    /// liabilities)` after it and with one more counted. `Some(None)` past the buffer.
+    pub fn room_from_totals(
+        opened: u64,
+        plain: (I80F48, I80F48),
+        one_more: (I80F48, I80F48),
+    ) -> Option<Option<u64>> {
+        let health = plain.0.checked_sub(Self::with_health_buffer(plain.1)?)?;
+        let deposit_worth = one_more.0.checked_sub(plain.0)?;
+        let debt_worth = one_more.1.checked_sub(plain.1)?;
+        let cost = Self::with_health_buffer(debt_worth)?.checked_sub(deposit_worth)?;
+        Some(Self::room_by_health(opened, health, cost))
+    }
+
     /// What an open of `opened` is measured against: `amount`, or for an order that fills to the
     /// account's health, what it holds with the open plus the `room` its health leaves.
     pub fn open_total(&self, opened: u64, room: u64) -> u64 {
@@ -353,42 +338,20 @@ impl BorrowOrder {
             self.amount
         }
     }
-
-    /// The least an open measured against `total` may borrow: a granule of it, or all that an
-    /// order with an amount has left.
-    pub fn open_floor(&self, total: u64) -> u64 {
-        let granule = Self::granule_of(total);
-        if self.fills_to_health() {
-            granule
-        } else {
-            granule.min(self.remaining())
-        }
-    }
-
-    /// The least a close may repay when `reachable` is what the destination can put toward the
-    /// debt: all of it up to a granule, otherwise all but one granule.
-    pub fn close_floor(&self, reachable: I80F48) -> u64 {
-        let reachable: u64 = reachable.floor().to_num();
-        let granule = self.granule();
-        reachable
-            .saturating_sub(granule)
-            .max(reachable.min(granule))
-    }
 }
 
-/// One reading of the rates a borrow order is judged on: realized over its window, or as they
-/// stand once a fill has landed.
+/// The rates a borrow order is judged on, as they stand.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BorrowOrderRates {
     /// The bank's borrow APR, before the account's premium.
     pub borrow_apr: I80F48,
     /// The supply APR of the bank the funds are deposited into. `None` where it is not read: the
-    /// order has no spread, or the bank has no reading as old as the window.
+    /// order has no spread.
     pub supply_apr: Option<I80F48>,
 }
 
-// Per-fill state a `start_borrow_order_*` records so the matching `end` can prove what actually
-// moved. Created and closed inside one transaction, so none exist between them.
+// Per-fill state a `start_borrow_order_*` records for the matching `end`. Created and closed
+// inside one transaction.
 assert_struct_size!(BorrowOrderRecord, 1080);
 assert_struct_align!(BorrowOrderRecord, 8);
 #[repr(C)]
@@ -405,8 +368,9 @@ pub struct BorrowOrderRecord {
     pub pre_liability_shares: WrappedI80F48,
     /// Asset shares in `asset_bank` before the fill. Zero for a wallet order's open.
     pub pre_asset_shares: WrappedI80F48,
-    /// The realized borrow APR that opened the fill.
-    pub realized_apr: WrappedI80F48,
+    /// The bank's borrow APR at the start of a close, which the close is gated on. Zero for an
+    /// open.
+    pub spot_apr: WrappedI80F48,
     /// The variable-borrow premium APR the order's debt paid at start, which a close is gated on.
     pub premium_apr: WrappedI80F48,
     /// The borrow bank's `collected_premium_outstanding` before the fill; a close's repay settles
@@ -443,8 +407,8 @@ mod tests {
         o
     }
 
-    /// Both levels are strict, so a rate sitting exactly on one neither opens nor closes, and the
-    /// gap between them is where the order rests.
+    /// Both levels are strict: a rate sitting exactly on one neither opens nor closes. The order
+    /// rests in the gap between them.
     #[test]
     fn the_open_and_close_levels_are_strict() {
         let o = order(500, Some(1_500));
@@ -496,7 +460,7 @@ mod tests {
         assert!(!o.under_close_spread(cost + close, apr, premium));
         assert!(o.under_close_spread(cost + close - I80F48::DELTA, apr, premium));
         // A deposit paid less than the borrow costs earns a negative spread, under any close.
-        assert!(BorrowOrder::spread(I80F48::ZERO, apr, premium) < I80F48::ZERO);
+        assert_eq!(BorrowOrder::spread(I80F48::ZERO, apr, premium), -cost);
         assert!(o.under_close_spread(I80F48::ZERO, apr, premium));
         assert!(o.has_close_side());
     }
@@ -508,37 +472,29 @@ mod tests {
         }
     }
 
-    /// An open needs the window's rates and the rates the fill leaves to clear the same trigger.
     #[test]
-    fn an_open_needs_both_readings_to_clear_the_same_trigger() {
+    fn an_open_needs_the_rates_it_leaves_to_clear_the_level_or_the_spread() {
         let mut o = order(500, None);
         o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
         let level = u32_to_milli(o.open_below_apr);
         let spread = u32_to_milli(o.open_above_spread);
         let none = I80F48::ZERO;
         let under = level - I80F48::DELTA;
-        // Over the level, a reading clears the spread once the deposit is paid this much.
+        // Over the level, the rates clear the spread once the deposit is paid this much.
         let over = level + I80F48::ONE;
         let (wide, narrow) = (Some(over + spread + I80F48::DELTA), Some(over + spread));
 
-        assert!(o.may_open(rates(under, None), rates(under, None), none));
-        assert!(!o.may_open(rates(level, None), rates(under, None), none));
-        assert!(!o.may_open(rates(under, None), rates(level, None), none));
-        assert!(o.may_open(rates(over, wide), rates(over, wide), none));
-        assert!(!o.may_open(rates(over, narrow), rates(over, wide), none));
-        assert!(!o.may_open(rates(over, wide), rates(over, narrow), none));
-        // The level on one reading and the spread on the other clear neither.
-        let level_only = rates(under, Some(under + spread));
-        assert!(!o.may_open(level_only, rates(over, wide), none));
-        assert!(!o.may_open(rates(over, wide), level_only, none));
-        // A destination with no reading a window old opens nothing on the spread.
-        assert!(!o.may_open(rates(over, None), rates(over, wide), none));
+        assert!(o.may_open(rates(under, None), none));
+        assert!(!o.may_open(rates(level, None), none));
+        assert!(o.may_open(rates(over, wide), none));
+        assert!(!o.may_open(rates(over, narrow), none));
+        // A supply rate that is not read opens nothing on the spread.
+        assert!(!o.may_open(rates(over, None), none));
     }
 
-    /// An open is refused while either reading meets a close trigger, each as strict as it is
-    /// alone.
+    /// An open is refused while its rates meet a close trigger, each as strict as it is alone.
     #[test]
-    fn an_open_is_refused_while_either_reading_meets_a_close_trigger() {
+    fn an_open_is_refused_while_its_rates_meet_a_close_trigger() {
         let premium = I80F48::from_num(0.01);
         let rate = |bps: u32| {
             u32_to_milli(milli_to_u32(
@@ -552,22 +508,16 @@ mod tests {
         let apr = I80F48::from_num(0.02);
         let on = Some(apr + premium + rate(100));
         let short = on.map(|supply| supply - I80F48::DELTA);
-        assert!(o.may_open(rates(apr, on), rates(apr, on), premium));
-        assert!(!o.may_open(rates(apr, short), rates(apr, on), premium));
-        assert!(!o.may_open(rates(apr, on), rates(apr, short), premium));
-        // The window's supply rate is unread: the spread is judged on what the fill leaves.
-        assert!(o.may_open(rates(apr, None), rates(apr, on), premium));
-        assert!(!o.may_open(rates(apr, None), rates(apr, short), premium));
+        assert!(o.may_open(rates(apr, on), premium));
+        assert!(!o.may_open(rates(apr, short), premium));
 
         // Opens on a spread, closes on a level: the deposit is paid 50% throughout.
         let mut o = order(0, Some(1_000));
         o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
         let supply = Some(I80F48::from_num(0.5));
         let on = rate(1_000) - premium;
-        let past = on + I80F48::DELTA;
-        assert!(o.may_open(rates(on, supply), rates(on, supply), premium));
-        assert!(!o.may_open(rates(past, supply), rates(on, supply), premium));
-        assert!(!o.may_open(rates(on, supply), rates(past, supply), premium));
+        assert!(o.may_open(rates(on, supply), premium));
+        assert!(!o.may_open(rates(on + I80F48::DELTA, supply), premium));
     }
 
     #[test]
@@ -598,45 +548,102 @@ mod tests {
         let paid = I80F48::from_num(5_000);
         // No slippage: collateral worth exactly what was paid.
         assert_eq!(o.collateral_allowance(paid), Some(paid));
-        assert_eq!(o.collateral_cover(paid), Some(paid));
 
         o.max_slippage = crate::types::centi_to_u32(I80F48::from_num(0.25));
         let slippage = u32_to_centi(o.max_slippage);
-        let allowance = o.collateral_allowance(paid).unwrap();
-        assert_eq!(allowance, paid * (I80F48::ONE + slippage));
-        // Collateral worth the allowance repays what was paid, to the last bit of the division.
-        let cover = o.collateral_cover(allowance).unwrap();
-        assert!((cover - paid).abs() <= I80F48::DELTA * 2);
-        // The whole deposit sold at 100% slippage repays half its worth.
+        assert_eq!(
+            o.collateral_allowance(paid),
+            Some(paid * (I80F48::ONE + slippage))
+        );
+        // At 100% slippage a close may take twice the payment's worth.
         o.max_slippage = u32::MAX;
-        assert_eq!(o.collateral_cover(paid), Some(paid / 2));
-        assert_eq!(o.collateral_allowance(I80F48::MAX), None);
+        assert_eq!(o.collateral_allowance(paid), Some(paid * 2));
+        // The allowance fills the type from half of `I80F48::MAX`, about $3e23.
+        let most = I80F48::MAX / 2;
+        assert_eq!(o.collateral_allowance(most), Some(most * 2));
+        assert_eq!(o.collateral_allowance(most + I80F48::ONE), None);
     }
 
     #[test]
-    fn a_sale_reaches_the_debt_its_collateral_covers_and_no_more_than_the_order_owes() {
+    fn the_open_triggers_are_reported_apart() {
+        let mut o = order(500, None);
+        o.open_above_spread = milli_to_u32(I80F48::from_num(200) / I80F48::from_num(10_000));
+        let (level, spread) = (
+            u32_to_milli(o.open_below_apr),
+            u32_to_milli(o.open_above_spread),
+        );
+        let none = I80F48::ZERO;
+        let (under, over) = (level - I80F48::DELTA, level + I80F48::ONE);
+        let wide = Some(over + spread + I80F48::DELTA);
+        assert_eq!(o.open_triggers_met(rates(under, None), none), (true, false));
+        assert_eq!(o.open_triggers_met(rates(over, wide), none), (false, true));
+        assert_eq!(
+            o.open_triggers_met(rates(under, Some(under + spread + I80F48::DELTA)), none),
+            (true, true)
+        );
+        assert_eq!(o.open_triggers_met(rates(over, None), none), (false, false));
+    }
+
+    #[test]
+    fn a_fills_legs_may_differ_by_the_dust_and_no_more() {
+        let n = |v: i64| I80F48::from_num(v);
+        assert_eq!(
+            BorrowOrder::within_dust(n(1_002), n(1_000), n(2)),
+            Some(true)
+        );
+        assert_eq!(
+            BorrowOrder::within_dust(n(1_003), n(1_000), n(2)),
+            Some(false)
+        );
+        assert_eq!(BorrowOrder::within_dust(n(998), n(1_000), n(2)), Some(true));
+        assert_eq!(
+            BorrowOrder::within_dust(n(997), n(1_000), n(2)),
+            Some(false)
+        );
+        assert_eq!(BorrowOrder::within_dust(I80F48::MAX, n(-1), n(2)), None);
+
+        // A close may take back what it paid and the dust, and no more.
+        let within = BorrowOrder::withdrawal_within_payment;
+        assert_eq!(within(n(1_002), n(1_000), n(2)), Some(true));
+        assert_eq!(within(n(1_003), n(1_000), n(2)), Some(false));
+        assert_eq!(within(n(400), n(1_000), n(2)), Some(true));
+        assert_eq!(within(n(400), I80F48::MAX, n(2)), None);
+    }
+
+    #[test]
+    fn a_sale_stays_within_slippage_up_to_the_allowance() {
         let mut o = order(500, Some(1_200));
         o.max_slippage = u32::MAX;
-        let reach = |closable: u64, closable_value: u64, sellable_value: u64| {
-            o.reachable_by_sale(
-                I80F48::from_num(closable),
-                I80F48::from_num(closable_value),
-                I80F48::from_num(sellable_value),
-            )
-        };
-        // At 100% slippage, collateral worth 2,000 covers 1,000 of debt: all of it, on the line.
-        assert_eq!(reach(5_000, 1_000, 2_000), Some(I80F48::from_num(5_000)));
-        assert_eq!(reach(5_000, 1_000, 4_000), Some(I80F48::from_num(5_000)));
-        // Collateral worth 1,000 covers half the debt's worth, so half the debt.
-        assert_eq!(reach(5_000, 1_000, 1_000), Some(I80F48::from_num(2_500)));
-        assert_eq!(reach(5_000, 1_000, 0), Some(I80F48::ZERO));
-
-        // The largest debt a balance holds, worth a trillion dollars, half covered: no overflow.
-        let trillion = 1_000_000_000_000;
+        let paid = I80F48::from_num(5_000);
+        // At 100% slippage the allowance is twice the payment's worth.
+        assert_eq!(o.sale_within_slippage(paid * 2, paid), Some(true));
         assert_eq!(
-            reach(u64::MAX, trillion, trillion),
-            Some(I80F48::from_num(u64::MAX) / 2)
+            o.sale_within_slippage(paid * 2 + I80F48::DELTA, paid),
+            Some(false)
         );
+        assert_eq!(o.sale_within_slippage(paid, I80F48::MAX), None);
+    }
+
+    #[test]
+    fn the_room_from_totals_prices_one_more_open_against_the_health_left() {
+        let totals = |assets: i64, liabilities: i64| {
+            (I80F48::from_num(assets), I80F48::from_num(liabilities))
+        };
+        // $1,000 of assets against $500 owed leaves 1,000 - 550 = 450 of health. One more open
+        // of 250 adds $250 of debt, which costs 275: 450 / 275 * 250 = 409 fit.
+        let room = |plain, one_more| BorrowOrder::room_from_totals(250, plain, one_more);
+        assert_eq!(
+            room(totals(1_000, 500), totals(1_000, 750)),
+            Some(Some(409))
+        );
+        // A deposit worth $100 comes with it, which leaves a cost of 175: 642 fit.
+        assert_eq!(
+            room(totals(1_000, 500), totals(1_100, 750)),
+            Some(Some(642))
+        );
+        // $549 of assets is one short of the buffer on $500.
+        assert_eq!(room(totals(549, 500), totals(549, 750)), Some(None));
+        assert_eq!(room((I80F48::MAX, I80F48::MAX), totals(0, 0)), None);
     }
 
     #[test]
@@ -673,26 +680,10 @@ mod tests {
         assert!(o.fills_to_health());
         // An open is measured against what the order holds with it, plus the room left.
         assert_eq!(o.open_total(25_000, 35_000), 100_000);
-        assert_eq!(BorrowOrder::granule_of(o.open_total(25_000, 35_000)), 1_000);
         assert_eq!(o.open_total(25_000, u64::MAX), u64::MAX);
         // Outside an open, against the amount its last open set.
         o.amount = 40_000;
-        assert_eq!((o.remaining(), o.granule()), (0, 400));
-    }
-
-    #[test]
-    fn the_least_an_open_may_borrow_is_a_granule_or_what_an_amount_has_left() {
-        let mut o = order(500, None);
-        o.amount = 100_000;
-        o.filled = 40_000;
-        assert_eq!(o.open_floor(o.amount), 1_000);
-        o.filled = 99_400;
-        assert_eq!(o.open_floor(o.amount), 600);
-        // An order that fills to health is held to a granule of its total, whatever it holds.
-        o.flags |= BorrowOrder::FILL_TO_HEALTH;
-        assert_eq!(o.open_floor(100_000), 1_000);
-        o.filled = 100_000;
-        assert_eq!(o.open_floor(100_000), 1_000);
+        assert_eq!(o.remaining(), 0);
     }
 
     #[test]
@@ -704,17 +695,13 @@ mod tests {
             buffered(1_000),
             Some(I80F48::from_num(1_000) * (I80F48::ONE + tenth))
         );
-        assert_eq!(BorrowOrder::with_health_buffer(I80F48::MAX), None);
-    }
-
-    #[test]
-    fn the_cooldown_gates_from_the_last_fill_only() {
-        let mut o = order(500, None);
-        o.cooldown_seconds = 600;
-        assert!(o.cooldown_elapsed(5));
-        o.last_exec_timestamp = 1_000;
-        assert!(!o.cooldown_elapsed(1_599));
-        assert!(o.cooldown_elapsed(1_600));
+        // The buffered value fills the type from `I80F48::MAX / 1.1`, about $5.5e23.
+        let most = I80F48::MAX / (I80F48::ONE + tenth);
+        assert_eq!(
+            BorrowOrder::with_health_buffer(most),
+            Some(most * (I80F48::ONE + tenth))
+        );
+        assert_eq!(BorrowOrder::with_health_buffer(most + I80F48::ONE), None);
     }
 
     #[test]
@@ -731,24 +718,6 @@ mod tests {
             o.closable_shares(I80F48::from_num(250)),
             I80F48::from_num(250)
         );
-    }
-
-    #[test]
-    fn the_close_floor_leaves_at_most_a_granule_and_never_admits_dust() {
-        let mut o = order(500, None);
-        o.amount = 100_000;
-        assert_eq!(o.granule(), 1_000);
-        let f = |reachable: u64| o.close_floor(I80F48::from_num(reachable));
-        assert_eq!(f(50_000), 49_000);
-        // Within two granules the floor is a whole granule; under one it is everything reachable.
-        assert_eq!(f(1_500), 1_000);
-        assert_eq!(f(500), 500);
-        assert_eq!(f(0), 0);
-        // The granule keeps the amount's full precision, and a tiny order still has one unit.
-        o.amount = 19_999;
-        assert_eq!(o.granule(), 199);
-        o.amount = 50;
-        assert_eq!(o.granule(), 1);
     }
 
     #[test]
