@@ -18,7 +18,9 @@ use marginfi_type_crate::pdas::{
 use marginfi_type_crate::{
     constants::{INTEREST_MAX_WINDOW_SECONDS, REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED},
     pdas::{derive_juplend_rate_model, derive_juplend_token_reserve},
-    types::{InterestTriggerConfig, OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48},
+    types::{
+        Bank, InterestTriggerConfig, OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48,
+    },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::sysvar;
@@ -505,6 +507,12 @@ impl RebalanceFixture {
             .try_pulse_bank_price_cache(bank)
             .await?;
         Ok(())
+    }
+
+    /// Accrue `bank` and load it. A move in the same second prices the bank exactly as loaded.
+    pub async fn accrue(&self, bank: &BankFixture) -> anyhow::Result<Bank> {
+        self.test_f.marginfi_group.try_accrue_interest(bank).await?;
+        Ok(bank.load().await)
     }
 
     /// Stream `amount` native USDC units of same-mint emissions into `bank` over `seconds`.

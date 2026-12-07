@@ -373,12 +373,8 @@ async fn rebalance_prices_a_native_destinations_stream_at_the_margin(
     .await?;
     f.advance_clock(TEST_WINDOW).await;
 
-    // Accrued at this second, the move prices the destination exactly as loaded here.
-    f.test_f
-        .marginfi_group
-        .try_accrue_interest(&f.dst_bank_f)
-        .await?;
-    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?.rate_at(DEPOSIT_NATIVE)?;
+    let dst = f.accrue(&f.dst_bank_f).await?;
+    let landed = NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?;
     assert_moves_at_the_margin(&f, landed, steps, moves, DEPOSIT_USDC).await
 }
 
@@ -405,12 +401,8 @@ async fn rebalance_prices_a_native_sources_stream_at_the_margin(
     .await?;
     f.pin_clock(BASE_TS + streamed_for).await;
 
-    // Accrued at this second, the move prices both banks exactly as loaded here.
-    for bank in [&f.src_bank_f, &f.dst_bank_f] {
-        f.test_f.marginfi_group.try_accrue_interest(bank).await?;
-    }
-    let src_rate = NativeRateModel::new(&f.src_bank_f.load().await)?.rate_at(0)?;
-    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?
+    let src_rate = NativeRateModel::new(&f.accrue(&f.src_bank_f).await?)?.rate_at(0)?;
+    let landed = NativeRateModel::new(&f.accrue(&f.dst_bank_f).await?)?
         .rate_at((position * 1_000_000.0) as u64)?;
     assert_moves_at_the_margin(&f, landed - src_rate, steps, moves, position).await
 }
@@ -502,12 +494,7 @@ async fn rebalance_prices_a_native_destinations_target_at_the_margin(
         .await?;
     f.advance_clock(TEST_WINDOW).await;
 
-    // Accrued at this second, the move prices the destination exactly as loaded here.
-    f.test_f
-        .marginfi_group
-        .try_accrue_interest(&f.dst_bank_f)
-        .await?;
-    let mut dst = f.dst_bank_f.load().await;
+    let mut dst = f.accrue(&f.dst_bank_f).await?;
     let landed = NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?;
     dst.emissions_target_apr = 0;
     let lending = NativeRateModel::new(&dst)?.rate_at(DEPOSIT_NATIVE)?;
@@ -530,12 +517,7 @@ async fn rebalance_prices_a_native_destinations_target_for_no_more_than_a_day_of
         .await?;
     f.advance_clock(TEST_WINDOW).await;
 
-    // Accrued at this second, the move prices the destination exactly as loaded here.
-    f.test_f
-        .marginfi_group
-        .try_accrue_interest(&f.dst_bank_f)
-        .await?;
-    let dst = f.dst_bank_f.load().await;
+    let dst = f.accrue(&f.dst_bank_f).await?;
     let supply_after_move =
         dst.get_asset_amount(dst.total_asset_shares.into())? + I80F48::from_num(DEPOSIT_NATIVE);
     let landed =
@@ -562,13 +544,9 @@ async fn rebalance_prices_a_native_sources_target_at_the_margin(
     f.target_emissions(&f.src_bank_f, 2_000_000, source_apr)
         .await?;
 
-    // Accrued at this second, the move prices both banks exactly as loaded here.
-    for bank in [&f.src_bank_f, &f.dst_bank_f] {
-        f.test_f.marginfi_group.try_accrue_interest(bank).await?;
-    }
-    let src_rate = NativeRateModel::new(&f.src_bank_f.load().await)?.rate_at(0)?;
+    let src_rate = NativeRateModel::new(&f.accrue(&f.src_bank_f).await?)?.rate_at(0)?;
     assert_eq!(src_rate, u32_to_milli(source_apr));
-    let landed = NativeRateModel::new(&f.dst_bank_f.load().await)?.rate_at(DEPOSIT_NATIVE)?;
+    let landed = NativeRateModel::new(&f.accrue(&f.dst_bank_f).await?)?.rate_at(DEPOSIT_NATIVE)?;
     assert_moves_at_the_margin(&f, landed - src_rate, steps, moves, DEPOSIT_USDC).await
 }
 
@@ -690,12 +668,7 @@ async fn rebalance_prices_a_native_destinations_stream_for_no_more_than_a_day_of
         .await?;
     f.advance_clock(TEST_WINDOW).await;
 
-    // Accrued at this second, the move prices the destination exactly as loaded here.
-    f.test_f
-        .marginfi_group
-        .try_accrue_interest(&f.dst_bank_f)
-        .await?;
-    let dst = f.dst_bank_f.load().await;
+    let dst = f.accrue(&f.dst_bank_f).await?;
     let supply_after_move =
         dst.get_asset_amount(dst.total_asset_shares.into())? + I80F48::from_num(DEPOSIT_NATIVE);
     let landed =

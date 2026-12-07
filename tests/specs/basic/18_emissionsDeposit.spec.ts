@@ -470,6 +470,20 @@ describe("Same-bank deposit - T22", () => {
       TOKEN_2022_PROGRAM_ID
     );
 
+  const depositT22Streamed = (amount: BN) =>
+    program.methods
+      .lendingPoolEmissionsDepositStreamed(
+        amount,
+        new BN(EMISSIONS_STREAM_MIN_SECONDS)
+      )
+      .accounts({
+        bank: t22BankKeypair.publicKey,
+        depositor,
+        emissionsFundingAccount: t22FundingAccount(),
+        tokenProgram: TOKEN_2022_PROGRAM_ID,
+      })
+      .instruction();
+
   const depositT22Targeted = (amount: BN) =>
     program.methods
       .lendingPoolEmissionsDepositTargeted(amount)
@@ -593,20 +607,7 @@ describe("Same-bank deposit - T22", () => {
 
     const amount = new BN(50 * 10 ** T22_DECIMALS);
     await provider.sendAndConfirm(
-      new Transaction().add(
-        await program.methods
-          .lendingPoolEmissionsDepositStreamed(
-            amount,
-            new BN(EMISSIONS_STREAM_MIN_SECONDS)
-          )
-          .accounts({
-            bank: bankKey,
-            depositor,
-            emissionsFundingAccount: t22FundingAccount(),
-            tokenProgram: TOKEN_2022_PROGRAM_ID,
-          })
-          .instruction()
-      )
+      new Transaction().add(await depositT22Streamed(amount))
     );
 
     const bankAfter = await program.account.bank.fetch(bankKey);
@@ -648,18 +649,7 @@ describe("Same-bank deposit - T22", () => {
             [],
             TOKEN_2022_PROGRAM_ID
           ),
-          await program.methods
-            .lendingPoolEmissionsDepositStreamed(
-              amount,
-              new BN(EMISSIONS_STREAM_MIN_SECONDS)
-            )
-            .accounts({
-              bank: bankKey,
-              depositor,
-              emissionsFundingAccount: t22FundingAccount(),
-              tokenProgram: TOKEN_2022_PROGRAM_ID,
-            })
-            .instruction()
+          await depositT22Streamed(amount)
         )
       );
     } finally {
