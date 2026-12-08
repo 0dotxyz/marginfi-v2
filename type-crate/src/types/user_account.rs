@@ -11,7 +11,7 @@ use fixed::types::I80F48;
 #[cfg(not(feature = "anchor"))]
 use super::Pubkey;
 
-use super::{HealthCache, ReceivershipCacheOrigin, WrappedI80F48};
+use super::{HealthCache, OrderTagType, ReceivershipCacheOrigin, WrappedI80F48};
 
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
@@ -275,10 +275,16 @@ pub const ACCOUNT_IN_REBALANCE: u64 = 1 << 8;
 /// A liquidation signed by the risk admin, which (like deleverage) may price PT banks through an
 /// Exponent emergency. Transient: cleared within `lending_account_liquidate`, or at `end_liquidation`.
 pub const ACCOUNT_IN_RISK_ADMIN_LIQUIDATION: u64 = 1 << 9;
+/// The account is mid borrow-order fill (a keeper opening or closing a borrow on its behalf).
+/// Transient, only set within a `start`..`end` sandwich.
+pub const ACCOUNT_IN_BORROW_ORDER: u64 = 1 << 10;
+/// Set alongside `ACCOUNT_IN_BORROW_ORDER` while the fill moves tokens between two marginfi banks
+/// of one mint. The rate limiter does not count that as outflow.
+pub const ACCOUNT_IN_BORROW_ORDER_INTERNAL: u64 = 1 << 11;
 
 /// Account states that block placing or starting an order/rebalance sandwich (disabled, in a
 /// flashloan, frozen, in receivership, or being deleveraged). The transient in-flight flags
-/// (`ACCOUNT_IN_ORDER_EXECUTION` / `ACCOUNT_IN_REBALANCE`) are checked separately per entry point.
+/// (order execution, rebalance, borrow-order fill) are checked separately per entry point.
 pub const ORDER_BLOCKING_FLAGS: u64 = ACCOUNT_DISABLED
     | ACCOUNT_IN_FLASHLOAN
     | ACCOUNT_FROZEN
@@ -313,6 +319,25 @@ impl LendingAccount {
 
     pub fn get_active_balances_iter(&self) -> impl Iterator<Item = &Balance> {
         self.balances.iter().filter(|b| b.is_active())
+    }
+
+    /// Index of the active balance in `bank_pk`, whatever order the balances are in.
+    pub fn position_of(&self, bank_pk: &Pubkey) -> Option<usize> {
+        self.balances
+            .iter()
+            .position(|balance| balance.is_active() && balance.bank_pk.eq(bank_pk))
+    }
+
+    /// Asset shares held in `bank_pk`. Zero with no balance there.
+    pub fn asset_shares_in(&self, bank_pk: &Pubkey) -> I80F48 {
+        self.get_balance(bank_pk)
+            .map_or(I80F48::ZERO, |balance| balance.asset_shares.into())
+    }
+
+    /// Liability shares owed in `bank_pk`. Zero with no balance there.
+    pub fn liability_shares_in(&self, bank_pk: &Pubkey) -> I80F48 {
+        self.get_balance(bank_pk)
+            .map_or(I80F48::ZERO, |balance| balance.liability_shares.into())
     }
 }
 
@@ -356,8 +381,11 @@ pub struct Balance {
     /// Unix timestamp (u64) of the last premium accrual (claim) for this position. Set at
     /// balance creation and bumped on every `claim_premium`.
     pub last_update: u64,
+    /// The `OrderTagType` of the order holding `tag`. An interest or borrow order sets it, and it
+    /// stays until the tag is cleared.
+    pub tag_type: u8,
     /// Reserved for future use
-    pub _padding: [u64; 1],
+    pub _padding: [u8; 7],
 }
 
 impl Balance {
@@ -399,6 +427,11 @@ impl Balance {
         }
     }
 
+    pub fn clear_tag(&mut self) {
+        self.tag = 0;
+        self.tag_type = OrderTagType::default() as u8;
+    }
+
     pub fn empty_deactivated() -> Self {
         Balance {
             active: 0,
@@ -410,7 +443,8 @@ impl Balance {
             liability_shares: WrappedI80F48::from(I80F48::ZERO),
             premium_outstanding: WrappedI80F48::from(I80F48::ZERO),
             last_update: 0,
-            _padding: [0; 1],
+            tag_type: OrderTagType::default() as u8,
+            _padding: [0; 7],
         }
     }
 }

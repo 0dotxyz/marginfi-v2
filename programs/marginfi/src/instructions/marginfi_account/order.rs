@@ -13,6 +13,7 @@ use crate::state::marginfi_account::{
     is_signer_authorized, run_cb_price_gate,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
+use crate::state::rebalance::parse_rebalance_banks;
 use crate::{
     check,
     constants::PROGRAM_VERSION,
@@ -20,7 +21,7 @@ use crate::{
     state::{
         marginfi_account::{LendingAccountImpl, MarginfiAccountImpl},
         marginfi_group::MarginfiGroupImpl,
-        order::{ExecuteOrderRecordImpl, OrderImpl},
+        order::{is_order_balance, read_order_rates, ExecuteOrderRecordImpl, OrderImpl},
     },
 };
 use anchor_lang::prelude::*;
@@ -31,10 +32,10 @@ use marginfi_type_crate::{
         ix_discriminators, EXECUTE_ORDER_SEED, FEE_STATE_SEED, ORDER_ACTIVE_TAGS, ORDER_SEED,
     },
     types::{
-        BalanceSide, ExecuteOrderRecord, FeeState, HealthCache, HealthPriceMode, MarginfiAccount,
-        MarginfiGroup, Order, OrderTrigger, OrderTriggerType, RequirementType, ACCOUNT_DISABLED,
-        ACCOUNT_FROZEN, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_RECEIVERSHIP,
+        BalanceSide, ExecuteOrderRecord, FeeState, HealthCache, HealthPriceMode,
+        InterestTriggerConfig, MarginfiAccount, MarginfiGroup, Order, OrderTagType, OrderTrigger,
+        OrderTriggerType, RequirementType, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_REBALANCE, ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -42,6 +43,28 @@ pub fn place_order(
     ctx: Context<PlaceOrder>,
     bank_keys: Vec<Pubkey>,
     trigger: OrderTrigger,
+) -> MarginfiResult {
+    init_order(ctx, bank_keys, trigger, None)
+}
+
+/// [`place_order`] with a carry-exit policy. It takes the accounts of [`PlaceOrder`], and its
+/// rates are read from the two balances' banks at execution.
+pub fn place_interest_order(
+    ctx: Context<PlaceOrder>,
+    bank_keys: Vec<Pubkey>,
+    trigger: OrderTrigger,
+    interest: InterestTriggerConfig,
+) -> MarginfiResult {
+    init_order(ctx, bank_keys, trigger, Some(interest))
+}
+
+/// Tag both balances of the pair, write the order account, charge the flat init fee and emit the
+/// place event.
+fn init_order(
+    ctx: Context<PlaceOrder>,
+    bank_keys: Vec<Pubkey>,
+    trigger: OrderTrigger,
+    interest: Option<InterestTriggerConfig>,
 ) -> MarginfiResult {
     let PlaceOrder {
         marginfi_account: marginfi_account_loader,
@@ -78,26 +101,10 @@ pub fn place_order(
         _ => return err!(MarginfiError::InvalidAssetOrLiabilitiesCount),
     };
 
-    // Reserve tags for the balances if necessary
-    let balance_1_needs_tag = lending_account.balances[balance_index_1].tag == 0;
-    let balance_2_needs_tag = lending_account.balances[balance_index_2].tag == 0;
-
-    let empty_tag_count = balance_1_needs_tag as usize + balance_2_needs_tag as usize;
-
-    if empty_tag_count > 0 {
-        let new_tags = lending_account.reserve_n_tags(empty_tag_count);
-        let mut tag_index = 0;
-
-        if balance_1_needs_tag {
-            lending_account.balances[balance_index_1].tag = new_tags[tag_index];
-            tag_index += 1;
-        }
-
-        if balance_2_needs_tag {
-            lending_account.balances[balance_index_2].tag = new_tags[tag_index];
-        }
-    }
-
+    lending_account.tag_balances(
+        &bank_keys,
+        interest.is_some().then_some(OrderTagType::Interest),
+    );
     let tags = [
         lending_account.balances[balance_index_1].tag,
         lending_account.balances[balance_index_2].tag,
@@ -105,22 +112,18 @@ pub fn place_order(
 
     let marginfi_account_key = marginfi_account_loader.key();
 
-    let order_bump = ctx.bumps.order;
-
     let mut order = order_loader.load_init()?;
-
     order.initialize(
         marginfi_account_key,
         trigger,
+        interest,
         tags,
-        order_bump,
+        ctx.bumps.order,
         Clock::get()?.unix_timestamp,
     )?;
     marginfi_account.increment_active_orders()?;
 
-    let fee_state = fee_state_loader.load()?;
-    let order_init_flat_sol_fee = fee_state.order_init_flat_sol_fee;
-
+    let order_init_flat_sol_fee = fee_state_loader.load()?.order_init_flat_sol_fee;
     if order_init_flat_sol_fee > 0 {
         anchor_lang::system_program::transfer(
             ctx.accounts.transfer_flat_fee(),
@@ -131,7 +134,7 @@ pub fn place_order(
     emit!(MarginfiAccountPlaceOrderEvent {
         header: AccountEventHeader {
             signer: Some(ctx.accounts.authority.key()),
-            marginfi_account: marginfi_account_loader.key(),
+            marginfi_account: marginfi_account_key,
             marginfi_account_authority: marginfi_account.authority,
             marginfi_group: marginfi_account.group,
         },
@@ -140,6 +143,8 @@ pub fn place_order(
         stop_loss: order.stop_loss,
         take_profit: order.take_profit,
         tags,
+        interest_exit_budget_seconds: order.interest_exit_budget_seconds,
+        interest_min_negative_apr: order.interest_min_negative_apr,
     });
 
     Ok(())
@@ -236,13 +241,12 @@ pub fn set_keeper_close_flags(
             for bank_key in keys.iter() {
                 let index = lending_account.get_balance_index(bank_key)?;
 
-                let balance = &mut lending_account.balances[index];
-                balance.tag = 0;
+                lending_account.balances[index].clear_tag();
             }
         }
         None => {
             for balance in lending_account.balances.iter_mut() {
-                balance.tag = 0;
+                balance.clear_tag();
             }
         }
     }
@@ -271,20 +275,57 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
         ..
     } = &ctx.accounts;
 
+    let clock = Clock::get()?;
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let mut order = order_loader.load_mut()?;
 
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
+
+    // An order with an interest trigger leads its accounts with the asset balance's bank, priced
+    // with its rewards. The health observation set follows.
+    let (asset_block, health_ais) = if order.interest_trigger_enabled() {
+        let (mut priced, health_ais) = parse_rebalance_banks(
+            ctx.remaining_accounts,
+            &ctx.accounts.group.key(),
+            1,
+            true,
+            false,
+        )?;
+        (priced.pop(), health_ais)
+    } else {
+        (None, ctx.remaining_accounts)
+    };
+
+    // The rates are read for a whitelisted keeper alone, with both banks accrued first. An error
+    // here surfaces only if the price condition does not carry the execution.
+    let (rates, rates_error) = match &asset_block {
+        Some(asset_block) => {
+            let rates = if ctx.accounts.group.load()?.is_keeper(executor.key) {
+                read_order_rates(
+                    &marginfi_account,
+                    asset_block,
+                    health_ais,
+                    &order.tags,
+                    &ctx.accounts.group,
+                    &clock,
+                )
+            } else {
+                err!(MarginfiError::KeeperNotWhitelisted)
+            };
+            match rates {
+                Ok(rates) => (Some(rates), None),
+                Err(err) => (None, Some(err)),
+            }
+        }
+        None => (None, None),
+    };
+
     // Gate at start: the order can close a tagged balance before the end gate runs, so a bank
     // whose breaching price sets the trigger must be caught here while it's still active.
-    run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+    run_cb_price_gate(&marginfi_account, health_ais)?;
 
     let (order_assets_in_equity, order_liabs_in_equity, order_asset_count, order_liab_count) =
-        get_tagged_account_health_components(
-            &marginfi_account,
-            ctx.remaining_accounts,
-            &order.tags,
-        )?;
+        get_tagged_account_health_components(&marginfi_account, health_ais, &order.tags, &clock)?;
 
     check!(
         order_asset_count + order_liab_count == ORDER_ACTIVE_TAGS,
@@ -303,24 +344,60 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
         .checked_sub(order_liabs_in_equity)
         .ok_or_else(math_error!())?;
 
-    // Check trigger condition
-    match order.trigger {
-        OrderTriggerType::StopLoss => {
-            let sl: I80F48 = order.stop_loss.into();
-            check!(net <= sl, MarginfiError::OrderTriggerNotMet);
-            order.stop_loss = net.into();
-        }
-        OrderTriggerType::TakeProfit => {
-            let tp: I80F48 = order.take_profit.into();
-            check!(net >= tp, MarginfiError::OrderTriggerNotMet);
-        }
+    // Either condition can trigger the execution; the record remembers which, for the end-side bound.
+    let price_met = match order.trigger {
+        OrderTriggerType::StopLoss => net <= I80F48::from(order.stop_loss),
+        OrderTriggerType::TakeProfit => net >= I80F48::from(order.take_profit),
         OrderTriggerType::Both => {
-            let sl: I80F48 = order.stop_loss.into();
-            let tp: I80F48 = order.take_profit.into();
-            check!(net <= sl || net >= tp, MarginfiError::OrderTriggerNotMet);
-            // This is only used if the stop loss was hit.
-            order.stop_loss = net.into();
+            net <= I80F48::from(order.stop_loss) || net >= I80F48::from(order.take_profit)
         }
+    };
+
+    let (interest_met, interest_carry) = match rates {
+        Some(rates) => {
+            let carry = order
+                .net_carry(
+                    rates.supply_apr,
+                    rates.borrow_apr,
+                    order_assets_in_equity,
+                    order_liabs_in_equity,
+                    rates.premium_apr,
+                )
+                .ok_or_else(math_error!())?;
+            let met = order
+                .interest_condition_met(carry, order_assets_in_equity)
+                .ok_or_else(math_error!())?;
+            (met, carry)
+        }
+        None => (false, I80F48::ZERO),
+    };
+
+    if !(price_met || interest_met) {
+        return Err(rates_error.unwrap_or_else(|| {
+            error!(if order.interest_trigger_enabled() {
+                MarginfiError::OrderInterestNotNegative
+            } else {
+                MarginfiError::OrderTriggerNotMet
+            })
+        }));
+    }
+
+    // An execution triggered only by carry leaves the user's configured level untouched.
+    if price_met
+        && matches!(
+            order.trigger,
+            OrderTriggerType::StopLoss | OrderTriggerType::Both
+        )
+    {
+        order.stop_loss = net.into();
+    }
+
+    let mut met_conditions = 0u8;
+    if price_met {
+        met_conditions |= ExecuteOrderRecord::MET_PRICE;
+    }
+    if interest_met {
+        met_conditions |= ExecuteOrderRecord::MET_INTEREST;
     }
 
     // Create execution record
@@ -333,6 +410,8 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
         &marginfi_account,
         &order.tags,
         &net,
+        met_conditions,
+        interest_carry,
     )?;
 
     validate_instructions(
@@ -359,8 +438,9 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     let execute_record = execute_record_loader.load()?;
     let fee_state = fee_state_loader.load()?;
 
+    let clock = Clock::get()?;
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = Clock::get()?.unix_timestamp;
+    health_cache.timestamp = clock.unix_timestamp;
     let group = ctx.accounts.group.load()?;
     let mut premium_scratch = PremiumScratch::default();
     let (
@@ -390,6 +470,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 &marginfi_account,
                 ctx.remaining_accounts,
                 &order.tags,
+                &clock,
             )?,
             is_healthy,
         )
@@ -433,62 +514,56 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         I80F48::ONE.checked_sub(max_fee).ok_or_else(math_error!())?
     };
 
-    let start_health = || -> I80F48 { execute_record.order_start_health.into() };
+    let start_health: I80F48 = execute_record.order_start_health.into();
 
+    // The price branch the execution falls in. `Both` resolves on the start equity, which relies
+    // on sl being < tp.
     let triggered = match order.trigger {
-        OrderTriggerType::StopLoss => {
-            let sl: I80F48 = order.stop_loss.into();
-            let allowed_sl = sl.checked_mul(slippage_frac).ok_or_else(math_error!())?;
-
-            check!(
-                net >= allowed_sl,
-                MarginfiError::OrderExecutionOverWithdrawal
-            );
-            OrderTriggerType::StopLoss
-        }
-        OrderTriggerType::TakeProfit => {
-            let tp: I80F48 = order.take_profit.into();
-            let allowed_tp = tp.checked_mul(slippage_frac).ok_or_else(math_error!())?;
-
-            let allowed_diff = (start_health)()
-                .checked_mul(max_fee_frac)
-                .ok_or_else(math_error!())?;
-
-            check!(
-                net >= allowed_diff && net >= allowed_tp,
-                MarginfiError::OrderExecutionOverWithdrawal
-            );
+        OrderTriggerType::Both if start_health >= I80F48::from(order.take_profit) => {
             OrderTriggerType::TakeProfit
         }
-        OrderTriggerType::Both => {
-            let sl: I80F48 = order.stop_loss.into();
-            let tp: I80F48 = order.take_profit.into();
-            let start_health = start_health();
-
-            // This check relies on sl being < tp, which is enforced in the code to tell them apart
-            if start_health >= tp {
-                let allowed_tp = tp.checked_mul(slippage_frac).ok_or_else(math_error!())?;
-
-                let allowed_diff = start_health
-                    .checked_mul(max_fee_frac)
-                    .ok_or_else(math_error!())?;
-
-                check!(
-                    net >= allowed_diff && net >= allowed_tp,
-                    MarginfiError::OrderExecutionOverWithdrawal
-                );
-                OrderTriggerType::TakeProfit
-            } else {
-                let allowed_sl = sl.checked_mul(slippage_frac).ok_or_else(math_error!())?;
-
-                check!(
-                    net >= allowed_sl,
-                    MarginfiError::OrderExecutionOverWithdrawal
-                );
-                OrderTriggerType::StopLoss
-            }
-        }
+        OrderTriggerType::Both => OrderTriggerType::StopLoss,
+        trigger => trigger,
     };
+
+    // Each met condition brings its own cost bound; one that was not met is not evaluated.
+    let price_ok = execute_record.met_price()
+        && if triggered == OrderTriggerType::TakeProfit {
+            let tp: I80F48 = order.take_profit.into();
+            let allowed_tp = tp.checked_mul(slippage_frac).ok_or_else(math_error!())?;
+            let allowed_diff = start_health
+                .checked_mul(max_fee_frac)
+                .ok_or_else(math_error!())?;
+            net >= allowed_diff && net >= allowed_tp
+        } else {
+            let sl: I80F48 = order.stop_loss.into();
+            net >= sl.checked_mul(slippage_frac).ok_or_else(math_error!())?
+        };
+
+    // The user's slippage ceiling binds on top of the budget.
+    let (interest_ok, over_carry_budget) = if execute_record.met_interest() {
+        let carry: I80F48 = execute_record.interest_carry.into();
+        let realized_cost = start_health.checked_sub(net).ok_or_else(math_error!())?;
+        let allowed_net = start_health
+            .checked_mul(slippage_frac)
+            .ok_or_else(math_error!())?;
+        let allowed_cost = order
+            .interest_allowed_cost(carry)
+            .ok_or_else(math_error!())?;
+        let within_budget = realized_cost <= allowed_cost;
+        (within_budget && net >= allowed_net, !within_budget)
+    } else {
+        (false, false)
+    };
+
+    check!(
+        price_ok || interest_ok,
+        if execute_record.met_interest() && !execute_record.met_price() && over_carry_budget {
+            MarginfiError::OrderInterestCostExceedsCarry
+        } else {
+            MarginfiError::OrderExecutionOverWithdrawal
+        }
+    );
 
     // Only one asset and liab are currently involved in a balance, with the single liability being
     // closed.
@@ -507,6 +582,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     // left to liquidation.
     execute_record.check_health_and_verify_unchanged(
         &marginfi_account,
+        &order.tags,
         closed_order_balances_count,
         is_healthy,
     )?;
@@ -538,7 +614,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     let (asset_bank, asset_shares_after) = marginfi_account
         .lending_account
         .get_active_balances_iter()
-        .find(|balance| balance.tag != 0 && order.tags.contains(&balance.tag))
+        .find(|balance| is_order_balance(balance, &order.tags))
         .map(|balance| (balance.bank_pk, balance.asset_shares))
         .unwrap_or_default();
 
@@ -555,6 +631,8 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         asset_bank,
         asset_shares_after,
         triggered,
+        price_validated: price_ok,
+        interest_validated: interest_ok,
         equity_before_usd: execute_record.order_start_health,
         equity_after_usd: net.into(),
         closure_recipient: ctx.accounts.fee_recipient.key(),
@@ -576,15 +654,10 @@ pub struct PlaceOrder<'info> {
         mut,
         has_one = group @ MarginfiError::InvalidGroup,
         has_one = authority @ MarginfiError::Unauthorized,
-        constraint = {
-            let acc = marginfi_account.load()?;
-            !acc.get_flag(ACCOUNT_IN_ORDER_EXECUTION)
-                && !acc.get_flag(ACCOUNT_IN_FLASHLOAN)
-                && !acc.get_flag(ACCOUNT_FROZEN)
-                && !acc.get_flag(ACCOUNT_DISABLED)
-                && !acc.get_flag(ACCOUNT_IN_RECEIVERSHIP)
-                && !acc.get_flag(ACCOUNT_IN_DELEVERAGE)
-        } @MarginfiError::UnexpectedOrderExecutionState
+        constraint = !marginfi_account.load()?.get_flag(
+            ORDER_BLOCKING_FLAGS | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE
+                | ACCOUNT_IN_BORROW_ORDER
+        ) @ MarginfiError::UnexpectedOrderExecutionState
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 
@@ -649,7 +722,7 @@ pub struct CloseOrder<'info> {
         constraint = {
             let a = marginfi_account.load()?;
             let g = group.load()?;
-            is_signer_authorized(&a, g.governance_admin, authority.key(), false, false, false)
+            is_signer_authorized(&a, g.governance_admin, authority.key(), 0)
         } @ MarginfiError::Unauthorized
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
@@ -704,7 +777,7 @@ pub struct SetKeeperCloseFlags<'info> {
         constraint = {
             let a = marginfi_account.load()?;
             let g = group.load()?;
-            is_signer_authorized(&a, g.governance_admin, authority.key(), false, false, false)
+            is_signer_authorized(&a, g.governance_admin, authority.key(), 0)
         } @ MarginfiError::Unauthorized
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
@@ -723,15 +796,10 @@ pub struct StartExecuteOrder<'info> {
     #[account(
         mut,
         has_one = group @ MarginfiError::InvalidGroup,
-        constraint = {
-            let acc = marginfi_account.load()?;
-            !acc.get_flag(ACCOUNT_IN_ORDER_EXECUTION)
-                && !acc.get_flag(ACCOUNT_IN_FLASHLOAN)
-                && !acc.get_flag(ACCOUNT_FROZEN)
-                && !acc.get_flag(ACCOUNT_DISABLED)
-                && !acc.get_flag(ACCOUNT_IN_RECEIVERSHIP)
-                && !acc.get_flag(ACCOUNT_IN_DELEVERAGE)
-        } @MarginfiError::UnexpectedOrderExecutionState
+        constraint = !marginfi_account.load()?.get_flag(
+            ORDER_BLOCKING_FLAGS | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE
+                | ACCOUNT_IN_BORROW_ORDER
+        ) @ MarginfiError::UnexpectedOrderExecutionState
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 
@@ -791,13 +859,8 @@ pub struct EndExecuteOrder<'info> {
         has_one = group @ MarginfiError::InvalidGroup,
         constraint = {
             let acc = marginfi_account.load()?;
-            acc.get_flag(ACCOUNT_IN_ORDER_EXECUTION)
-                && !acc.get_flag(ACCOUNT_IN_FLASHLOAN)
-                && !acc.get_flag(ACCOUNT_FROZEN)
-                && !acc.get_flag(ACCOUNT_DISABLED)
-                && !acc.get_flag(ACCOUNT_IN_RECEIVERSHIP)
-                && !acc.get_flag(ACCOUNT_IN_DELEVERAGE)
-        } @MarginfiError::UnexpectedOrderExecutionState
+            acc.get_flag(ACCOUNT_IN_ORDER_EXECUTION) && !acc.get_flag(ORDER_BLOCKING_FLAGS)
+        } @ MarginfiError::UnexpectedOrderExecutionState
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 

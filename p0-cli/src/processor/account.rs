@@ -6,29 +6,47 @@ use {
         output,
         profile::Profile,
         utils::{
-            build_wsol_wrap_ixs, find_execute_order_pda, find_fee_state_pda,
-            find_liquidation_record_pda, find_order_pda, load_bank_oracle_account_metas,
-            load_observation_account_metas, load_observation_account_metas_close_last,
+            build_wsol_wrap_ixs, find_borrow_order_pda, find_borrow_order_record_pda,
+            find_execute_order_pda, find_fee_state_pda, find_liquidation_record_pda,
+            find_order_pda, find_rebalance_fee_pool_pda, find_rebalance_order_pda,
+            load_bank_oracle_account_metas, load_observation_account_metas,
+            load_observation_account_metas_close_last,
             load_observation_account_metas_with_bank_writable, load_observation_bank_only_metas,
             send_tx, EXP_10_I80F48,
         },
     },
     anchor_client::anchor_lang::{InstructionData, ToAccountMetas},
-    anyhow::{anyhow, bail, Context, Result},
+    anyhow::{anyhow, bail, ensure, Context, Result},
     base64::Engine as _,
     fixed::types::I80F48,
+    marginfi::{
+        keeper::{
+            account_for_open, accrued, bank_state, deposit_room, health_after_open,
+            open_keeps_other_premiums, open_rates_at, premium_apr_after_open, room_after_open,
+            FetchedAccount, FetchedBank,
+        },
+        state::{bank::BankImpl, borrow_order::BorrowOrderImpl},
+        utils::is_integration_asset_tag,
+    },
     marginfi_type_crate::types::BankVaultType,
     marginfi_type_crate::{
-        constants::{MARGINFI_ACCOUNT_SEED, REBALANCE_FEE_POOL_SEED},
+        constants::MARGINFI_ACCOUNT_SEED,
+        keeper::{
+            bank::{available_liquidity, open_cap},
+            borrow_order::{
+                largest_open_by_triggers, largest_open_within_health, reachable_from_deposit,
+            },
+        },
         types::{
-            Bank, FeeState, LiquidationRecord, MarginfiAccount, Order, OrderTrigger,
-            ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-            ACCOUNT_IN_RECEIVERSHIP,
+            BalanceSide, Bank, BorrowOrder, FeeState, InterestTriggerConfig, LiquidationRecord,
+            MarginfiAccount, MarginfiGroup, Order, OrderTrigger, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
+            ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
         },
     },
     serde::Deserialize,
     solana_client::rpc_filter::{Memcmp, RpcFilterType},
     solana_sdk::{
+        clock::Clock,
         instruction::{AccountMeta, Instruction},
         pubkey::Pubkey,
         signature::Keypair,
@@ -650,11 +668,8 @@ pub fn marginfi_account_close(profile: &Profile, config: &Config) -> Result<()> 
             marginfi_account: marginfi_account_pk,
             authority,
             fee_payer: config.explicit_fee_payer(),
-            rebalance_fee_pool: Pubkey::find_program_address(
-                &[
-                    REBALANCE_FEE_POOL_SEED.as_bytes(),
-                    marginfi_account_pk.as_ref(),
-                ],
+            rebalance_fee_pool: find_rebalance_fee_pool_pda(
+                &marginfi_account_pk,
                 &config.program_id,
             )
             .0,
@@ -681,6 +696,7 @@ pub fn marginfi_account_place_order(
     bank_1: Pubkey,
     bank_2: Pubkey,
     trigger: OrderTrigger,
+    interest: Option<InterestTriggerConfig>,
 ) -> Result<()> {
     let authority = config.authority();
     let marginfi_account_pk = profile.get_marginfi_account()?;
@@ -719,13 +735,920 @@ pub fn marginfi_account_place_order(
             system_program: system_program::id(),
         }
         .to_account_metas(Some(true)),
-        data: marginfi::instruction::MarginfiAccountPlaceOrder { bank_keys, trigger }.data(),
+        data: match interest {
+            Some(interest) => marginfi::instruction::MarginfiAccountPlaceInterestOrder {
+                bank_keys,
+                trigger,
+                interest,
+            }
+            .data(),
+            None => marginfi::instruction::MarginfiAccountPlaceOrder { bank_keys, trigger }.data(),
+        },
     };
 
     let signing_keypairs = config.get_signers(false);
     let sig = send_tx(config, vec![ix], &signing_keypairs)?;
     println!("Order placed successfully (sig: {})", sig);
 
+    Ok(())
+}
+
+/// The accounts `start_execute_order` reads after its own. An order with an interest trigger leads
+/// them with its lending bank's block, and has its two banks writable for `start` to accrue.
+fn start_execute_order_metas(
+    order: &Order,
+    marginfi_account: &MarginfiAccount,
+    banks: &HashMap<Pubkey, Bank>,
+) -> Result<Vec<AccountMeta>> {
+    let mut metas = load_observation_account_metas(marginfi_account, banks, vec![], vec![]);
+    if !order.interest_trigger_enabled() {
+        return Ok(metas);
+    }
+    let order_balances: Vec<_> = marginfi_account
+        .lending_account
+        .balances
+        .iter()
+        .filter(|b| b.is_active() && order.tags.contains(&b.tag))
+        .collect();
+    for meta in metas.iter_mut() {
+        meta.is_writable |= order_balances.iter().any(|b| b.bank_pk == meta.pubkey);
+    }
+    let lent = order_balances
+        .iter()
+        .find(|b| matches!(b.get_side(), Some(BalanceSide::Assets)))
+        .context("The order has no lending position")?;
+    ensure_native_banks(banks, [&lent.bank_pk])?;
+    let mut start_metas = priced_bank_metas(banks, &lent.bank_pk)?;
+    start_metas.extend(metas);
+    Ok(start_metas)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_place_borrow_order(
+    profile: &Profile,
+    config: &Config,
+    bank_pk: Pubkey,
+    ui_amount: f64,
+    open_below_apr: Option<u32>,
+    close_above_apr: Option<u32>,
+    keeper_tip: Option<u64>,
+    open_above_spread: Option<u32>,
+    close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
+    destination_bank: Pubkey,
+) -> Result<()> {
+    let data = |amount| {
+        marginfi::instruction::MarginfiAccountPlaceBorrowOrder {
+            amount,
+            open_below_apr,
+            close_above_apr,
+            keeper_tip,
+            open_above_spread,
+            close_below_spread,
+            fill_to_health,
+        }
+        .data()
+    };
+    let named = BanksNamed::Destination(destination_bank);
+    send_placement(profile, config, bank_pk, ui_amount, named, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_place_wallet_borrow_order(
+    profile: &Profile,
+    config: &Config,
+    bank_pk: Pubkey,
+    ui_amount: f64,
+    open_below_apr: Option<u32>,
+    close_above_apr: Option<u32>,
+    keeper_tip: Option<u64>,
+    collateral_bank: Option<Pubkey>,
+    max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
+) -> Result<()> {
+    let data = |amount| {
+        marginfi::instruction::MarginfiAccountPlaceWalletBorrowOrder {
+            amount,
+            open_below_apr,
+            close_above_apr,
+            keeper_tip,
+            max_slippage,
+            fill_to_health,
+        }
+        .data()
+    };
+    let named = BanksNamed::Collateral(collateral_bank);
+    send_placement(profile, config, bank_pk, ui_amount, named, data)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_place_reverse_borrow_order(
+    profile: &Profile,
+    config: &Config,
+    bank_pk: Pubkey,
+    ui_amount: f64,
+    open_below_apr: Option<u32>,
+    close_above_apr: Option<u32>,
+    keeper_tip: Option<u64>,
+    open_above_spread: Option<u32>,
+    close_below_spread: Option<u32>,
+    fill_to_health: Option<bool>,
+    min_improvement: Option<I80F48>,
+    rebalance_cooldown_seconds: Option<u64>,
+    destination_banks: Vec<Pubkey>,
+) -> Result<()> {
+    let data = |amount| {
+        marginfi::instruction::MarginfiAccountPlaceReverseBorrowOrder {
+            amount,
+            open_below_apr,
+            close_above_apr,
+            keeper_tip,
+            open_above_spread,
+            close_below_spread,
+            fill_to_health,
+            min_improvement: min_improvement.map(Into::into),
+            rebalance_cooldown_seconds,
+        }
+        .data()
+    };
+    let named = BanksNamed::Reverse(destination_banks);
+    send_placement(profile, config, bank_pk, ui_amount, named, data)
+}
+
+/// The banks a placement names after its accounts, by the kind of order.
+enum BanksNamed {
+    /// A wallet order's collateral bank, which its close sells. `None` with no close level.
+    Collateral(Option<Pubkey>),
+    /// The one bank a borrow order deposits into.
+    Destination(Pubkey),
+    /// The banks a reverse order may deposit into.
+    Reverse(Vec<Pubkey>),
+}
+
+/// Send a placement on `bank_pk`, whose instruction data `data_for` builds from the native amount.
+/// A reverse order is placed with the account's rebalance order for the bank's mint.
+fn send_placement(
+    profile: &Profile,
+    config: &Config,
+    bank_pk: Pubkey,
+    ui_amount: f64,
+    named: BanksNamed,
+    data_for: impl FnOnce(u64) -> Vec<u8>,
+) -> Result<()> {
+    let authority = config.authority();
+    let marginfi_account_pk = profile.get_marginfi_account()?;
+    let marginfi_account = config
+        .mfi_program
+        .account::<MarginfiAccount>(marginfi_account_pk)?;
+    ensure_account_unblocked(&marginfi_account, "place-borrow-order")?;
+    let group = marginfi_account.group;
+    let fee_state_pk = find_fee_state_pda(&config.program_id).0;
+    let fee_state: FeeState = config.mfi_program.account(fee_state_pk)?;
+
+    let bank: Bank = config.mfi_program.account(bank_pk)?;
+    let amount = (I80F48::from_num(ui_amount) * EXP_10_I80F48[bank.mint_decimals as usize])
+        .floor()
+        .to_num::<u64>();
+    let order_pk = find_borrow_order_pda(&marginfi_account_pk, &bank_pk, &config.program_id).0;
+
+    println!("Placing borrow order {} on bank {}", order_pk, bank_pk);
+    let (named, reverse) = match named {
+        BanksNamed::Collateral(collateral) => {
+            println!("Borrowed funds go to the authority's wallet");
+            if let Some(collateral) = collateral {
+                println!("A close sells the deposit in bank {}", collateral);
+            }
+            (collateral.into_iter().collect(), false)
+        }
+        BanksNamed::Destination(destination) => {
+            println!("Borrowed funds are deposited into bank {}", destination);
+            (vec![destination], false)
+        }
+        BanksNamed::Reverse(destinations) => {
+            for destination in &destinations {
+                println!("Borrowed funds may be deposited into bank {}", destination);
+            }
+            (destinations, true)
+        }
+    };
+
+    let mut accounts = if reverse {
+        let rebalance_order =
+            find_rebalance_order_pda(&marginfi_account_pk, &bank.mint, &config.program_id).0;
+        println!(
+            "Its deposit is moved by rebalance order {}",
+            rebalance_order
+        );
+        marginfi::accounts::PlaceReverseBorrowOrder {
+            group,
+            marginfi_account: marginfi_account_pk,
+            authority,
+            bank: bank_pk,
+            mint: bank.mint,
+            borrow_order: order_pk,
+            rebalance_order,
+            fee_state: fee_state_pk,
+            global_fee_wallet: fee_state.global_fee_wallet,
+            fee_payer: config.explicit_fee_payer(),
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true))
+    } else {
+        marginfi::accounts::PlaceBorrowOrder {
+            group,
+            marginfi_account: marginfi_account_pk,
+            authority,
+            bank: bank_pk,
+            borrow_order: order_pk,
+            fee_state: fee_state_pk,
+            global_fee_wallet: fee_state.global_fee_wallet,
+            fee_payer: config.explicit_fee_payer(),
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true))
+    };
+    accounts.extend(
+        named
+            .iter()
+            .map(|bank| AccountMeta::new_readonly(*bank, false)),
+    );
+    let ix = Instruction {
+        program_id: config.program_id,
+        accounts,
+        data: data_for(amount),
+    };
+
+    let signing_keypairs = config.get_signers(false);
+    let sig = send_tx(config, vec![ix], &signing_keypairs)?;
+    println!("Borrow order placed (sig: {})", sig);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_update_borrow_order(
+    profile: &Profile,
+    config: &Config,
+    order_pk: Pubkey,
+    ui_amount: Option<f64>,
+    open_below_apr: Option<u32>,
+    close_above_apr: Option<u32>,
+    keeper_tip: Option<u64>,
+    open_above_spread: Option<u32>,
+    close_below_spread: Option<u32>,
+    max_slippage: Option<u32>,
+    fill_to_health: Option<bool>,
+    banks: Vec<Pubkey>,
+) -> Result<()> {
+    let authority = config.authority();
+    let marginfi_account_pk = profile.get_marginfi_account()?;
+    let order: BorrowOrder = config.mfi_program.account(order_pk)?;
+    let amount = ui_amount
+        .map(|ui| -> Result<u64> {
+            let bank: Bank = config.mfi_program.account(order.bank)?;
+            Ok(
+                (I80F48::from_num(ui) * EXP_10_I80F48[bank.mint_decimals as usize])
+                    .floor()
+                    .to_num::<u64>(),
+            )
+        })
+        .transpose()?;
+
+    let mut accounts = marginfi::accounts::UpdateBorrowOrder {
+        marginfi_account: marginfi_account_pk,
+        authority,
+        borrow_order: order_pk,
+        bank: order.bank,
+        rebalance_order: order.is_reverse().then_some(order.rebalance_order),
+    }
+    .to_account_metas(Some(true));
+    accounts.extend(
+        banks
+            .iter()
+            .map(|bank| AccountMeta::new_readonly(*bank, false)),
+    );
+    let ix = Instruction {
+        program_id: config.program_id,
+        accounts,
+        data: marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+            amount,
+            open_below_apr,
+            close_above_apr,
+            keeper_tip,
+            open_above_spread,
+            close_below_spread,
+            max_slippage,
+            fill_to_health,
+        }
+        .data(),
+    };
+
+    println!("Updating borrow order: {}", order_pk);
+    let signing_keypairs = config.get_signers(false);
+    let sig = send_tx(config, vec![ix], &signing_keypairs)?;
+    println!("Borrow order updated (sig: {})", sig);
+    Ok(())
+}
+
+/// Cancel a borrow order that holds no borrow, or with `cancel` unset close one whatever it
+/// holds, leaving its borrow and deposit on the account.
+pub fn marginfi_account_remove_borrow_order(
+    profile: &Profile,
+    config: &Config,
+    order_pk: Pubkey,
+    fee_recipient: Option<Pubkey>,
+    cancel: bool,
+) -> Result<()> {
+    let authority = config.authority();
+    let marginfi_account_pk = profile.get_marginfi_account()?;
+    let fee_recipient = fee_recipient.unwrap_or(authority);
+    let order: BorrowOrder = config.mfi_program.account(order_pk)?;
+
+    let data = if cancel {
+        marginfi::instruction::MarginfiAccountCancelBorrowOrder.data()
+    } else {
+        marginfi::instruction::MarginfiAccountCloseBorrowOrder.data()
+    };
+    let ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::CloseBorrowOrder {
+            marginfi_account: marginfi_account_pk,
+            authority,
+            borrow_order: order_pk,
+            rebalance_order: order.is_reverse().then_some(order.rebalance_order),
+            fee_recipient,
+        }
+        .to_account_metas(Some(true)),
+        data,
+    };
+
+    let done = if cancel { "cancelled" } else { "closed" };
+    let signing_keypairs = config.get_signers(false);
+    let sig = send_tx(config, vec![ix], &signing_keypairs)?;
+    println!("Borrow order {} {} (sig: {})", order_pk, done, sig);
+    Ok(())
+}
+
+/// Only a keeper on the group's whitelist may fill or close an order.
+fn ensure_keeper(group: &MarginfiGroup, keeper: &Pubkey) -> Result<()> {
+    ensure!(
+        group.is_keeper(keeper),
+        "{} is not on the group's keeper whitelist",
+        keeper
+    );
+    Ok(())
+}
+
+/// Refuse a venue bank among `keys`: the keeper commands price native banks only.
+fn ensure_native_banks<'a>(
+    banks: &HashMap<Pubkey, Bank>,
+    keys: impl IntoIterator<Item = &'a Pubkey>,
+) -> Result<()> {
+    for key in keys {
+        let bank = banks.get(key).context("Listed bank not found")?;
+        ensure!(
+            !is_integration_asset_tag(bank.config.asset_tag),
+            "Bank {} is on a venue: this CLI's keeper commands price native banks only",
+            key
+        );
+    }
+    Ok(())
+}
+
+/// The block an `end` reads to price `bank_pk`, a native bank: the bank, then its oracle.
+fn priced_bank_metas(banks: &HashMap<Pubkey, Bank>, bank_pk: &Pubkey) -> Result<Vec<AccountMeta>> {
+    let bank = banks.get(bank_pk).context("Listed bank not found")?;
+    let mut metas = vec![AccountMeta::new(*bank_pk, false)];
+    metas.extend(load_bank_oracle_account_metas(bank));
+    Ok(metas)
+}
+
+/// A keeper calculation the program's own code refused, as this CLI reports it.
+fn keeper_error(e: anchor_client::anchor_lang::error::Error) -> anyhow::Error {
+    anyhow!("The keeper calculation failed: {:?}", e)
+}
+
+/// The accounts at `metas` as they stand, in their order.
+fn fetch_accounts(config: &Config, metas: Vec<AccountMeta>) -> Result<Vec<FetchedAccount>> {
+    let keys: Vec<Pubkey> = metas.into_iter().map(|meta| meta.pubkey).collect();
+    keys.iter()
+        .zip(config.mfi_program.rpc().get_multiple_accounts(&keys)?)
+        .map(|(key, fetched)| {
+            let fetched = fetched.with_context(|| format!("Account {} is missing", key))?;
+            Ok(FetchedAccount {
+                key: *key,
+                owner: fetched.owner,
+                lamports: fetched.lamports,
+                data: fetched.data,
+            })
+        })
+        .collect()
+}
+
+/// The clock and the accounts at `metas`, in their order, as one read gives them at one slot.
+fn fetch_at_one_slot(
+    config: &Config,
+    metas: Vec<AccountMeta>,
+) -> Result<(Clock, Vec<FetchedAccount>)> {
+    let mut read = vec![AccountMeta::new_readonly(sysvar::clock::id(), false)];
+    read.extend(metas);
+    let mut read = fetch_accounts(config, read)?.into_iter();
+    let clock = read.next().context("The clock sysvar is missing")?;
+    Ok((bincode::deserialize(&clock.data)?, read.collect()))
+}
+
+/// `bank_pk`, a native bank, with its interest accrued to `clock`, and the accounts that price it,
+/// out of `fetched`.
+fn priced_bank_in(
+    fetched: &[FetchedAccount],
+    banks: &HashMap<Pubkey, Bank>,
+    bank_pk: &Pubkey,
+    group: &MarginfiGroup,
+    clock: &Clock,
+) -> Result<FetchedBank> {
+    let mut block = Vec::new();
+    for meta in priced_bank_metas(banks, bank_pk)? {
+        let account = fetched.iter().find(|account| account.key == meta.pubkey);
+        block.push(
+            account
+                .cloned()
+                .with_context(|| format!("Account {} was not read", meta.pubkey))?,
+        );
+    }
+    let mut block = block.into_iter();
+    let bank = block.next().context("Listed bank not found")?;
+    Ok(FetchedBank {
+        bank: accrued(&bank, group, clock).map_err(keeper_error)?,
+        token_reserve: None,
+        rewards: vec![],
+        oracles: block.collect(),
+    })
+}
+
+/// The keeper's open in one transaction: gate, borrow, the deposit into a bank if any, proof.
+pub fn marginfi_account_fill_borrow_order(config: &Config, order_pk: Pubkey) -> Result<()> {
+    let executor = config.authority();
+    let rpc_client = config.mfi_program.rpc();
+
+    let mut order: BorrowOrder = config.mfi_program.account(order_pk)?;
+    let marginfi_account_pk = order.marginfi_account;
+    let marginfi_account: MarginfiAccount = config.mfi_program.account(marginfi_account_pk)?;
+    // The open's `start` forgets an emptied destination before it reads the order.
+    order.forget_emptied_deposit_bank(&marginfi_account);
+    let group = marginfi_account.group;
+    let group_state: MarginfiGroup = config.mfi_program.account(group)?;
+    ensure_keeper(&group_state, &executor)?;
+    let banks = HashMap::from_iter(load_all_banks(config, Some(group))?);
+    let bank = banks.get(&order.bank).context("Order bank not found")?;
+    ensure!(
+        order.has_open_side(),
+        "The order has no open trigger, so it never borrows"
+    );
+    ensure!(
+        !bank.has_origination_fee(),
+        "The order's bank charges an origination fee, so the order does not open"
+    );
+
+    // A fill joins the deposit the order holds. With none, it deposits into the first listed bank.
+    let destination = if order.to_wallet() {
+        None
+    } else if order.has_deposit_bank() {
+        Some(order.deposit_bank)
+    } else {
+        order.destinations().first().copied()
+    };
+    ensure_native_banks(&banks, &destination)?;
+    let (account, group_config) = (&marginfi_account, &group_state);
+    // One read gives the clock, both banks and the health accounts as of one slot.
+    let opened = account_for_open(&order, destination, account).map_err(keeper_error)?;
+    let (clock, observed) = fetch_at_one_slot(
+        config,
+        load_observation_account_metas(&opened, &banks, vec![], vec![]),
+    )?;
+    // The legs accrue both banks before they read them. The fill is sized on both accrued.
+    let priced = |key: &Pubkey| priced_bank_in(&observed, &banks, key, group_config, &clock);
+    let bank = &bank_state(&priced(&order.bank)?.bank).map_err(keeper_error)?;
+    let priced_destination = match destination {
+        Some(key) => Some(priced(&key)?),
+        None => None,
+    };
+    let destination_bank = match &priced_destination {
+        Some(destination) => Some(bank_state(&destination.bank).map_err(keeper_error)?),
+        None => None,
+    };
+    let room = match &priced_destination {
+        Some(destination) => Some(deposit_room(destination, &clock).map_err(keeper_error)?),
+        None => None,
+    };
+    let cap = open_cap(bank, room).context("The bank's liquidity overflowed")?;
+    let rates_at = |size| {
+        open_rates_at(
+            &order,
+            bank,
+            group_config,
+            priced_destination.as_ref(),
+            &clock,
+            size,
+        )
+        .map_err(keeper_error)
+    };
+    // The destination and the asset shares a deposit of `fill` books there.
+    let deposit_of = |fill: u64| -> Result<Option<(Pubkey, I80F48)>> {
+        match (destination, &destination_bank) {
+            (Some(key), Some(bank)) => Ok(Some((key, bank.get_asset_shares(fill.into())?))),
+            _ => Ok(None),
+        }
+    };
+    let amount = largest_open_by_triggers(&order, cap, rates_at, |fill| {
+        premium_apr_after_open(
+            &order,
+            deposit_of(fill)?,
+            &opened,
+            group_config,
+            &observed,
+            &clock,
+            fill,
+        )
+        .map_err(keeper_error)
+    })?;
+    ensure!(
+        amount > 0,
+        "No fill clears the order's open triggers and stays clear of its close triggers"
+    );
+    // An order that fills to health is held to the health buffer, any other to initial health.
+    let amount = largest_open_within_health::<anyhow::Error>(amount, |fill| {
+        let deposit = deposit_of(fill)?;
+        if order.fills_to_health() {
+            let room = room_after_open(
+                &order,
+                deposit,
+                &opened,
+                group_config,
+                &observed,
+                &clock,
+                fill,
+            )
+            .map_err(keeper_error)?;
+            return Ok(room.is_some());
+        }
+        let (assets, liabilities) = health_after_open(
+            &order,
+            deposit,
+            &opened,
+            group_config,
+            &observed,
+            &clock,
+            fill,
+        )
+        .map_err(keeper_error)?;
+        Ok(assets >= liabilities)
+    })?;
+    ensure!(amount > 0, "The account's health admits no fill");
+    ensure!(
+        open_keeps_other_premiums(
+            &order,
+            deposit_of(amount)?,
+            &opened,
+            group_config,
+            &observed,
+            &clock,
+            amount,
+        )
+        .map_err(keeper_error)?,
+        "The deposit would raise the premium another debt of the account pays"
+    );
+    let ui_amount = I80F48::from_num(amount) / EXP_10_I80F48[bank.mint_decimals as usize];
+    let token_program = rpc_client.get_account(&bank.mint)?.owner;
+    let ata_for = |owner: &Pubkey| {
+        anchor_spl::associated_token::get_associated_token_address_with_program_id(
+            owner,
+            &bank.mint,
+            &token_program,
+        )
+    };
+    // A wallet fill delivers to the authority's ATA; one that deposits flows through the keeper's.
+    let (borrow_destination, ata_owner) = if destination.is_some() {
+        (ata_for(&executor), executor)
+    } else {
+        (
+            ata_for(&marginfi_account.authority),
+            marginfi_account.authority,
+        )
+    };
+    let record_pk = find_borrow_order_record_pda(&order_pk, &config.program_id).0;
+
+    let start_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::StartBorrowOrderFill {
+            group,
+            marginfi_account: marginfi_account_pk,
+            borrow_order: order_pk,
+            bank: order.bank,
+            asset_bank: destination,
+            executor,
+            borrow_order_record: record_pk,
+            fee_payer: config.explicit_fee_payer(),
+            instruction_sysvar: sysvar::instructions::id(),
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::MarginfiAccountStartBorrowOrderOpen.data(),
+    };
+
+    let mut borrow_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::LendingAccountBorrow {
+            group,
+            marginfi_account: marginfi_account_pk,
+            authority: executor,
+            bank: order.bank,
+            liquidity_vault: bank.liquidity_vault,
+            token_program,
+            destination_token_account: borrow_destination,
+            bank_liquidity_vault_authority: derive_bank_vault_authority(
+                &order.bank,
+                BankVaultType::Liquidity,
+                &config.program_id,
+            )
+            .0,
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::LendingAccountBorrow { amount }.data(),
+    };
+    if token_program == anchor_spl::token_2022::ID {
+        borrow_ix
+            .accounts
+            .push(AccountMeta::new_readonly(bank.mint, false));
+    }
+    borrow_ix.accounts.extend(load_observation_account_metas(
+        &marginfi_account,
+        &banks,
+        vec![order.bank],
+        vec![],
+    ));
+
+    let mut ixs = vec![
+        build_authority_ata_ix(config, &ata_owner, &bank.mint, &token_program),
+        start_ix,
+        borrow_ix,
+    ];
+    let mut opened = vec![order.bank];
+    if let Some(destination) = destination {
+        let dst = banks
+            .get(&destination)
+            .context("Destination bank not found")?;
+        let mut deposit_ix = Instruction {
+            program_id: config.program_id,
+            accounts: marginfi::accounts::LendingAccountDeposit {
+                group,
+                marginfi_account: marginfi_account_pk,
+                authority: executor,
+                bank: destination,
+                signer_token_account: borrow_destination,
+                liquidity_vault: dst.liquidity_vault,
+                token_program,
+            }
+            .to_account_metas(Some(true)),
+            data: marginfi::instruction::LendingAccountDeposit {
+                amount,
+                deposit_up_to_limit: None,
+            }
+            .data(),
+        };
+        if token_program == anchor_spl::token_2022::ID {
+            deposit_ix
+                .accounts
+                .push(AccountMeta::new_readonly(dst.mint, false));
+        }
+        ixs.push(deposit_ix);
+        opened.push(destination);
+    }
+
+    let mut end_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::EndBorrowOrderFill {
+            group,
+            marginfi_account: marginfi_account_pk,
+            borrow_order: order_pk,
+            bank: order.bank,
+            asset_bank: destination,
+            executor,
+            borrow_order_record: record_pk,
+            fee_pool: find_rebalance_fee_pool_pda(&marginfi_account_pk, &config.program_id).0,
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::MarginfiAccountEndBorrowOrderOpen.data(),
+    };
+    // The bank `end` prices, the destination, leads the health set.
+    if let Some(destination) = &destination {
+        end_ix
+            .accounts
+            .extend(priced_bank_metas(&banks, destination)?);
+    }
+    end_ix.accounts.extend(load_observation_account_metas(
+        &marginfi_account,
+        &banks,
+        opened,
+        vec![],
+    ));
+    ixs.push(end_ix);
+
+    println!(
+        "Filling borrow order {} for {} UI units",
+        order_pk, ui_amount
+    );
+    let signing_keypairs = config.get_signers(false);
+    let sig = send_tx(config, ixs, &signing_keypairs)?;
+    println!("Borrow order filled (sig: {})", sig);
+    Ok(())
+}
+
+/// The keeper's close in one transaction: gate, withdraw what the destination covers, repay, proof.
+pub fn marginfi_account_repay_borrow_order(config: &Config, order_pk: Pubkey) -> Result<()> {
+    let executor = config.authority();
+    let rpc_client = config.mfi_program.rpc();
+
+    let order: BorrowOrder = config.mfi_program.account(order_pk)?;
+    ensure!(order.has_close_side(), "The order has no close side");
+    ensure!(
+        !order.sells_collateral(),
+        "The order repays by selling collateral, a close this command does not build"
+    );
+    ensure!(order.has_deposit_bank(), "The order holds no deposit");
+    let marginfi_account_pk = order.marginfi_account;
+    let marginfi_account: MarginfiAccount = config.mfi_program.account(marginfi_account_pk)?;
+    let group = marginfi_account.group;
+    let group_state: MarginfiGroup = config.mfi_program.account(group)?;
+    ensure_keeper(&group_state, &executor)?;
+    let banks = HashMap::from_iter(load_all_banks(config, Some(group))?);
+    ensure_native_banks(&banks, [&order.deposit_bank])?;
+    // One read gives the clock and both banks as of one slot. The legs accrue both banks before
+    // they read them, and the close is sized on both accrued.
+    let (clock, read) = fetch_at_one_slot(
+        config,
+        vec![
+            AccountMeta::new(order.bank, false),
+            AccountMeta::new(order.deposit_bank, false),
+        ],
+    )?;
+    let accrued_bank = |fetched: &FetchedAccount| -> Result<Bank> {
+        let fetched = accrued(fetched, &group_state, &clock).map_err(keeper_error)?;
+        bank_state(&fetched).map_err(keeper_error)
+    };
+    let (bank, dst) = (&accrued_bank(&read[0])?, &accrued_bank(&read[1])?);
+
+    // The smallest of the debt, what the destination holds, and what it can pay out.
+    let balances = &marginfi_account.lending_account;
+    let owed = bank
+        .get_liability_amount(order.closable_shares(balances.liability_shares_in(&order.bank)))?;
+    let held = dst.get_asset_amount(balances.asset_shares_in(&order.deposit_bank))?;
+    let payable = available_liquidity(dst).context("The bank's liquidity overflowed")?;
+    let reachable = reachable_from_deposit(owed, held, payable);
+    ensure!(reachable > I80F48::ZERO, "Nothing to close");
+    let amount = reachable.floor().to_num::<u64>();
+    // The binding side moves by its own "all" flag.
+    let withdraw_all = (reachable == held).then_some(true);
+    let repay_all = (reachable == owed).then_some(true);
+    let token_program = rpc_client.get_account(&bank.mint)?.owner;
+    let keeper_ata = anchor_spl::associated_token::get_associated_token_address_with_program_id(
+        &executor,
+        &bank.mint,
+        &token_program,
+    );
+    let record_pk = find_borrow_order_record_pda(&order_pk, &config.program_id).0;
+
+    let mut start_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::StartBorrowOrderFill {
+            group,
+            marginfi_account: marginfi_account_pk,
+            borrow_order: order_pk,
+            bank: order.bank,
+            asset_bank: Some(order.deposit_bank),
+            executor,
+            borrow_order_record: record_pk,
+            fee_payer: config.explicit_fee_payer(),
+            instruction_sysvar: sysvar::instructions::id(),
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::MarginfiAccountStartBorrowOrderClose.data(),
+    };
+    // A close on the spread reads what the destination pays from its block.
+    if order.close_below_spread > 0 {
+        start_ix
+            .accounts
+            .extend(priced_bank_metas(&banks, &order.deposit_bank)?);
+    }
+
+    let mut withdraw_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::LendingAccountWithdraw {
+            group,
+            marginfi_account: marginfi_account_pk,
+            authority: executor,
+            bank: order.deposit_bank,
+            destination_token_account: keeper_ata,
+            bank_liquidity_vault_authority: derive_bank_vault_authority(
+                &order.deposit_bank,
+                BankVaultType::Liquidity,
+                &config.program_id,
+            )
+            .0,
+            liquidity_vault: dst.liquidity_vault,
+            token_program,
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::LendingAccountWithdraw {
+            amount,
+            withdraw_all,
+        }
+        .data(),
+    };
+    if token_program == anchor_spl::token_2022::ID {
+        withdraw_ix
+            .accounts
+            .push(AccountMeta::new_readonly(dst.mint, false));
+    }
+    withdraw_ix.accounts.extend(load_observation_account_metas(
+        &marginfi_account,
+        &banks,
+        vec![],
+        vec![],
+    ));
+
+    let mut repay_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::LendingAccountRepay {
+            group,
+            marginfi_account: marginfi_account_pk,
+            authority: executor,
+            bank: order.bank,
+            signer_token_account: keeper_ata,
+            liquidity_vault: bank.liquidity_vault,
+            token_program,
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::LendingAccountRepay { amount, repay_all }.data(),
+    };
+    if token_program == anchor_spl::token_2022::ID {
+        repay_ix
+            .accounts
+            .push(AccountMeta::new_readonly(bank.mint, false));
+    }
+
+    // Emptied balances are gone by the time `end` reads the health set.
+    let closed = repay_all
+        .map(|_| order.bank)
+        .into_iter()
+        .chain(withdraw_all.map(|_| order.deposit_bank))
+        .collect();
+    let mut end_ix = Instruction {
+        program_id: config.program_id,
+        accounts: marginfi::accounts::EndBorrowOrderFill {
+            group,
+            marginfi_account: marginfi_account_pk,
+            borrow_order: order_pk,
+            bank: order.bank,
+            asset_bank: Some(order.deposit_bank),
+            executor,
+            borrow_order_record: record_pk,
+            fee_pool: find_rebalance_fee_pool_pda(&marginfi_account_pk, &config.program_id).0,
+            system_program: system_program::id(),
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::MarginfiAccountEndBorrowOrderClose.data(),
+    };
+    end_ix
+        .accounts
+        .extend(priced_bank_metas(&banks, &order.deposit_bank)?);
+    end_ix.accounts.extend(load_observation_account_metas(
+        &marginfi_account,
+        &banks,
+        vec![],
+        closed,
+    ));
+
+    let ixs = vec![
+        build_authority_ata_ix(config, &executor, &bank.mint, &token_program),
+        start_ix,
+        withdraw_ix,
+        repay_ix,
+        end_ix,
+    ];
+    println!(
+        "Closing borrow order {}: {} native units{}",
+        order_pk,
+        amount,
+        if repay_all.is_some() {
+            ", the whole debt"
+        } else {
+            ""
+        }
+    );
+    let signing_keypairs = config.get_signers(false);
+    let sig = send_tx(config, ixs, &signing_keypairs)?;
+    println!("Borrow-order position closed (sig: {})", sig);
     Ok(())
 }
 
@@ -890,6 +1813,8 @@ pub fn marginfi_account_keeper_execute_order(
 
     let observation_metas =
         load_observation_account_metas(&marginfi_account, &banks, vec![], vec![]);
+    // `start` accrues the banks and takes them writable. `end` reads them.
+    let start_metas = start_execute_order_metas(&order, &marginfi_account, &banks)?;
     let execute_record_pk = find_execute_order_pda(&order_pk, &config.program_id).0;
     let fee_state_pk = find_fee_state_pda(&config.program_id).0;
 
@@ -908,7 +1833,7 @@ pub fn marginfi_account_keeper_execute_order(
         .to_account_metas(Some(true)),
         data: marginfi::instruction::MarginfiAccountStartExecuteOrder.data(),
     };
-    start_ix.accounts.extend(observation_metas.clone());
+    start_ix.accounts.extend(start_metas);
 
     let mut end_ix = Instruction {
         program_id: config.program_id,

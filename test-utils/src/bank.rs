@@ -13,7 +13,7 @@ use marginfi::state::price::{OraclePriceFeedAdapter, PriceAdapter};
 use marginfi_type_crate::bank_authority_seed;
 use marginfi_type_crate::pdas::{derive_bank_vault, derive_bank_vault_authority};
 use marginfi_type_crate::types::{
-    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup,
+    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup, PriceBias,
 };
 use solana_commitment_config::CommitmentLevel;
 use solana_program_test::BanksClientError;
@@ -57,6 +57,11 @@ impl BankFixture {
     }
 
     pub async fn get_price(&self) -> f64 {
+        self.get_price_biased(None).await.to_num()
+    }
+
+    /// The bank's real-time oracle price, taken at the `bias` end of its confidence band.
+    pub async fn get_price_biased(&self, bias: Option<PriceBias>) -> I80F48 {
         let bank = self.load().await;
         let oracle_adapter = match bank.config.oracle_setup {
             OracleSetup::Fixed => {
@@ -82,11 +87,10 @@ impl BankFixture {
         oracle_adapter
             .get_price_of_type(
                 OraclePriceType::RealTime,
-                None,
+                bias,
                 bank.config.oracle_max_confidence,
             )
             .unwrap()
-            .to_num()
     }
 
     pub async fn load(&self) -> Bank {

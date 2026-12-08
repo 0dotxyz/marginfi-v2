@@ -5,7 +5,8 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, deposit_is_halt_safe, is_signer_authorized,
-            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl, ALLOW_BORROW_ORDER,
+            ALLOW_REBALANCE,
         },
         marginfi_group::MarginfiGroupImpl,
     },
@@ -159,7 +160,7 @@ pub struct JuplendDeposit<'info> {
         constraint = {
             let a = marginfi_account.load()?;
             let g = group.load()?;
-            is_signer_authorized(&a, g.governance_admin, authority.key(), false, false, true)
+            is_signer_authorized(&a, g.governance_admin, authority.key(), ALLOW_REBALANCE | ALLOW_BORROW_ORDER)
         } @ MarginfiError::Unauthorized
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,

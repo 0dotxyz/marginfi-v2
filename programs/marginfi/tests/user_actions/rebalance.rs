@@ -1,11 +1,13 @@
 use fixed::types::I80F48;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::{
-    assert_custom_error,
+    assert_anchor_error, assert_custom_error,
     prelude::*,
     rebalance::{
-        drive_utilization, rebalance_move, setup, setup_multi_venue_fixture, DEPOSIT_USDC,
-        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, VENUE_DEPOSIT_NATIVE,
+        drive_rate, drive_utilization, rebalance_move, record_pda_at, setup,
+        setup_multi_venue_fixture, RebalanceFixture, DEPOSIT_USDC, DRIFT_DST_BORROW_DEN,
+        DRIFT_DST_BORROW_NUM, TAG_DEAR, TAG_SAME, TAG_SOL, TAG_SRC, TAG_UNPRICED,
+        VENUE_DEPOSIT_NATIVE,
     },
 };
 use marginfi::prelude::MarginfiError;
@@ -13,9 +15,10 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
-        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        milli_to_u32, BankConfig, BankConfigOpt, PremiumEntry, RebalanceRecord, WrappedI80F48,
+        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+        ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS,
+        MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -25,6 +28,7 @@ use solana_sdk::{
     transaction::Transaction,
 };
 use solana_system_interface::instruction as system_instruction;
+use test_case::test_case;
 
 /// The per-venue deposit (`VENUE_DEPOSIT_NATIVE`, 100 USDC of 6-decimal native) as USD value, at the
 /// $1 test oracle.
@@ -52,11 +56,45 @@ async fn rebalance_rejects_when_not_improving() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Assert the whole deposit left the source and sits in the destination at its share value.
+async fn assert_moved_to_dst(f: &RebalanceFixture) {
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(
+        f.asset_shares(f.dst_bank_f.key).await,
+        I80F48::from_num(DEPOSIT_USDC * 1_000_000.0) / f.share_value(&f.dst_bank_f).await
+    );
+}
+
+/// Only a keeper on the group's whitelist starts a rebalance.
+#[tokio::test]
+async fn rebalance_rejects_a_keeper_off_the_whitelist() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let group_f = &f.test_f.marginfi_group;
+    let keeper = f.keeper.pubkey();
+
+    group_f
+        .try_configure_group_keeper(keeper, false, 0, None)
+        .await?;
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::KeeperNotWhitelisted);
+
+    group_f
+        .try_configure_group_keeper(keeper, true, 0, None)
+        .await?;
+    // A compute-budget ix keeps this retry's signature distinct from the rejected attempt's.
+    let mut ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    ixs.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_000));
+    f.process(&ixs).await?;
+    assert_moved_to_dst(&f).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn rebalance_enforces_cooldown() -> anyhow::Result<()> {
     // The untipped record closes at end, so the 2h cooldown is the only thing standing in the way.
     let f = setup(I80F48::from_num(0.0001), 7_200).await?;
-    let base = 10_000i64; // >= cooldown so the first execution clears the gate
+    let base = BASE_TS; // >= cooldown so the first execution clears the gate
     f.pin_clock(base).await;
 
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
@@ -70,252 +108,71 @@ async fn rebalance_enforces_cooldown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The keeper tip is escrowed at `end_rebalance` and paid at settlement only when the destination
-/// realized more yield than the source over the window. Here the idle source (rate 0) is out-yielded
-/// by the borrow-carrying destination, so the escrow is paid to the keeper (the pool is not refunded).
+/// The keeper tip leaves the fee pool for the keeper when the rebalance ends, and the record the
+/// start created closes with it.
 #[tokio::test]
-async fn rebalance_settle_pays_keeper_on_realized_yield() -> anyhow::Result<()> {
+async fn rebalance_pays_the_keeper_tip_when_it_ends() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let tip = 200_000u64;
     f.set_keeper_tip(tip).await?;
     f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
+    f.pin_clock(BASE_TS).await;
 
     let pool_before = f.lamports_of(f.fee_pool()).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-    // The escrow that left the pool equals the tip the record will settle.
-    let pool_after_end = f.lamports_of(f.fee_pool()).await;
-    let pending_tip = f.record_pending_tip().await;
-    assert_eq!(
-        pool_before - pool_after_end,
-        pending_tip,
-        "escrow out of the pool equals the record's pending tip"
-    );
-
-    f.advance_clock(601).await; // settle delay = clamp(0, 600, 3600) = 600
-    let record_lamports = f.lamports_of(f.record_pda).await;
     let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-    f.process_as_payer(&[settle]).await?;
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let fee = f.keeper_tx_fee(&ixs).await;
+    f.process(&ixs).await?;
 
+    assert_eq!(pool_before - f.lamports_of(f.fee_pool()).await, tip);
+    assert_eq!(f.lamports_of(f.record_pda).await, 0);
+    // The keeper fronts the record's rent at the start and has it back at the end.
     assert_eq!(
-        f.lamports_of(f.fee_pool()).await,
-        pool_after_end,
-        "realized settlement pays the keeper, leaving the pool untouched"
-    );
-    assert_eq!(
-        f.lamports_of(f.record_pda).await,
-        0,
-        "record closed after settlement"
-    );
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports,
-        "executor receives the escrowed tip plus the record rent"
+        f.lamports_of(f.keeper.pubkey()).await,
+        keeper_before + tip - fee
     );
     Ok(())
 }
 
-/// When the move did not realize its promised improvement (here the source is driven to out-yield the
-/// destination over the window, standing in for a manipulated advantage that did not hold), settlement
-/// refunds the escrowed tip to the fee pool instead of paying the keeper.
+/// A record of the same order and keeper that sits at another address cannot stand in for the
+/// record this transaction's start created.
 #[tokio::test]
-async fn rebalance_settle_refunds_pool_when_not_realized() -> anyhow::Result<()> {
+async fn rebalance_end_takes_only_the_record_its_start_created() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let tip = 200_000u64;
-    f.set_keeper_tip(tip).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
+    f.pin_clock(BASE_TS).await;
 
-    let pool_before = f.lamports_of(f.fee_pool()).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-    let pool_after_end = f.lamports_of(f.fee_pool()).await;
-    assert_eq!(
-        pool_before - pool_after_end,
-        f.record_pending_tip().await,
-        "escrow out of the pool equals the record's pending tip"
+    // The end names a record of the same order and keeper that sits at another address.
+    let mut ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let stale = Pubkey::new_unique();
+    let end = ixs.last_mut().unwrap();
+    let position = end
+        .accounts
+        .iter()
+        .position(|meta| meta.pubkey == f.record_pda);
+    end.accounts[position.unwrap()].pubkey = stale;
+    let mut data = vec![0u8; 8 + RebalanceRecord::LEN];
+    data[..8].copy_from_slice(&RebalanceRecord::DISCRIMINATOR);
+    let record: &mut RebalanceRecord = bytemuck::from_bytes_mut(&mut data[8..]);
+    record.order = f.order_pda;
+    record.marginfi_account = f.user.key;
+    record.executor = f.keeper.pubkey();
+    let lamports = solana_sdk::rent::Rent::default().minimum_balance(data.len());
+    f.test_f.context.borrow_mut().set_account(
+        &stale,
+        &Account {
+            lamports,
+            data,
+            owner: marginfi::ID,
+            ..Default::default()
+        }
+        .into(),
     );
 
-    // Drive the source to a decisively higher utilization (~90%) than the destination (~25% after the
-    // move diluted its deposit), so the source out-yields the destination over the window. The
-    // driver's borrower posts SOL collateral, so refresh the SOL oracle to the pinned clock first.
-    f.test_f
-        .set_pyth_oracle_timestamp(PYTH_SOL_FEED, 1_000)
-        .await;
-    drive_utilization(&f.test_f, &f.src_bank_f, 900.0, 300.0).await?;
-
-    f.advance_clock(601).await;
-    let record_lamports = f.lamports_of(f.record_pda).await;
-    let pending_tip = f.record_pending_tip().await;
-    let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-    f.process_as_payer(&[settle]).await?;
-
-    assert_eq!(
-        f.lamports_of(f.fee_pool()).await,
-        pool_before,
-        "unrealized settlement refunds the full escrow, restoring the pool"
+    let res = f.process(&ixs).await;
+    assert_anchor_error!(
+        res.unwrap_err(),
+        anchor_lang::error::ErrorCode::ConstraintSeeds
     );
-    assert_eq!(f.lamports_of(f.record_pda).await, 0, "record closed");
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports - pending_tip,
-        "executor gets back only the record rent; the tip returned to the pool"
-    );
-    Ok(())
-}
-
-/// Documents the accepted keeper threat model: `realized` is a strict inequality, not a margin, so a
-/// keeper that clears `min_improvement` at start collects the whole tip on an arbitrarily smaller
-/// edge over the settlement window. Here the source is driven to just under the destination.
-#[tokio::test]
-async fn rebalance_settle_pays_full_tip_on_a_margin_far_under_min_improvement() -> anyhow::Result<()>
-{
-    let min_improvement = I80F48::from_num(0.05);
-    let f = setup(min_improvement, 0).await?;
-    let tip = 200_000u64;
-    f.set_keeper_tip(tip).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-
-    // Start demands dst beat src by 5%: the idle source against the utilized destination clears it.
-    let pool_before = f.lamports_of(f.fee_pool()).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-    let pool_after_end = f.lamports_of(f.fee_pool()).await;
-
-    // Collapse the advantage to a sliver: the arriving deposit left dst near 25% utilization, so the
-    // source is driven just under it. The driver's borrower posts SOL collateral.
-    f.test_f
-        .set_pyth_oracle_timestamp(PYTH_SOL_FEED, 1_000)
-        .await;
-    drive_utilization(&f.test_f, &f.src_bank_f, 240.0, 300.0).await?;
-
-    let (src_before, dst_before) = (
-        f.share_value(&f.src_bank_f).await,
-        f.share_value(&f.dst_bank_f).await,
-    );
-    f.advance_clock(601).await;
-    let record_lamports = f.lamports_of(f.record_pda).await;
-    let pending_tip = f.record_pending_tip().await;
-    let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-    f.process_as_payer(&[settle]).await?;
-
-    assert_eq!(
-        f.lamports_of(f.fee_pool()).await,
-        pool_after_end,
-        "the sliver of realized yield pays the keeper in full; the pool is not refunded"
-    );
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports,
-        "executor receives the entire escrowed tip plus the record rent"
-    );
-    assert_eq!(
-        pool_before - f.lamports_of(f.fee_pool()).await,
-        pending_tip,
-        "settlement pays the whole escrow, unscaled by how small the realized margin was"
-    );
-
-    // Bounds, not figures: the exact growth follows the fixture's rate curve and window length, while
-    // what settlement turns on is the sign of the gap and how far under `min_improvement` it sits.
-    let dst_growth = f.share_value(&f.dst_bank_f).await / dst_before;
-    let src_growth = f.share_value(&f.src_bank_f).await / src_before;
-    assert!(src_growth > I80F48::ONE, "the source accrued too");
-    assert!(
-        dst_growth > src_growth,
-        "the destination out-yielded the source, all settlement asks"
-    );
-    assert!(
-        dst_growth - src_growth < min_improvement / I80F48::from_num(1_000),
-        "the edge that earned the whole tip is under a thousandth of what start demanded"
-    );
-    Ok(())
-}
-
-/// Draining the fee pool between `end_rebalance` and settlement forfeits an unrealized escrow to the
-/// executor: a drained pool cannot be credited without being left rent-paying, which the runtime
-/// rejects outright and which would otherwise block the record from ever closing.
-#[tokio::test]
-async fn rebalance_settle_forfeits_escrow_when_pool_drained() -> anyhow::Result<()> {
-    let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let rent_floor = solana_sdk::rent::Rent::default().minimum_balance(0);
-    // A tip below the rent-exempt floor: refunding it alone cannot make the pool rent-exempt.
-    let tip = 200_000u64;
-    assert!(tip < rent_floor);
-    f.set_keeper_tip(tip).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-    let pending_tip = f.record_pending_tip().await;
-    assert!(pending_tip > 0 && pending_tip < rent_floor);
-
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let recipient = Pubkey::new_unique();
-    let drain_ix = f
-        .user
-        .make_withdraw_rebalance_fee_pool_ix(payer, recipient, u64::MAX)
-        .await;
-    f.process_as_payer(&[drain_ix]).await?;
-    assert_eq!(f.lamports_of(f.fee_pool()).await, 0);
-
-    // Make the source out-yield the destination so settlement takes the refund branch.
-    f.test_f
-        .set_pyth_oracle_timestamp(PYTH_SOL_FEED, 1_000)
-        .await;
-    drive_utilization(&f.test_f, &f.src_bank_f, 900.0, 300.0).await?;
-    f.advance_clock(601).await;
-
-    let record_lamports = f.lamports_of(f.record_pda).await;
-    let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-    f.process_as_payer(&[settle]).await?;
-
-    assert_eq!(
-        f.lamports_of(f.fee_pool()).await,
-        0,
-        "the drained pool is never credited, so it stays closed"
-    );
-    assert_eq!(f.lamports_of(f.record_pda).await, 0, "record closed");
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports,
-        "executor gets the record rent plus the forfeited escrow"
-    );
-    Ok(())
-}
-
-/// Settlement is rejected before the settle delay elapses.
-#[tokio::test]
-async fn rebalance_settle_rejects_before_delay() -> anyhow::Result<()> {
-    let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.set_keeper_tip(200_000).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-
-    // No clock advance: the settle delay has not elapsed.
-    let settle = f.build_settle(f.src_bank_f.key, f.dst_bank_f.key).await;
-    let res = f.process(&[settle]).await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceSettleTooEarly);
     Ok(())
 }
 
@@ -419,14 +276,225 @@ async fn rebalance_borrowing_account_passes_health() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The best-paying bank charges the borrower one rate step more premium on its SOL debt, so the
+/// move into it is refused. The next-best bank charges the same as the source and takes the move.
+#[tokio::test]
+async fn rebalance_keeps_a_borrowers_collateral_out_of_a_dearer_premium() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    // A further borrow leaves the second destination paying more than the first after the deposit.
+    drive_rate(&f.test_f, &dear, 300.0, 100.0).await?;
+    let others = [dear.key];
+    let to_same = || f.build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &others);
+    // Scenario guard: with no premium in play, the second destination is the better venue.
+    let res = f.process(&to_same().await).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    let premium_before = f.sol_debt_premium_rate().await;
+    assert_eq!(premium_before, f.sol_debt_premium_rate_on(TAG_SRC).await);
+
+    let to_dear = f
+        .build_sandwich_among(f.src_bank_f.key, dear.key, &[f.dst_bank_f.key])
+        .await;
+    let res = f.process(&to_dear).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceRaisesPremium);
+
+    let old_src = f.asset_shares(f.src_bank_f.key).await;
+    f.process(&to_same().await).await?;
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+    assert_eq!(f.sol_debt_premium_rate().await, premium_before);
+    Ok(())
+}
+
+/// A keeper cannot hide a move into the dearer bank among moves the premium allows: every move of
+/// an execution is judged.
+#[tokio::test]
+async fn rebalance_judges_every_move_against_the_premium() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+
+    let half = DEPOSIT_USDC / 2.0;
+    let (to_same, to_dear) = (rebalance_move(0, 1, half), rebalance_move(0, 2, half));
+    for moves in [vec![to_same, to_dear], vec![to_dear, to_same]] {
+        let mut ixs = f
+            .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[dear.key])
+            .await;
+        let seq = f.user.load().await.rebalance_execution_seq;
+        ixs[0] = f
+            .user
+            .make_rebalance_start_ix(
+                [f.src_bank_f.key, f.dst_bank_f.key, dear.key]
+                    .map(|bank| f.bank_meta(bank))
+                    .to_vec(),
+                moves,
+                seq,
+                f.order_pda,
+                record_pda_at(f.user.key, seq),
+                f.keeper.pubkey(),
+                f.keeper.pubkey(),
+            )
+            .await;
+        let res = f.process(&ixs).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceRaisesPremium);
+    }
+    Ok(())
+}
+
+/// A move into a bank whose tag charges the borrower half as much goes through, and the debt's
+/// premium falls to what the new collateral pays.
+#[tokio::test]
+async fn rebalance_into_a_cheaper_premium_lowers_what_the_borrower_pays() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    let rate = milli_to_u32(I80F48::from_num(0.01));
+    f.price_bank_against_sol_debt(&f.src_bank_f, TAG_SRC, rate)
+        .await?;
+    f.price_bank_against_sol_debt(&f.dst_bank_f, TAG_SAME, rate / 2)
+        .await?;
+    f.test_f
+        .marginfi_group
+        .try_configure_bank_premium(sol_bank, TAG_SOL, true)
+        .await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    assert_eq!(
+        f.sol_debt_premium_rate().await,
+        f.sol_debt_premium_rate_on(TAG_SRC).await
+    );
+
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&ixs).await?;
+    assert_moved_to_dst(&f).await;
+    assert_eq!(
+        f.sol_debt_premium_rate().await,
+        f.sol_debt_premium_rate_on(TAG_SAME).await
+    );
+    Ok(())
+}
+
+/// A move is judged only against debts that pay a premium: with the premium off on the SOL debt,
+/// or its bank under a tag the dearer bank does not price, that bank takes the move as best venue.
+#[test_case(TAG_SOL, false)]
+#[test_case(TAG_UNPRICED, true)]
+#[tokio::test]
+async fn rebalance_judges_a_premium_only_against_debts_that_pay_it(
+    debt_tag: u16,
+    debt_pays_premium: bool,
+) -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dear = f.add_second_dst().await?;
+    drive_rate(&f.test_f, &dear, 300.0, 100.0).await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    f.price_against_sol_debt(&dear, debt_tag, debt_pays_premium)
+        .await?;
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+
+    let to_same = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &[dear.key])
+        .await;
+    let res = f.process(&to_same).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    let to_dear = f
+        .build_sandwich_among(f.src_bank_f.key, dear.key, &[f.dst_bank_f.key])
+        .await;
+    f.process(&to_dear).await?;
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(
+        f.asset_shares(dear.key).await,
+        I80F48::from_num(DEPOSIT_USDC * 1_000_000.0) / f.share_value(&dear).await
+    );
+    assert_eq!(f.sol_debt_premium_rate().await, 0);
+    Ok(())
+}
+
+/// `start_rebalance` reads the banks the account owes only where the group prices pairs and the
+/// referenced banks carry different tags. An owed bank that is itself referenced is read there.
+#[tokio::test]
+async fn rebalance_needs_the_owed_banks_only_to_judge_a_premium() -> anyhow::Result<()> {
+    // A 100% required improvement refuses every move after the premium is judged.
+    let f = setup(I80F48::from_num(1.0), 0).await?;
+    let dear = f.add_second_dst().await?;
+    let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+    let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+    let others = [dear.key];
+
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 0)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    // The group prices a pair, with the referenced banks still under one tag.
+    let rate = milli_to_u32(I80F48::from_num(0.01));
+    f.test_f
+        .marginfi_group
+        .try_configure_group_premium(PremiumEntry {
+            collateral_tag: TAG_DEAR,
+            liability_tag: TAG_SOL,
+            rate,
+        })
+        .await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 1)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    f.price_against_sol_debt(&dear, TAG_SOL, true).await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 2)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::RebalanceLiabilityBankMissing
+    );
+    let mut ixs = f
+        .build_sandwich_among(f.src_bank_f.key, f.dst_bank_f.key, &others)
+        .await;
+    ixs.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_003));
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+
+    // The account also owes a referenced bank, which its own block already carries.
+    let user_usdc = f.test_f.usdc_mint.create_empty_token_account().await;
+    f.user.try_bank_borrow(user_usdc.key, &dear, 1.0).await?;
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, dear.key, 4)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    let ixs = f
+        .build_sandwich_without_owed_bank(&others, sol_bank.key, 5)
+        .await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::RebalanceLiabilityBankMissing
+    );
+    Ok(())
+}
+
 /// `end_rebalance` stamps the health cache it writes with the current clock.
 #[tokio::test]
 async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.pin_clock(1_000).await;
+    f.pin_clock(BASE_TS).await;
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
     f.process(&ixs).await?;
-    assert_eq!(f.user.load().await.health_cache.timestamp, 1_000);
+    assert_eq!(f.user.load().await.health_cache.timestamp, BASE_TS);
     Ok(())
 }
 
@@ -434,7 +502,7 @@ async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
 /// the premium-growth tag the same way `pulse_health` does.
 #[tokio::test]
 async fn rebalance_clears_the_liquidation_tag() -> anyhow::Result<()> {
-    const TAG_TIME: i64 = 1_000;
+    const TAG_TIME: i64 = BASE_TS;
 
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
@@ -1095,11 +1163,13 @@ async fn rebalance_executes_the_maximum_moves() -> anyhow::Result<()> {
                 vec![f.src_bank_f.key],
                 observed,
                 f.order_pda,
+                None,
                 f.record_pda,
                 f.keeper.pubkey(),
             )
             .await,
     );
+    let pool_before = f.lamports_of(f.fee_pool()).await;
     f.process(&ixs).await?;
 
     assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
@@ -1109,9 +1179,9 @@ async fn rebalance_executes_the_maximum_moves() -> anyhow::Result<()> {
     }
     assert_eq!(moved, old_src, "value conserved across all eight legs");
     assert_eq!(
-        f.record_pending_tip().await,
+        pool_before - f.lamports_of(f.fee_pool()).await,
         tip,
-        "eight legs escrow the same tip as one: the denominator is the aggregate moved"
+        "eight legs earn the same tip as one: the denominator is the aggregate moved"
     );
     Ok(())
 }
@@ -2234,6 +2304,7 @@ async fn rebalance_rejects_injected_unreferenced_balance() -> anyhow::Result<()>
             vec![f.src_bank_f.key],
             vec![sol_bank.key],
             f.order_pda,
+            None,
             f.record_pda,
             f.keeper.pubkey(),
         )
@@ -2302,6 +2373,43 @@ async fn rebalance_carries_the_order_tag_with_a_whole_move() -> anyhow::Result<(
         MarginfiError::LiquidatorOrderCloseNotAllowed
     );
     Ok(())
+}
+
+/// A rebalance of the source is refused with `refusal`, and goes through once its tag is cleared.
+async fn assert_held_until_tag_cleared(
+    f: &RebalanceFixture,
+    refusal: MarginfiError,
+) -> anyhow::Result<()> {
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), refusal);
+
+    f.user.try_set_keeper_close_flags(None).await?;
+    // A compute-budget ix keeps this retry's signature distinct from the rejected attempt's.
+    let mut ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    ixs.insert(0, ComputeBudgetInstruction::set_compute_unit_limit(400_000));
+    f.process(&ixs).await?;
+
+    assert_moved_to_dst(f).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_moves_an_interest_tagged_balance_only_once_its_tag_is_cleared(
+) -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    f.place_interest_order_on(&f.src_bank_f).await?;
+    assert_held_until_tag_cleared(&f, MarginfiError::RebalanceInterestTaggedBalance).await
+}
+
+/// A borrow order's fill tags the balance it deposits into, which holds that deposit in its bank
+/// until the tag is cleared.
+#[tokio::test]
+async fn rebalance_moves_a_borrow_tagged_balance_only_once_its_tag_is_cleared() -> anyhow::Result<()>
+{
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    f.tag_for_borrow_order(&f.src_bank_f).await?;
+    assert_held_until_tag_cleared(&f, MarginfiError::RebalanceBorrowTaggedBalance).await
 }
 
 /// A partial move of a tagged balance is rejected at end.
@@ -4134,12 +4242,11 @@ async fn rebalance_fee_pool_topup_seeds_reserve_after_dust_presend() -> anyhow::
     Ok(())
 }
 
-/// An untipped execution escrows nothing, so the record closes at `end_rebalance` and the authority
-/// can close the order immediately.
+/// The record closes at `end_rebalance`, and the authority can close the order right after.
 #[tokio::test]
 async fn rebalance_untipped_execution_closes_its_record() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.pin_clock(1_000).await;
+    f.pin_clock(BASE_TS).await;
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
     f.process(&ixs).await?;
     assert_eq!(f.lamports_of(f.record_pda).await, 0, "record closed at end");
@@ -4151,162 +4258,6 @@ async fn rebalance_untipped_execution_closes_its_record() -> anyhow::Result<()> 
         .await;
     f.process_as_payer(&[close_ix]).await?;
     assert_eq!(f.lamports_of(f.order_pda).await, 0, "order closed");
-    Ok(())
-}
-
-/// The authority cancels while a tip is still escrowed; the orphaned record settles afterwards and
-/// the order count returns to zero.
-#[tokio::test]
-async fn rebalance_close_allowed_while_tip_unsettled() -> anyhow::Result<()> {
-    let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.set_keeper_tip(200_000).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let close_ix = f
-        .user
-        .make_close_rebalance_order_ix(f.order_pda, payer)
-        .await;
-    f.process_as_payer(&[close_ix]).await?;
-
-    f.advance_clock(601).await;
-    let settle = f.build_settle(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&[settle]).await?;
-    assert_eq!(f.lamports_of(f.order_pda).await, 0, "order closed");
-    assert_eq!(f.user.load().await.active_orders, 0);
-    Ok(())
-}
-
-/// A record outlives its account: after the authority closes the order, withdraws, drains the pool
-/// and closes the account, settlement still pays the recorded keeper the escrow and the rent.
-#[tokio::test]
-async fn rebalance_settle_after_account_closed() -> anyhow::Result<()> {
-    let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.set_keeper_tip(200_000).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-
-    // Build the settle instruction before the account is closed; the builder reads the account.
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-
-    let close_order = f
-        .user
-        .make_close_rebalance_order_ix(f.order_pda, payer)
-        .await;
-    f.process_as_payer(&[close_order]).await?;
-    let dest = f.test_f.usdc_mint.create_empty_token_account().await;
-    f.user
-        .try_bank_withdraw(dest.key, &f.dst_bank_f, DEPOSIT_USDC, Some(true))
-        .await?;
-    let drain = f
-        .user
-        .make_withdraw_rebalance_fee_pool_ix(payer, payer, u64::MAX)
-        .await;
-    f.process_as_payer(&[drain]).await?;
-    f.user.try_close_account(0).await?;
-    assert_eq!(f.lamports_of(f.user.key).await, 0, "account closed");
-
-    f.advance_clock(601).await;
-    let record_lamports = f.lamports_of(f.record_pda).await;
-    let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    f.process_as_payer(&[settle]).await?;
-
-    assert_eq!(f.lamports_of(f.record_pda).await, 0, "record closed");
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports,
-        "executor receives the escrowed tip plus the record rent"
-    );
-    Ok(())
-}
-
-/// A closed keypair account can be recreated with arbitrary ownership and data. Its new contents
-/// must not prevent settlement of a record belonging to the original marginfi account.
-#[test_case::test_case(0; "system_owned_with_data")]
-#[test_case::test_case(1; "foreign_owned")]
-#[test_case::test_case(2; "short_marginfi_owned")]
-#[test_case::test_case(3; "wrong_discriminator")]
-#[tokio::test]
-async fn rebalance_settle_after_account_recreated(case: u8) -> anyhow::Result<()> {
-    let f = setup(I80F48::from_num(0.0001), 0).await?;
-    f.set_keeper_tip(200_000).await?;
-    f.top_up_pool(5_000_000).await?;
-    f.pin_clock(1_000).await;
-    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
-    f.process(&ixs).await?;
-    assert!(f.record_pending_tip().await > 0);
-
-    let payer = f.test_f.context.borrow().payer.pubkey();
-    let settle = f
-        .build_settle_as(f.src_bank_f.key, f.dst_bank_f.key, payer)
-        .await;
-    let close_order = f
-        .user
-        .make_close_rebalance_order_ix(f.order_pda, payer)
-        .await;
-    f.process_as_payer(&[close_order]).await?;
-    let dest = f.test_f.usdc_mint.create_empty_token_account().await;
-    f.user
-        .try_bank_withdraw(dest.key, &f.dst_bank_f, DEPOSIT_USDC, Some(true))
-        .await?;
-    let drain = f
-        .user
-        .make_withdraw_rebalance_fee_pool_ix(payer, payer, u64::MAX)
-        .await;
-    f.process_as_payer(&[drain]).await?;
-    f.user.try_close_account(0).await?;
-    assert_eq!(f.lamports_of(f.user.key).await, 0);
-
-    let (owner, space) = match case {
-        0 => (solana_system_interface::program::ID, 1),
-        1 => (Pubkey::new_unique(), 0),
-        2 => (marginfi::ID, 1),
-        3 => (
-            marginfi::ID,
-            8 + std::mem::size_of::<marginfi_type_crate::types::MarginfiAccount>(),
-        ),
-        _ => unreachable!(),
-    };
-    let blockhash = f.test_f.get_latest_blockhash().await;
-    {
-        let ctx = f.test_f.context.borrow_mut();
-        let rent = ctx.banks_client.get_rent().await?;
-        let create = system_instruction::create_account(
-            &payer,
-            &f.user.key,
-            rent.minimum_balance(space),
-            space as u64,
-            &owner,
-        );
-        let tx = Transaction::new_signed_with_payer(
-            &[create],
-            Some(&payer),
-            &[&ctx.payer, &f.user.account_keypair],
-            blockhash,
-        );
-        ctx.banks_client.process_transaction(tx).await?;
-        let recreated = ctx.banks_client.get_account(f.user.key).await?.unwrap();
-        assert_eq!(recreated.owner, owner);
-        assert_eq!(recreated.data.len(), space);
-    }
-
-    f.advance_clock(601).await;
-    let record_lamports = f.lamports_of(f.record_pda).await;
-    let keeper_before = f.lamports_of(f.keeper.pubkey()).await;
-    f.process_as_payer(&[settle]).await?;
-    assert_eq!(f.lamports_of(f.record_pda).await, 0);
-    assert_eq!(
-        f.lamports_of(f.keeper.pubkey()).await - keeper_before,
-        record_lamports
-    );
     Ok(())
 }
 
@@ -4367,7 +4318,7 @@ async fn rebalance_end_cb_gate_rejects_price_jump() -> anyhow::Result<()> {
     f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
 
     // Enable the breaker on the SOL bank, then pulse at $10 to seed its reference.
-    let warm_time: i64 = 100;
+    let warm_time: i64 = BASE_TS + 100;
     let warm_slot: u64 = 1_000;
     f.test_f
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, 10_000_000_000, 0, warm_time)

@@ -51,6 +51,9 @@ import {
   deriveBankWithSeed,
   deriveBaseObligation,
   deriveLiquidityVaultAuthority,
+  deriveRebalanceFeePool,
+  deriveRebalanceOrder,
+  deriveRebalanceRecord,
   deriveSpotMarketPDA,
 } from "../../utils/pdas";
 import { USER_ACCOUNT } from "../../utils/mocks";
@@ -71,6 +74,7 @@ import {
   processBankrunTransaction,
   processBankrunV0Transaction,
   safeGetAccountInfo,
+  setGroupKeeper,
 } from "../../utils/tools";
 
 // Kamino
@@ -113,10 +117,8 @@ import {
 } from "../../utils/drift-utils";
 import {
   createBankrunPythOracleAccount,
-  refreshPullOraclesBankrun,
   setPythPullOraclePrice,
 } from "../../utils/bankrun-oracles";
-import { advanceOneHour } from "../../utils/bankrunConnection";
 import {
   DRIFT_ORACLE_RECEIVER_PROGRAM_ID,
   ORACLE_CONF_INTERVAL,
@@ -162,37 +164,6 @@ import {
   updateJuplendUserClassIx,
 } from "../../utils/juplend/admin-instructions";
 
-const REBALANCE_ORDER_SEED = "rebalance_order";
-const REBALANCE_RECORD_SEED = "rebalance_record";
-
-const deriveRebalanceOrder = (
-  programId: PublicKey,
-  marginfiAccount: PublicKey,
-  mint: PublicKey,
-) =>
-  PublicKey.findProgramAddressSync(
-    [
-      Buffer.from(REBALANCE_ORDER_SEED),
-      marginfiAccount.toBuffer(),
-      mint.toBuffer(),
-    ],
-    programId,
-  );
-
-const deriveRebalanceRecord = (
-  programId: PublicKey,
-  marginfiAccount: PublicKey,
-  seq: bigint,
-) =>
-  PublicKey.findProgramAddressSync(
-    [
-      Buffer.from(REBALANCE_RECORD_SEED),
-      marginfiAccount.toBuffer(),
-      bigIntToBnSafe(seq).toArrayLike(Buffer, "le", 8),
-    ],
-    programId,
-  );
-
 /** The account's next execution sequence, which seeds this execution's record. */
 const nextSeqOf = async (
   program: Program<Marginfi>,
@@ -208,16 +179,6 @@ const lastSeqOf = async (
   program: Program<Marginfi>,
   marginfiAccount: PublicKey,
 ): Promise<bigint> => (await nextSeqOf(program, marginfiAccount)) - 1n;
-
-const REBALANCE_FEE_POOL_SEED = "rebalance_fee_pool";
-const deriveRebalanceFeePool = (
-  programId: PublicKey,
-  marginfiAccount: PublicKey,
-) =>
-  PublicKey.findProgramAddressSync(
-    [Buffer.from(REBALANCE_FEE_POOL_SEED), marginfiAccount.toBuffer()],
-    programId,
-  );
 
 /** A declared N->N move from referenced-bank `srcIndex` to `dstIndex`, of `value` USD (== UI USDC at
  * the $1 test oracle). */
@@ -356,51 +317,13 @@ describe("Auto-rebalance orders (native -> native)", () => {
         group,
         marginfiAccount: ownerAcc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,
       })
       .remainingAccounts(endRemaining)
       .instruction();
-  };
-
-  /** The `settle_rebalance_tip` instruction over `refBanks`, for the last execution's record. */
-  const buildSettleIx = async (order: PublicKey, refBanks: AccountMeta[]) => {
-    const [record] = deriveRebalanceRecord(
-      program.programId,
-      ownerAcc,
-      await lastSeq(),
-    );
-    const [feePool] = deriveRebalanceFeePool(program.programId, ownerAcc);
-    return program.methods
-      .marginfiAccountSettleRebalanceTip()
-      .accountsPartial({
-        group,
-        marginfiAccount: ownerAcc,
-        rebalanceOrder: order,
-        rebalanceRecord: record,
-        executor: keeper.wallet.publicKey,
-        feePool,
-        caller: keeper.wallet.publicKey,
-      })
-      .remainingAccounts(refBanks)
-      .instruction();
-  };
-
-  /** The referenced-bank block for the standard [src, dst, dst2] set (writable banks + oracle). */
-  const standardRefBanks = (src: PublicKey = srcBank): AccountMeta[] => [
-    ...bankBlock(src, usdcOracle),
-    ...bankBlock(dstBank, usdcOracle),
-    ...bankBlock(dst2Bank, usdcOracle),
-  ];
-
-  /** Advance past the settle delay, refresh oracles, then settle the escrowed tip. */
-  const settleStandard = async (order: PublicKey, src: PublicKey = srcBank) => {
-    await advanceOneHour(banksClient, bankrunContext);
-    await refreshPullOraclesBankrun(oracles, bankrunContext, banksClient);
-    await sendKeeper(
-      new Transaction().add(await buildSettleIx(order, standardRefBanks(src))),
-    );
   };
 
   /**
@@ -664,6 +587,7 @@ describe("Auto-rebalance orders (native -> native)", () => {
       ),
       [rebalanceGroup],
     );
+    await setGroupKeeper(group, keeper.wallet.publicKey);
 
     // src USDC bank (PDA via seed)
     await groupAdmin.mrgnProgram.provider.sendAndConfirm(
@@ -875,7 +799,7 @@ describe("Auto-rebalance orders (native -> native)", () => {
     assert.equal(sharesOf(after, dstBank), half, "dst holds half");
     assert.equal(sharesOf(after, dst2Bank), half, "dst2 holds half");
 
-    // Order persists; a tip-free execution escrows nothing, so its record closes at end.
+    // The order persists, and the record closes at end.
     const orderAcc = await program.account.rebalanceOrder.fetch(order);
     assert.ok(orderAcc.marginfiAccount.equals(ownerAcc));
     const [record] = deriveRebalanceRecord(
@@ -885,7 +809,7 @@ describe("Auto-rebalance orders (native -> native)", () => {
     );
     assert.isNull(
       await safeGetAccountInfo(bankRunProvider.connection, record),
-      "tip-free record closed at end",
+      "record closed at end",
     );
 
     await closeOrder(order);
@@ -906,12 +830,12 @@ describe("Auto-rebalance orders (native -> native)", () => {
     const oldBalance = await assetShares(srcBank);
     const poolBefore = await bankRunProvider.connection.getBalance(feePool);
 
-    // Honest full move: the whole source fans out across both destinations (strict conservation). The
-    // full tip is escrowed out of the pool at end, pending settlement.
+    // Honest full move: the whole source fans out across both destinations (strict conservation).
+    // The end pays the full tip out of the pool and closes the record.
     await sendKeeper(await buildSandwich({ order }));
 
     const moved = (await assetShares(dstBank)) + (await assetShares(dst2Bank));
-    const escrowed =
+    const paid =
       poolBefore - (await bankRunProvider.connection.getBalance(feePool));
 
     // Value conserved to the atomic unit across the whole destination set, no skim.
@@ -920,8 +844,17 @@ describe("Auto-rebalance orders (native -> native)", () => {
       oldBalance,
       "the two destinations must sum to the original src position exactly",
     );
-    // A full move escrows exactly the configured tip out of the SOL pool.
-    assert.equal(escrowed, tip.toNumber(), "the full tip is escrowed at end");
+    // A full move pays exactly the configured tip out of the SOL pool.
+    assert.equal(paid, tip.toNumber(), "the full tip is paid at end");
+    const [record] = deriveRebalanceRecord(
+      program.programId,
+      ownerAcc,
+      await lastSeq(),
+    );
+    assert.isNull(
+      await safeGetAccountInfo(bankRunProvider.connection, record),
+      "record closed at end",
+    );
 
     await closeOrder(order);
   });
@@ -1000,7 +933,7 @@ describe("Auto-rebalance orders (native -> native)", () => {
         .add(endIx),
     );
 
-    // Both sources drained into the single destination; value conserved across the set, one tip escrowed.
+    // Both sources drained into the single destination; value conserved across the set, one tip paid.
     assert.equal(await assetShares(srcBank), 0n, "src drained");
     assert.equal(await assetShares(src2Bank), 0n, "src2 drained");
     assert.equal(
@@ -1008,12 +941,12 @@ describe("Auto-rebalance orders (native -> native)", () => {
       oldSrc + oldSrc2,
       "dst holds both sources' value exactly",
     );
-    const escrowed =
+    const paid =
       poolBefore - (await bankRunProvider.connection.getBalance(feePool));
     assert.equal(
-      escrowed,
+      paid,
       tip.toNumber(),
-      "one full tip escrowed for the whole consolidation",
+      "one full tip paid for the whole consolidation",
     );
 
     await closeOrder(order);
@@ -1147,10 +1080,42 @@ describe("Auto-rebalance orders (native -> native)", () => {
     await closeOrder(order);
   });
 
+  it("(keeper) off the group's whitelist cannot rebalance - KeeperNotWhitelisted", async () => {
+    await resetOwnerToSrc();
+    const order = await placeOrder({
+      allowedBanks: [srcBank, dstBank, dst2Bank],
+      minImprovement: 0.0001,
+      cooldownSeconds: 0,
+    });
+
+    const srcBefore = await assetShares(srcBank);
+    await setGroupKeeper(group, keeper.wallet.publicKey, false);
+    await expectFailedTxWithError(
+      async () => {
+        await sendKeeper(await buildSandwich({ order }));
+      },
+      "KeeperNotWhitelisted",
+      7100,
+    );
+    assert.equal(await assetShares(srcBank), srcBefore, "src untouched");
+
+    await setGroupKeeper(group, keeper.wallet.publicKey);
+    // The compute-budget instruction keeps this attempt's signature distinct from the rejected one's.
+    await sendKeeper(
+      new Transaction().add(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ...(await buildSandwich({ order })).instructions,
+      ),
+    );
+    assert.equal(await assetShares(srcBank), 0n, "src drained after the move");
+
+    await closeOrder(order);
+  });
+
   it("enforces the per-order cooldown - RebalanceCooldown", async () => {
     await resetOwnerToSrc();
     const allowedBanks = [srcBank, dstBank, dst2Bank];
-    // The tip-free record closes at end, so the 24h cooldown is all that rejects a second execution.
+    // The record closes at end, so the 24h cooldown is all that rejects a second execution.
     const order = await placeOrder({
       allowedBanks,
       minImprovement: 0.0001,
@@ -1170,78 +1135,6 @@ describe("Auto-rebalance orders (native -> native)", () => {
       6701,
     );
 
-    await closeOrder(order);
-  });
-
-  it("settle_rebalance_tip pays the keeper when the move realized yield", async () => {
-    await resetOwnerToSrc();
-    const tip = new BN(200_000);
-    const order = await placeOrder({
-      allowedBanks: [srcBank, dstBank, dst2Bank],
-      minImprovement: 0.0001,
-      cooldownSeconds: 0,
-      keeperTip: tip,
-    });
-    const feePool = await topUpPool(5_000_000);
-
-    const poolBefore = await bankRunProvider.connection.getBalance(feePool);
-    await sendKeeper(await buildSandwich({ order }));
-    // The escrow that left the pool at end equals the tip the record will settle (not paid yet).
-    const poolAfterEnd = await bankRunProvider.connection.getBalance(feePool);
-    const [record] = deriveRebalanceRecord(
-      program.programId,
-      ownerAcc,
-      await lastSeq(),
-    );
-    const pendingTip = (
-      await program.account.rebalanceRecord.fetch(record)
-    ).pendingTip.toNumber();
-    assert.equal(
-      poolBefore - poolAfterEnd,
-      pendingTip,
-      "escrow out of the pool equals the record's pending tip",
-    );
-
-    // The idle source is out-yielded by the borrow-carrying destinations, so settlement pays the
-    // keeper and does not refund the pool; the record is closed.
-    await settleStandard(order);
-    assert.equal(
-      await bankRunProvider.connection.getBalance(feePool),
-      poolAfterEnd,
-      "realized settlement pays the keeper, leaving the pool untouched",
-    );
-    assert.isNull(
-      await safeGetAccountInfo(bankRunProvider.connection, record),
-      "record closed after settlement",
-    );
-
-    await closeOrder(order);
-  });
-
-  it("settle_rebalance_tip is rejected before the settle delay - RebalanceSettleTooEarly", async () => {
-    await resetOwnerToSrc();
-    const order = await placeOrder({
-      allowedBanks: [srcBank, dstBank, dst2Bank],
-      minImprovement: 0.0001,
-      cooldownSeconds: 0,
-      keeperTip: new BN(200_000),
-    });
-    await topUpPool(5_000_000);
-    await sendKeeper(await buildSandwich({ order }));
-
-    // No clock advance: the settle delay has not elapsed.
-    await expectFailedTxWithError(
-      async () => {
-        await sendKeeper(
-          new Transaction().add(await buildSettleIx(order, standardRefBanks())),
-        );
-      },
-      "RebalanceSettleTooEarly",
-      6711,
-    );
-
-    // Settle properly to unblock, then clean up.
-    await settleStandard(order);
     await closeOrder(order);
   });
 
@@ -2168,6 +2061,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
         group: groupPk,
         marginfiAccount: ownerAcc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,
@@ -2220,6 +2114,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
       ),
       [group],
     );
+    await setGroupKeeper(groupPk, keeper.wallet.publicKey);
 
     // Admin and keeper need the shared mint; the keeper is the sandwich's token conduit.
     await fundUsdc(groupAdmin.usdcAccount, usdc(1_000_000));
@@ -2319,7 +2214,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
     );
     assert.isNull(
       await safeGetAccountInfo(bankRunProvider.connection, record),
-      "tip-free record closed at end",
+      "record closed at end",
     );
 
     await closeOrder(order);
@@ -2701,6 +2596,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
           group: groupPk,
           marginfiAccount: ownerAcc,
           rebalanceOrder: order,
+          borrowOrder: null,
           rebalanceRecord: record,
           executor: keeper.wallet.publicKey,
           feePool,
@@ -2882,6 +2778,7 @@ describe("Auto-rebalance orders (worst-case balance sets)", () => {
       ),
       [group],
     );
+    await setGroupKeeper(groupPk, keeper.wallet.publicKey);
 
     srcBank = await addUsdcBank(new BN(WORST_CASE_SEED_BASE));
     dstBank = await addUsdcBank(new BN(WORST_CASE_SEED_BASE + 1));
@@ -2981,6 +2878,7 @@ describe("Auto-rebalance orders (worst-case balance sets)", () => {
         group: groupPk,
         marginfiAccount: acc,
         rebalanceOrder: order,
+        borrowOrder: null,
         rebalanceRecord: record,
         executor: keeper.wallet.publicKey,
         feePool,

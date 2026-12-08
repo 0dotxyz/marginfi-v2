@@ -7,10 +7,14 @@ use solana_instructions_sysvar::{load_current_index_checked, load_instruction_at
 use solana_sha256_hasher::{hash, hashv};
 
 use crate::constants::{
-    ASSOCIATED_TOKEN_KEY, COMPUTE_PROGRAM_KEY, PDA_FREE_THRESHOLD, THIRD_PARTY_CPI_RULES,
+    ASSOCIATED_TOKEN_KEY, COMPUTE_PROGRAM_KEY, DFLOW_KEY, JUP_KEY, PDA_FREE_THRESHOLD,
+    THIRD_PARTY_CPI_RULES, TITAN_KEY,
 };
 use crate::{check, check_eq, MarginfiError, MarginfiResult};
-use marginfi_type_crate::constants::ix_discriminators as ixd;
+use marginfi_type_crate::constants::{
+    ix_discriminators as ixd, ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND,
+    ASSET_TAG_KAMINO,
+};
 use marginfi_type_crate::pdas::{
     DRIFT_PROGRAM_ID, JUPLEND_LENDING_PROGRAM_ID, JUPLEND_LIQUIDITY_PROGRAM_ID, KAMINO_PROGRAM_ID,
 };
@@ -322,11 +326,16 @@ pub fn validate_rebalance_instructions(
             &ixd::JUPLEND_DEPOSIT,
         ],
     )?;
-    // Venue programs may appear ONLY as their refresh/crank ixs (which recompute at current
-    // utilization without changing it). Any other venue ix (deposit/borrow/withdraw) is rejected,
-    // closing the in-sandwich rate-manipulation path.
+    validate_venue_cranks_only(&ixes)?;
+    validate_not_cpi_by_stack_height()
+}
+
+/// Venue programs may appear ONLY as their refresh/crank ixs (which recompute at current
+/// utilization without changing it). Any other venue ix (deposit/borrow/withdraw) is rejected,
+/// closing the in-sandwich rate-manipulation path.
+fn validate_venue_cranks_only(ixes: &[Instruction]) -> MarginfiResult {
     validate_ixes_exclusive(
-        &ixes,
+        ixes,
         &KAMINO_PROGRAM_ID,
         &[
             &ixd::KAMINO_REFRESH_RESERVE,
@@ -334,7 +343,7 @@ pub fn validate_rebalance_instructions(
         ],
     )?;
     validate_ixes_exclusive(
-        &ixes,
+        ixes,
         &DRIFT_PROGRAM_ID,
         &[&ixd::DRIFT_UPDATE_SPOT_MARKET_CUMULATIVE_INTEREST],
     )?;
@@ -342,15 +351,162 @@ pub fn validate_rebalance_instructions(
     // program's `update_exchange_price`; the LENDING program's `update_rate` refreshes the separate
     // `Lending` account. Allow each crank only on its own program.
     validate_ixes_exclusive(
-        &ixes,
+        ixes,
         &JUPLEND_LIQUIDITY_PROGRAM_ID,
         &[&ixd::JUPLEND_UPDATE_EXCHANGE_PRICE],
     )?;
     validate_ixes_exclusive(
-        &ixes,
+        ixes,
         &JUPLEND_LENDING_PROGRAM_ID,
         &[&ixd::JUPLEND_UPDATE_RATE],
-    )?;
+    )
+}
+
+/// Which side a sandwich serves: an open runs borrow and deposit legs, a close withdraw and repay
+/// legs, all laid out as `(group, marginfi_account, authority, bank, token_account, ...)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BorrowOrderSide {
+    Open,
+    Close,
+}
+
+/// What a borrow-order sandwich's legs are bound to.
+pub struct BorrowOrderLegBinding {
+    pub side: BorrowOrderSide,
+    pub marginfi_account: Pubkey,
+    /// The order's borrow bank: what borrow legs borrow from and repay legs repay to.
+    pub bank: Pubkey,
+    /// The bank a deposit or withdraw leg acts on and its asset tag, which names the venue the leg
+    /// runs on; `None` for a wallet order's open, which admits no deposit legs.
+    pub asset_bank: Option<(Pubkey, u8)>,
+    /// The authority's token account a wallet order's borrow must deliver to.
+    pub wallet_destination: Option<Pubkey>,
+    /// Whether the close sells collateral, which admits the swap programs.
+    pub sells_collateral: bool,
+}
+
+/// The instruction that deposits into (an open) or withdraws from (a close) an asset bank of
+/// `asset_tag`: its venue's leg, or the native one.
+fn asset_leg(side: BorrowOrderSide, asset_tag: u8) -> [u8; 8] {
+    match (side, asset_tag) {
+        (BorrowOrderSide::Open, ASSET_TAG_KAMINO) => ixd::KAMINO_DEPOSIT,
+        (BorrowOrderSide::Open, ASSET_TAG_DRIFT) => ixd::DRIFT_DEPOSIT,
+        (BorrowOrderSide::Open, ASSET_TAG_JUPLEND) => ixd::JUPLEND_DEPOSIT,
+        (BorrowOrderSide::Open, _) => ixd::LENDING_ACCOUNT_DEPOSIT,
+        (BorrowOrderSide::Close, ASSET_TAG_KAMINO) => ixd::KAMINO_WITHDRAW,
+        (BorrowOrderSide::Close, ASSET_TAG_DRIFT) => ixd::DRIFT_WITHDRAW,
+        (BorrowOrderSide::Close, ASSET_TAG_JUPLEND) => ixd::JUPLEND_WITHDRAW,
+        (BorrowOrderSide::Close, _) => ixd::LENDING_ACCOUNT_WITHDRAW,
+    }
+}
+
+/// The programs a borrow-order sandwich may call. A close that sells collateral adds the swaps.
+fn borrow_order_programs(sells_collateral: bool) -> &'static [Pubkey] {
+    const SWAPS: usize = 3;
+    const PROGRAMS: [Pubkey; 10] = [
+        id_crate::ID,
+        COMPUTE_PROGRAM_KEY,
+        ASSOCIATED_TOKEN_KEY,
+        KAMINO_PROGRAM_ID,
+        DRIFT_PROGRAM_ID,
+        JUPLEND_LENDING_PROGRAM_ID,
+        JUPLEND_LIQUIDITY_PROGRAM_ID,
+        JUP_KEY,
+        TITAN_KEY,
+        DFLOW_KEY,
+    ];
+    if sells_collateral {
+        &PROGRAMS
+    } else {
+        &PROGRAMS[..PROGRAMS.len() - SWAPS]
+    }
+}
+
+/// Tx-structure sandwich for a borrow-order fill: end last, start top-level, only the side's
+/// start/end pair, its two legs bound per [`BorrowOrderLegBinding`], venue cranks, and swaps.
+pub fn validate_borrow_order_instructions(
+    sysvar: &AccountInfo,
+    binding: &BorrowOrderLegBinding,
+) -> MarginfiResult {
+    let allowed_programs = borrow_order_programs(binding.sells_collateral);
+    let ixes = load_and_validate_instructions(sysvar, Some(allowed_programs))?;
+
+    // (start, end, leg on the borrow bank)
+    let (start, end, bank_leg): ([u8; 8], [u8; 8], [u8; 8]) = match binding.side {
+        BorrowOrderSide::Open => (
+            ixd::START_BORROW_ORDER_OPEN,
+            ixd::END_BORROW_ORDER_OPEN,
+            ixd::LENDING_ACCOUNT_BORROW,
+        ),
+        BorrowOrderSide::Close => (
+            ixd::START_BORROW_ORDER_CLOSE,
+            ixd::END_BORROW_ORDER_CLOSE,
+            ixd::LENDING_ACCOUNT_REPAY,
+        ),
+    };
+    let asset_tag = binding.asset_bank.map_or(ASSET_TAG_DEFAULT, |bank| bank.1);
+    let asset_leg = asset_leg(binding.side, asset_tag);
+    validate_ix_last(&ixes, &id_crate::ID, &end)?;
+
+    const ACCOUNT_META: usize = 1;
+    const BANK_META: usize = 3;
+    const TOKEN_ACCOUNT_META: usize = 4;
+    let meta = |ix: &Instruction, i: usize| -> MarginfiResult<Pubkey> {
+        ix.accounts
+            .get(i)
+            .map(|m| m.pubkey)
+            .ok_or_else(|| error!(MarginfiError::BorrowOrderForeignAccountLeg))
+    };
+    for ix in ixes.iter() {
+        if ix.program_id != id_crate::ID || ix.data.len() < 8 {
+            continue;
+        }
+        let discrim = &ix.data[0..8];
+        let on_bank = discrim == bank_leg;
+        let on_asset_bank = discrim == asset_leg;
+        if !(on_bank || on_asset_bank) {
+            continue;
+        }
+        check!(
+            meta(ix, ACCOUNT_META)? == binding.marginfi_account,
+            MarginfiError::BorrowOrderForeignAccountLeg
+        );
+        if on_bank {
+            check!(
+                meta(ix, BANK_META)? == binding.bank,
+                MarginfiError::BorrowOrderLegBankMismatch
+            );
+            if let Some(wallet) = binding.wallet_destination {
+                check!(
+                    meta(ix, TOKEN_ACCOUNT_META)? == wallet,
+                    MarginfiError::BorrowOrderWrongDestination
+                );
+            }
+        } else {
+            let (asset_bank, _) = binding
+                .asset_bank
+                .ok_or_else(|| error!(MarginfiError::BorrowOrderLegBankMismatch))?;
+            check!(
+                meta(ix, BANK_META)? == asset_bank,
+                MarginfiError::BorrowOrderLegBankMismatch
+            );
+        }
+    }
+
+    // A second start would leave another account's flag set past the transaction.
+    let count = |discrim: &[u8]| {
+        ixes.iter()
+            .filter(|ix| {
+                ix.program_id == id_crate::ID && ix.data.len() >= 8 && &ix.data[0..8] == discrim
+            })
+            .count()
+    };
+    check!(
+        count(&start) == 1 && count(&end) == 1,
+        MarginfiError::BorrowOrderMalformedSandwich
+    );
+    validate_ixes_exclusive(&ixes, &id_crate::ID, &[&start, &end, &bank_leg, &asset_leg])?;
+    validate_venue_cranks_only(&ixes)?;
     validate_not_cpi_by_stack_height()
 }
 
@@ -438,6 +594,18 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_borrow_order_sandwich_admits_swaps_only_for_a_sale_of_collateral() {
+        let swaps = [JUP_KEY, TITAN_KEY, DFLOW_KEY];
+        let (plain, selling) = (borrow_order_programs(false), borrow_order_programs(true));
+        assert!(swaps.iter().all(|swap| selling.contains(swap)));
+        assert!(swaps.iter().all(|swap| !plain.contains(swap)));
+        // The swaps are all a sale adds.
+        assert_eq!(selling.len(), plain.len() + swaps.len());
+        assert_eq!(selling[..plain.len()], *plain);
+        assert!(plain.contains(&id_crate::ID) && plain.contains(&KAMINO_PROGRAM_ID));
+    }
 
     #[test]
     fn check_struct_discrims_generated() {
@@ -807,6 +975,31 @@ mod tests {
             &idl_ixs,
             "juplend_deposit",
             ix_discriminators::JUPLEND_DEPOSIT,
+        );
+        check(
+            &idl_ixs,
+            "lending_account_borrow",
+            ix_discriminators::LENDING_ACCOUNT_BORROW,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_start_borrow_order_open",
+            ix_discriminators::START_BORROW_ORDER_OPEN,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_end_borrow_order_open",
+            ix_discriminators::END_BORROW_ORDER_OPEN,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_start_borrow_order_close",
+            ix_discriminators::START_BORROW_ORDER_CLOSE,
+        );
+        check(
+            &idl_ixs,
+            "marginfi_account_end_borrow_order_close",
+            ix_discriminators::END_BORROW_ORDER_CLOSE,
         );
     }
 }

@@ -26,10 +26,11 @@ use marginfi_type_crate::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
         u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, EmodeConfig, HealthCache,
         HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
-        OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
-        ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
-        ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, OrderTagType,
+        PriceBias, ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED,
+        ACCOUNT_FROZEN, ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
     },
 };
 use std::{
@@ -100,38 +101,49 @@ pub trait MarginfiAccountImpl {
 
 /// Checks if a signer is authorized to perform actions on a marginfi account.
 ///
+/// Sandwich contexts a non-authority signer may act under, passed to [`is_signer_authorized`] as a
+/// mask. Each instruction passes the contexts it admits.
+pub const ALLOW_RECEIVERSHIP: u8 = 1 << 0;
+pub const ALLOW_ORDER_EXECUTION: u8 = 1 << 1;
+pub const ALLOW_REBALANCE: u8 = 1 << 2;
+pub const ALLOW_BORROW_ORDER: u8 = 1 << 3;
+
 /// Returns `true` if the signer is authorized, `false` otherwise.
 ///
 /// Authorization rules (checked in order):
-/// 1. If `allow_rebalance` is true and the account is in a rebalance → `true` only if the
+/// 1. If `ALLOW_REBALANCE` is set and the account is in a rebalance → `true` only if the
 ///    instruction is top-level (not a CPI)
-/// 2. If `allow_receivership` is true and the (NOT signer's) account is in receivership → `true`
-/// 3. If `allow_order_execution` is true and the account is in order execution → `true`
-/// 4. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
-/// 5. Otherwise → `true` only if signer is the account authority
+/// 2. If `ALLOW_BORROW_ORDER` is set and the account is mid borrow-order fill → `true` only if the
+///    instruction is top-level (not a CPI)
+/// 3. If `ALLOW_RECEIVERSHIP` is set and the (NOT signer's) account is in receivership → `true`
+/// 4. If `ALLOW_ORDER_EXECUTION` is set and the account is in order execution → `true`
+/// 5. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
+/// 6. Otherwise → `true` only if signer is the account authority
 pub fn is_signer_authorized(
     marginfi_account: &MarginfiAccount,
     frozen_account_admin: Pubkey,
     signer: Pubkey,
-    allow_receivership: bool,
-    allow_order_execution: bool,
-    allow_rebalance: bool,
+    allow: u8,
 ) -> bool {
     // Within a rebalance sandwich, any keeper may drive the withdraw/deposit legs between the user's
-    // same-mint banks. Opt-in per caller (only the withdraw/deposit legs pass `true`) so the flag
+    // same-mint banks. Opt-in per caller (only the withdraw/deposit legs opt in) so the flag
     // cannot authorize unrelated instructions; bounded by the rebalance start/end value-conservation
     // checks and the exclusive-ix allowlist (only withdraw/deposit + start/end may appear).
-    if allow_rebalance && marginfi_account.get_flag(ACCOUNT_IN_REBALANCE) {
+    if allow & ALLOW_REBALANCE != 0 && marginfi_account.get_flag(ACCOUNT_IN_REBALANCE) {
         // Defense-in-depth: the allowlist permits only top-level instructions. If an otherwise
         // allowed instruction were somehow reached by CPI, we would reject it here.
         return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
     }
 
-    if allow_receivership && marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
+    if allow & ALLOW_BORROW_ORDER != 0 && marginfi_account.get_flag(ACCOUNT_IN_BORROW_ORDER) {
+        return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
+    }
+
+    if allow & ALLOW_RECEIVERSHIP != 0 && marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
         return marginfi_account.authority != signer; // forbidden to take receivership of your own account
     }
 
-    if allow_order_execution && marginfi_account.get_flag(ACCOUNT_IN_ORDER_EXECUTION) {
+    if allow & ALLOW_ORDER_EXECUTION != 0 && marginfi_account.get_flag(ACCOUNT_IN_ORDER_EXECUTION) {
         return true;
     }
 
@@ -317,9 +329,14 @@ impl MarginfiAccountImpl for MarginfiAccount {
     }
 
     /// True while an outer instruction defers the account's health check to the end of the
-    /// transaction: receivership, order execution, and auto-rebalance.
+    /// transaction: receivership, order execution, auto-rebalance, and a borrow-order fill.
     fn defers_health_to_end_instruction(&self) -> bool {
-        self.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE)
+        self.get_flag(
+            ACCOUNT_IN_RECEIVERSHIP
+                | ACCOUNT_IN_ORDER_EXECUTION
+                | ACCOUNT_IN_REBALANCE
+                | ACCOUNT_IN_BORROW_ORDER,
+        )
     }
 
     /// Risk-admin unwinds (deleverage, risk-admin liquidation) price PT banks through an Exponent
@@ -645,16 +662,12 @@ fn collect_premium_scratch_entry(
 ) -> MarginfiResult {
     match balance.get_side() {
         Some(BalanceSide::Assets) => {
-            let usd_value = if premium_price > I80F48::ZERO
-                && !matches!(bank.config.risk_tier, RiskTier::Isolated)
-                && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO
-            {
-                calc_value(
+            let usd_value = if premium_price > I80F48::ZERO {
+                bank.premium_collateral_usd(
                     bank.get_asset_amount(balance.asset_shares.into())?,
                     premium_price,
-                    bank.get_balance_decimals(),
-                    None,
-                )?
+                )
+                .ok_or_else(math_error!())?
             } else {
                 I80F48::ZERO
             };
@@ -1212,8 +1225,7 @@ pub fn get_health_components<'info>(
             let need_premium_price = premium_scratch.is_some()
                 && price_for_premium
                 && matches!(balance.get_side(), Some(BalanceSide::Assets))
-                && !matches!(bank.config.risk_tier, RiskTier::Isolated)
-                && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO;
+                && bank.premium_mix_tag().is_some();
 
             // A countable collateral leg the premium weighting cannot price. The health pass
             // may not flag this itself (ReduceOnly + Initial soft-zeroes; stale-skip only
@@ -1362,13 +1374,13 @@ pub fn get_tagged_account_health_components<'info>(
     marginfi_account: &MarginfiAccount,
     remaining_ais: &'info [AccountInfo<'info>],
     balance_tags: &[u16],
+    clock: &Clock,
 ) -> MarginfiResult<(I80F48, I80F48, usize, usize)> {
     if balance_tags.is_empty() {
         return Ok((I80F48::ZERO, I80F48::ZERO, 0, 0));
     }
 
     let lending_account = &marginfi_account.lending_account;
-    let clock = Clock::get()?;
 
     let emode_checkpoint = heap_pos();
     let reconciled_emode_config = EmodeConfigIterator::new(
@@ -1428,7 +1440,7 @@ pub fn get_tagged_account_health_components<'info>(
 
         let (asset_val, liab_val) = {
             let price_adapter_result =
-                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock, false);
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, clock, false);
 
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
@@ -2111,6 +2123,7 @@ pub trait LendingAccountImpl {
     fn get_first_empty_balance(&self) -> Option<usize>;
     fn sort_balances(&mut self);
     fn reserve_n_tags(&mut self, n: usize) -> [u16; ORDER_ACTIVE_TAGS];
+    fn tag_balances(&mut self, banks: &[Pubkey], tag_type: Option<OrderTagType>);
     fn get_balance_index(&self, bank_pk: &Pubkey) -> MarginfiResult<usize>;
     fn has_liabilities(&self) -> bool;
 }
@@ -2173,6 +2186,34 @@ impl LendingAccountImpl for LendingAccount {
         tags
     }
 
+    /// Gives the active balance in each of `banks` a tag if it has none, reserving them in the
+    /// order of `banks`, and sets `tag_type` on each when one is given.
+    fn tag_balances(&mut self, banks: &[Pubkey], tag_type: Option<OrderTagType>) {
+        let untagged = |account: &LendingAccount, bank: &Pubkey| {
+            let index = account.position_of(bank);
+            index.filter(|&index| account.balances[index].tag == 0)
+        };
+        let count = banks
+            .iter()
+            .filter(|bank| untagged(self, bank).is_some())
+            .count();
+        if count > 0 {
+            let mut tags = self.reserve_n_tags(count).into_iter();
+            for bank in banks {
+                if let Some(index) = untagged(self, bank) {
+                    self.balances[index].tag = tags.next().unwrap_or_default();
+                }
+            }
+        }
+        if let Some(tag_type) = tag_type {
+            for bank in banks {
+                if let Some(index) = self.position_of(bank) {
+                    self.balances[index].tag_type = tag_type as u8;
+                }
+            }
+        }
+    }
+
     fn get_balance_index(&self, bank_pk: &Pubkey) -> MarginfiResult<usize> {
         let index = self
             .balances
@@ -2220,7 +2261,7 @@ impl BalanceImpl for Balance {
 fn clear_stale_order_tag(balance: &mut Balance, side_before: Option<BalanceSide>) {
     let side_after = balance.get_side();
     if side_after.is_none() || side_after != side_before {
-        balance.tag = 0;
+        balance.clear_tag();
     }
 }
 
@@ -2301,7 +2342,8 @@ impl<'a> BankAccountWrapper<'a> {
                     liability_shares: I80F48::ZERO.into(),
                     premium_outstanding: I80F48::ZERO.into(),
                     last_update: Clock::get()?.unix_timestamp as u64,
-                    _padding: [0; 1],
+                    tag_type: OrderTagType::default() as u8,
+                    _padding: [0; 7],
                 };
 
                 Ok(Self {
@@ -2844,7 +2886,12 @@ impl<'a> BankAccountWrapper<'a> {
         // liability, a pure borrow removes no assets). The amounts are `max(_, 0)`, so `> 0`
         // captures exactly the cases where `change_*_shares(0)` would have been a no-op.
         let asset_shares_decrease = if asset_amount_decrease > I80F48::ZERO {
-            let shares = bank.get_asset_shares(asset_amount_decrease)?;
+            // Taking the whole position burns all of its shares.
+            let shares = if asset_amount_decrease == current_asset_amount {
+                current_asset_shares
+            } else {
+                bank.get_asset_shares(asset_amount_decrease)?
+            };
             // If asset share value > 2^48, this prevents a 1-satoshi withdraw from trunctuating.
             check!(
                 shares > I80F48::ZERO,
@@ -3914,6 +3961,22 @@ mod test {
             assert_eq!(wrapper.balance.tag, 0);
         }
 
+        #[test]
+        fn emptying_a_balance_clears_its_order_tag_type() {
+            let (mut bank, mut balance) =
+                make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48!(10), I80F48::ZERO);
+            balance.tag = 9;
+            balance.tag_type = OrderTagType::Interest as u8;
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper.withdraw(I80F48!(10)).unwrap();
+            assert_eq!(wrapper.balance.get_side(), None);
+            assert_eq!(wrapper.balance.tag, 0);
+            assert_eq!(wrapper.balance.tag_type, OrderTagType::default() as u8);
+        }
+
         /// `withdraw` on a bank with fractional `asset_share_value`. Choose an
         /// integer `amount` slightly above `current_asset_amount` so that
         /// `liability_amount_increase = amount - current_asset_amount` falls
@@ -3967,6 +4030,67 @@ mod test {
 
             let err = wrapper.withdraw(I80F48::ONE).unwrap_err();
             assert_eq!(err, MarginfiError::IllegalBalanceState.into());
+        }
+
+        /// One ulp of asset shares, at a share value one ulp above one, converts back to zero
+        /// shares. The withdraw burns the balance's own share count.
+        #[test]
+        fn withdraw_of_the_entire_position_burns_every_share() {
+            let asset_shares = I80F48::DELTA;
+            let asset_share_value = I80F48::ONE + I80F48::DELTA * 2;
+            let (mut bank, mut balance) =
+                make_bank_and_balance(asset_share_value, I80F48::ONE, asset_shares, I80F48::ZERO);
+            let current_asset_amount = bank.get_asset_amount(asset_shares).unwrap();
+            assert_eq!(
+                bank.get_asset_shares(current_asset_amount).unwrap(),
+                I80F48::ZERO
+            );
+            let bank_total_asset_shares_before = I80F48::from(bank.total_asset_shares);
+
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper.withdraw(current_asset_amount).unwrap();
+
+            assert_eq!(I80F48::from(balance.asset_shares), I80F48::ZERO);
+            assert_eq!(
+                I80F48::from(bank.total_asset_shares),
+                bank_total_asset_shares_before - asset_shares
+            );
+        }
+
+        /// A liquidator's `withdraw_ignore_borrow_cap` that flips an asset position into a
+        /// liability burns the whole position, with no ulp left behind.
+        #[test]
+        fn flipping_an_asset_position_into_a_liability_leaves_no_asset_dust() {
+            let asset_shares = I80F48::from_num(1_000_000) + I80F48::DELTA;
+            let asset_share_value = I80F48::ONE + I80F48::DELTA * 2;
+            let (mut bank, mut balance) =
+                make_bank_and_balance(asset_share_value, I80F48::ONE, asset_shares, I80F48::ZERO);
+            let current_asset_amount = bank.get_asset_amount(asset_shares).unwrap();
+            assert_eq!(
+                bank.get_asset_shares(current_asset_amount).unwrap(),
+                I80F48::from_num(1_000_000)
+            );
+            let borrow_amount = I80F48::from_num(250_000);
+            let bank_total_asset_shares_before = I80F48::from(bank.total_asset_shares);
+
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper
+                .withdraw_ignore_borrow_cap(current_asset_amount + borrow_amount)
+                .unwrap();
+
+            assert_eq!(I80F48::from(balance.asset_shares), I80F48::ZERO);
+            assert_eq!(
+                I80F48::from(bank.total_asset_shares),
+                bank_total_asset_shares_before - asset_shares
+            );
+            assert_eq!(I80F48::from(balance.liability_shares), borrow_amount);
+            assert_eq!(I80F48::from(bank.total_liability_shares), borrow_amount);
         }
 
         /// `repay` on a bank with fractional `liability_share_value`. Choose

@@ -4,10 +4,15 @@ use fixed::types::I80F48;
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
 
+#[cfg(not(feature = "anchor"))]
+use crate::types::Pubkey;
 use crate::{
     assert_struct_align, assert_struct_size,
     constants::{PREMIUM_ACTIVE, SECONDS_PER_YEAR},
-    types::{calc_value, u32_to_milli, Balance, BalanceSide, Bank, MarginfiGroup, RequirementType},
+    types::{
+        calc_value, milli_to_u32, u32_to_milli, Balance, BalanceSide, Bank, MarginfiGroup,
+        RequirementType, RiskTier,
+    },
 };
 
 /// Maximum pairwise premium entries storable in `MarginfiGroup.premium_entries`. Future
@@ -89,6 +94,117 @@ impl MarginfiGroup {
             .map(|i| self.premium_entries[i].rate)
             .unwrap_or(0)
     }
+
+    /// The premium rate (milli-u32 encoding) debt tagged `liability_tag` pays against collateral
+    /// `(usd_value, premium_tag)` legs, each pair rate weighted by its share. `None` on overflow.
+    pub fn weighted_premium_rate(
+        &self,
+        collateral: impl Iterator<Item = (I80F48, u16)>,
+        liability_tag: u16,
+    ) -> Option<u32> {
+        let (mut weighted, mut total_usd) = (I80F48::ZERO, I80F48::ZERO);
+        for (usd_value, collateral_tag) in collateral {
+            if usd_value <= I80F48::ZERO {
+                continue;
+            }
+            total_usd = total_usd.checked_add(usd_value)?;
+            let pair_rate = self.find_premium_rate(collateral_tag, liability_tag);
+            if pair_rate == 0 {
+                continue;
+            }
+            weighted = weighted.checked_add(usd_value.checked_mul(u32_to_milli(pair_rate))?)?;
+        }
+        if total_usd == I80F48::ZERO {
+            return Some(0);
+        }
+        Some(milli_to_u32(weighted.checked_div(total_usd)?))
+    }
+
+    /// Whether adding collateral tagged `collateral_tag` cannot raise the premium of debt tagged
+    /// `liability_tag`: its pair rate is at most the legs' weighted average. `None` on overflow.
+    pub fn deposit_cannot_raise_premium(
+        &self,
+        collateral: impl Iterator<Item = (I80F48, u16)>,
+        collateral_tag: u16,
+        liability_tag: u16,
+    ) -> Option<bool> {
+        let added_rate = self.find_premium_rate(collateral_tag, liability_tag);
+        if added_rate == 0 {
+            return Some(true);
+        }
+        // `added_rate <= sum(value * rate) / sum(value)`, times `sum(value)` and moved left, is
+        // `excess = sum(value * (added_rate - rate)) <= 0`, with no division to round.
+        let (mut excess, mut total_usd) = (I80F48::ZERO, I80F48::ZERO);
+        for (usd_value, leg_tag) in collateral {
+            if usd_value <= I80F48::ZERO {
+                continue;
+            }
+            total_usd = total_usd.checked_add(usd_value)?;
+            let leg_rate = self.find_premium_rate(leg_tag, liability_tag);
+            let gap = i128::from(added_rate) - i128::from(leg_rate);
+            excess = excess.checked_add(usd_value.checked_mul_int(gap)?)?;
+        }
+        // The first priced collateral in an empty mix raises the premium from nothing.
+        Some(total_usd > I80F48::ZERO && excess <= I80F48::ZERO)
+    }
+
+    /// Whether moving collateral from mix tag `from` to mix tag `to` cannot raise the premium rate
+    /// of debt tagged with any of `liability_tags`: `to` pays no more against each of them.
+    pub fn move_cannot_raise_premium(
+        &self,
+        from: Option<u16>,
+        to: Option<u16>,
+        liability_tags: &[u16],
+    ) -> bool {
+        if from == to {
+            return true;
+        }
+        let n = (self.premium_settings.entry_count as usize).min(MAX_PREMIUM_ENTRIES);
+        liability_tags.iter().all(|&liability_tag| {
+            let from_rate = from.map_or(0, |tag| self.find_premium_rate(tag, liability_tag));
+            match to {
+                Some(to) => self.find_premium_rate(to, liability_tag) <= from_rate,
+                // What leaves the mix pays at least as much as any collateral that stays.
+                None => self.premium_entries[..n]
+                    .iter()
+                    .all(|e| e.liability_tag != liability_tag || e.rate <= from_rate),
+            }
+        })
+    }
+}
+
+impl Bank {
+    /// The tag this bank's deposits carry in an account's premium collateral mix. `None` for an
+    /// isolated or zero-weight bank, which the mix leaves out.
+    #[inline]
+    pub fn premium_mix_tag(&self) -> Option<u16> {
+        (!matches!(self.config.risk_tier, RiskTier::Isolated)
+            && I80F48::from(self.config.asset_weight_maint) > I80F48::ZERO)
+            .then_some(self.premium_tag)
+    }
+
+    /// The USD value `amount` of this bank's token carries in the premium collateral mix at
+    /// `price`. Zero for a bank the mix leaves out, `None` on overflow.
+    pub fn premium_collateral_usd(&self, amount: I80F48, price: I80F48) -> Option<I80F48> {
+        match self.premium_mix_tag() {
+            Some(_) => calc_value(amount, price, self.get_balance_decimals(), None),
+            None => Some(I80F48::ZERO),
+        }
+    }
+}
+
+impl Balance {
+    /// The variable-borrow premium APR this balance pays on its debt. `bank` is the state of the
+    /// bank at `bank_pk`: `None` unless that is this balance's bank, zero while its premium is off.
+    pub fn premium_apr(&self, bank_pk: &Pubkey, bank: &Bank) -> Option<I80F48> {
+        if self.bank_pk != *bank_pk {
+            return None;
+        }
+        if bank.flags & PREMIUM_ACTIVE == 0 {
+            return Some(I80F48::ZERO);
+        }
+        Some(u32_to_milli(self.premium_rate_snapshot))
+    }
 }
 
 /// Elapsed seconds of ACTIVE premium accrual: since the balance's last claim, but never
@@ -167,7 +283,6 @@ pub fn premium_liability_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::milli_to_u32;
     use fixed_macro::types::I80F48;
 
     const YEAR: u64 = 31_536_000;
@@ -239,6 +354,173 @@ mod tests {
         // count 0 => matrix off => everything is 0
         group.premium_settings.entry_count = 0;
         assert_eq!(group.find_premium_rate(100, 200), 0);
+    }
+
+    #[test]
+    fn weighted_premium_rate_weighs_each_pair_by_its_share_of_the_collateral() {
+        let (low, high) = (rate(1.0), rate(4.0));
+        let group = group_with_entries(&[(100, 300, low), (200, 300, high)]);
+        // Three quarters at 1%, a quarter at 4%, and an untagged leg that only dilutes.
+        let legs = [
+            (I80F48!(750), 100u16),
+            (I80F48!(250), 200),
+            (I80F48!(1000), 0),
+        ];
+        let weighted = I80F48!(750) * u32_to_milli(low) + I80F48!(250) * u32_to_milli(high);
+        assert_eq!(
+            group.weighted_premium_rate(legs.into_iter(), 300),
+            Some(milli_to_u32(weighted / I80F48!(2000)))
+        );
+        // A liability tag no pair names pays nothing, and neither does an empty mix.
+        assert_eq!(group.weighted_premium_rate(legs.into_iter(), 999), Some(0));
+        assert_eq!(group.weighted_premium_rate([].into_iter(), 300), Some(0));
+    }
+
+    #[test]
+    fn a_move_cannot_raise_the_premium_only_into_a_tag_that_pays_no_more() {
+        // Tag 100 pays 5 and 7 against liability tags 300 and 400. Tag 200 pays 5 against 300.
+        let group = group_with_entries(&[(100, 300, 5), (100, 400, 7), (200, 300, 5)]);
+        let both = [300, 400];
+        assert!(group.move_cannot_raise_premium(Some(100), Some(100), &both));
+        assert!(group.move_cannot_raise_premium(Some(100), Some(200), &both));
+        // 100 pays 7 against 400, where 200 pays nothing.
+        assert!(!group.move_cannot_raise_premium(Some(200), Some(100), &both));
+        // Only debt tagged 400 pays more. Against 300 alone, or no charging debt, the move is free.
+        assert!(group.move_cannot_raise_premium(Some(200), Some(100), &[300]));
+        assert!(!group.move_cannot_raise_premium(Some(200), Some(100), &[400]));
+        assert!(group.move_cannot_raise_premium(Some(200), Some(100), &[]));
+        // One rate step dearer against a single liability tag is enough.
+        let dearer = group_with_entries(&[(100, 300, 5), (200, 300, 6)]);
+        assert!(!dearer.move_cannot_raise_premium(Some(100), Some(200), &[300]));
+        assert!(dearer.move_cannot_raise_premium(Some(200), Some(100), &[300]));
+
+        // Untagged collateral pays nothing, so it is never dearer, and a paying tag always is.
+        assert!(group.move_cannot_raise_premium(Some(100), Some(PREMIUM_TAG_EMPTY), &both));
+        assert!(!group.move_cannot_raise_premium(Some(PREMIUM_TAG_EMPTY), Some(100), &both));
+
+        // Collateral entering the mix was untagged before.
+        assert!(!group.move_cannot_raise_premium(None, Some(100), &both));
+        assert!(group.move_cannot_raise_premium(None, Some(999), &both));
+        assert!(group.move_cannot_raise_premium(None, None, &both));
+        // Leaving the mix concentrates what stays, unless what leaves pays the top rate.
+        assert!(!group.move_cannot_raise_premium(Some(200), None, &[400]));
+        assert!(group.move_cannot_raise_premium(Some(200), None, &[300]));
+        assert!(group.move_cannot_raise_premium(Some(100), None, &both));
+        assert!(group.move_cannot_raise_premium(Some(200), None, &[]));
+    }
+
+    #[test]
+    fn a_deposit_cannot_raise_the_premium_only_at_or_under_the_average_of_the_mix() {
+        let (low, high) = (rate(1.0), rate(4.0));
+        // $750 at 1% and $250 at 4% average 1.75% against liability tag 300.
+        let legs = [(I80F48!(750), 100u16), (I80F48!(250), 200)];
+        let average = milli_to_u32(
+            (I80F48!(750) * u32_to_milli(low) + I80F48!(250) * u32_to_milli(high)) / I80F48!(1000),
+        );
+        for (added_rate, cannot_raise) in
+            [(average - 1, true), (average, true), (average + 1, false)]
+        {
+            let group =
+                group_with_entries(&[(100, 300, low), (200, 300, high), (500, 300, added_rate)]);
+            assert_eq!(
+                group.deposit_cannot_raise_premium(legs.into_iter(), 500, 300),
+                Some(cannot_raise)
+            );
+        }
+
+        let group = group_with_entries(&[(100, 300, low), (200, 300, high)]);
+        // More of what the mix already holds: under the average, then over it.
+        assert_eq!(
+            group.deposit_cannot_raise_premium(legs.into_iter(), 100, 300),
+            Some(true)
+        );
+        assert_eq!(
+            group.deposit_cannot_raise_premium(legs.into_iter(), 200, 300),
+            Some(false)
+        );
+        // A tag no pair names pays nothing.
+        assert_eq!(
+            group.deposit_cannot_raise_premium(legs.into_iter(), 999, 300),
+            Some(true)
+        );
+        // A mix all at one pair rate takes more of it, whatever the legs are worth.
+        let uniform = [(I80F48!(123.456), 200u16), (I80F48!(7.89), 200)];
+        assert_eq!(
+            group.deposit_cannot_raise_premium(uniform.into_iter(), 200, 300),
+            Some(true)
+        );
+        // An empty mix paid nothing, and untagged collateral alone paid nothing either.
+        assert_eq!(
+            group.deposit_cannot_raise_premium([].into_iter(), 200, 300),
+            Some(false)
+        );
+        assert_eq!(
+            group.deposit_cannot_raise_premium([(I80F48!(40), 0u16)].into_iter(), 200, 300),
+            Some(false)
+        );
+
+        // At the largest rate a pair can carry, a leg's value times its gap fills the type at
+        // about $1.4e15. One bit past it overflows.
+        let steepest = group_with_entries(&[(200, 300, MAX_PREMIUM_RATE)]);
+        let largest = I80F48::MAX.to_bits() / i128::from(MAX_PREMIUM_RATE);
+        for (bits, cannot_raise) in [(largest, Some(false)), (largest + 1, None)] {
+            let leg = [(I80F48::from_bits(bits), 100u16)];
+            assert_eq!(
+                steepest.deposit_cannot_raise_premium(leg.into_iter(), 200, 300),
+                cannot_raise
+            );
+        }
+        // Legs at the added pair rate have no gap, so only their total can overflow.
+        let half = I80F48::MAX / 2;
+        for (last, cannot_raise) in [(half, Some(true)), (half + I80F48::ONE, None)] {
+            let legs = [(half, 200u16), (last, 200)];
+            assert_eq!(
+                steepest.deposit_cannot_raise_premium(legs.into_iter(), 200, 300),
+                cannot_raise
+            );
+        }
+    }
+
+    #[test]
+    fn the_premium_mix_leaves_out_isolated_and_zero_weight_banks() {
+        let mut bank = Bank::zeroed();
+        bank.premium_tag = 100;
+        bank.mint_decimals = 6;
+        // 2.5 tokens at $4.
+        let (amount, price) = (I80F48!(2_500_000), I80F48!(4));
+        assert_eq!(bank.premium_mix_tag(), None);
+        assert_eq!(
+            bank.premium_collateral_usd(amount, price),
+            Some(I80F48::ZERO)
+        );
+        bank.config.asset_weight_maint = I80F48!(0.5).into();
+        assert_eq!(bank.premium_mix_tag(), Some(100));
+        assert_eq!(
+            bank.premium_collateral_usd(amount, price),
+            Some(I80F48!(10))
+        );
+        bank.config.risk_tier = RiskTier::Isolated;
+        assert_eq!(bank.premium_mix_tag(), None);
+        assert_eq!(
+            bank.premium_collateral_usd(amount, price),
+            Some(I80F48::ZERO)
+        );
+    }
+
+    #[test]
+    fn premium_apr_is_the_snapshot_only_for_its_own_bank_while_it_charges() {
+        let (own, other): (Pubkey, Pubkey) = (bytemuck::cast([1u8; 32]), bytemuck::cast([2u8; 32]));
+        let mut balance = Balance::empty_deactivated();
+        balance.bank_pk = own;
+        balance.premium_rate_snapshot = rate(1.0);
+        let mut bank = Bank::zeroed();
+        assert_eq!(balance.premium_apr(&own, &bank), Some(I80F48::ZERO));
+        bank.flags = PREMIUM_ACTIVE;
+        assert_eq!(
+            balance.premium_apr(&own, &bank),
+            Some(u32_to_milli(rate(1.0)))
+        );
+        assert_eq!(balance.premium_apr(&other, &bank), None);
     }
 
     // ---------------- accrued_premium_total ----------------

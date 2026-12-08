@@ -1446,6 +1446,22 @@ impl BankImpl for Bank {
     }
 }
 
+/// Accrue the native bank behind `bank_loader` to `now` and refresh its cached rates.
+pub fn accrue_bank(
+    bank_loader: &AccountLoader<Bank>,
+    group: &MarginfiGroup,
+    now: i64,
+) -> MarginfiResult {
+    let mut bank = bank_loader.load_mut()?;
+    bank.accrue_interest(
+        now,
+        group,
+        #[cfg(not(feature = "client"))]
+        bank_loader.key(),
+    )?;
+    bank.update_bank_cache(group)
+}
+
 #[cfg(test)]
 mod capacity_tests {
     use super::*;

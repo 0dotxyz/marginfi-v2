@@ -15,6 +15,7 @@ mod governance_admin_authorization;
 mod governance_admin_rotation;
 mod group_resize;
 mod interest_accrual;
+mod keeper_config;
 mod mixed_authority;
 mod monitor_archive;
 mod on_ramp_transition;
