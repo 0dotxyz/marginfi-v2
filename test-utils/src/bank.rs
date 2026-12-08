@@ -2,6 +2,8 @@ use super::utils::{latest_blockhash, load_and_deserialize};
 use crate::{
     kamino::KaminoFixture,
     prelude::{MintFixture, TokenAccountFixture},
+    test::{TestFixture, PYTH_PYUSD_FEED, PYTH_SOL_EQUIVALENT_FEED, PYTH_SOL_FEED, PYTH_USDC_FEED},
+    utils::standard_cb_config,
 };
 use anchor_lang::{
     prelude::{AccountMeta, Pubkey},
@@ -13,7 +15,7 @@ use marginfi::state::price::{OraclePriceFeedAdapter, PriceAdapter};
 use marginfi_type_crate::bank_authority_seed;
 use marginfi_type_crate::pdas::{derive_bank_vault, derive_bank_vault_authority};
 use marginfi_type_crate::types::{
-    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup,
+    Bank, BankConfigOpt, BankVaultType, OraclePriceType, OracleSetup, WrappedI80F48,
 };
 use solana_commitment_config::CommitmentLevel;
 use solana_program_test::BanksClientError;
@@ -91,6 +93,26 @@ impl BankFixture {
 
     pub async fn load(&self) -> Bank {
         load_and_deserialize::<Bank>(self.ctx.clone(), &self.key).await
+    }
+
+    pub async fn set_asset_weights(
+        &self,
+        init: impl Into<WrappedI80F48>,
+        maint: impl Into<WrappedI80F48>,
+    ) -> anyhow::Result<()> {
+        self.update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(init.into()),
+                asset_weight_maint: Some(maint.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn set_asset_weights_to_zero(&self) -> anyhow::Result<()> {
+        self.set_asset_weights(I80F48::ZERO, I80F48::ZERO).await
     }
 
     pub async fn update_config(
@@ -528,7 +550,7 @@ impl Debug for BankFixture {
 }
 
 pub async fn arm_and_trip_circuit_breaker(
-    test_f: &crate::test::TestFixture,
+    test_f: &TestFixture,
     bank: &BankFixture,
     feed: Pubkey,
     base_native: i64,
@@ -537,10 +559,10 @@ pub async fn arm_and_trip_circuit_breaker(
 }
 
 pub async fn arm_and_trip_circuit_breakers(
-    test_f: &crate::test::TestFixture,
+    test_f: &TestFixture,
     banks: &[(&BankFixture, Pubkey, i64)],
 ) -> anyhow::Result<()> {
-    warm_price_cache_and_enable_cb(test_f, banks).await?;
+    enable_cb_and_seed_reference(test_f, banks).await?;
 
     let trip_time = CB_WARM_UNIX_TIME + 1;
     test_f.set_clock(CB_WARM_SLOT + 10, trip_time).await;
@@ -554,6 +576,12 @@ pub async fn arm_and_trip_circuit_breakers(
             .marginfi_group
             .try_pulse_bank_price_cache(bank)
             .await?;
+        let state = bank.load().await;
+        anyhow::ensure!(
+            state.cb_tier > 0 && state.cb_halt_ended_at > trip_time,
+            "circuit breaker for bank {} did not enter a halt",
+            bank.key
+        );
     }
 
     for (_, feed, base) in banks {
@@ -566,10 +594,10 @@ pub async fn arm_and_trip_circuit_breakers(
 }
 
 pub async fn arm_circuit_breakers(
-    test_f: &crate::test::TestFixture,
+    test_f: &TestFixture,
     banks: &[(&BankFixture, Pubkey, i64)],
 ) -> anyhow::Result<()> {
-    warm_price_cache_and_enable_cb(test_f, banks).await?;
+    enable_cb_and_seed_reference(test_f, banks).await?;
     refresh_cb_scenario_feeds(test_f, CB_WARM_UNIX_TIME).await;
     Ok(())
 }
@@ -577,8 +605,8 @@ pub async fn arm_circuit_breakers(
 const CB_WARM_UNIX_TIME: i64 = 100;
 const CB_WARM_SLOT: u64 = 1_000;
 
-async fn warm_price_cache_and_enable_cb(
-    test_f: &crate::test::TestFixture,
+async fn enable_cb_and_seed_reference(
+    test_f: &TestFixture,
     banks: &[(&BankFixture, Pubkey, i64)],
 ) -> anyhow::Result<()> {
     for (_, feed, base) in banks {
@@ -588,20 +616,26 @@ async fn warm_price_cache_and_enable_cb(
     }
     test_f.set_clock(CB_WARM_SLOT, CB_WARM_UNIX_TIME).await;
     for (bank, _, _) in banks {
+        bank.update_config(standard_cb_config(), None).await?;
+    }
+    // Enabling clears the references; the first subsequent pulse seeds the baseline.
+    for (bank, _, _) in banks {
         test_f
             .marginfi_group
             .try_pulse_bank_price_cache(bank)
             .await?;
-    }
-    for (bank, _, _) in banks {
-        bank.update_config(crate::utils::standard_cb_config(), None)
-            .await?;
+        let state = bank.load().await;
+        anyhow::ensure!(
+            I80F48::from(state.cb_reference_price) > I80F48::ZERO,
+            "circuit breaker reference for bank {} was not seeded",
+            bank.key
+        );
     }
     Ok(())
 }
 
 pub async fn arm_circuit_breaker(
-    test_f: &crate::test::TestFixture,
+    test_f: &TestFixture,
     bank: &BankFixture,
     feed: Pubkey,
     base_native: i64,
@@ -609,18 +643,18 @@ pub async fn arm_circuit_breaker(
     arm_circuit_breakers(test_f, &[(bank, feed, base_native)]).await
 }
 
-async fn refresh_cb_scenario_feeds(test_f: &crate::test::TestFixture, timestamp: i64) {
+async fn refresh_cb_scenario_feeds(test_f: &TestFixture, timestamp: i64) {
     for feed in [
-        crate::test::PYTH_SOL_FEED,
-        crate::test::PYTH_USDC_FEED,
-        crate::test::PYTH_PYUSD_FEED,
-        crate::test::PYTH_SOL_EQUIVALENT_FEED,
+        PYTH_SOL_FEED,
+        PYTH_USDC_FEED,
+        PYTH_PYUSD_FEED,
+        PYTH_SOL_EQUIVALENT_FEED,
     ] {
         test_f.set_pyth_oracle_timestamp(feed, timestamp).await;
     }
 }
 
-pub async fn set_oracle_price_now(test_f: &crate::test::TestFixture, feed: Pubkey, native: i64) {
+pub async fn set_oracle_price_now(test_f: &TestFixture, feed: Pubkey, native: i64) {
     let now = test_f.get_clock().await.unix_timestamp;
     test_f
         .set_pyth_oracle_price_native(feed, native, 0, now)
@@ -638,28 +672,4 @@ pub async fn assert_confidence_exceeds_health_cap(bank: &BankFixture) {
         u64::from(effective_cap) * 1_000 < u64::from(u32::MAX) * 212,
         "the test oracle confidence must breach the configured health-read cap"
     );
-}
-
-impl BankFixture {
-    pub async fn set_asset_weights(
-        &self,
-        init: impl Into<marginfi_type_crate::types::WrappedI80F48>,
-        maint: impl Into<marginfi_type_crate::types::WrappedI80F48>,
-    ) -> anyhow::Result<()> {
-        self.update_config(
-            marginfi_type_crate::types::BankConfigOpt {
-                asset_weight_init: Some(init.into()),
-                asset_weight_maint: Some(maint.into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn set_asset_weights_to_zero(&self) -> anyhow::Result<()> {
-        self.set_asset_weights(fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO)
-            .await
-    }
 }

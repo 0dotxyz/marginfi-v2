@@ -1179,7 +1179,7 @@ async fn send_start_and_end_liquidation_tx(
     test_f: &TestFixture,
     liquidatee: &MarginfiAccountFixture,
     record_pk: Pubkey,
-) -> Result<(), solana_program_test::BanksClientError> {
+) -> Result<(), BanksClientError> {
     let payer = test_f.payer();
     let mut start_ix = liquidatee.make_start_liquidation_ix(record_pk, payer).await;
     let mut end_ix = liquidatee

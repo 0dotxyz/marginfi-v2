@@ -3,6 +3,7 @@ use anchor_spl::token_2022::spl_token_2022::extension::{
 };
 use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
+use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::{assert_custom_error, assert_eq_noise, native, prelude::*};
 use marginfi::{prelude::*, state::bank::BankImpl};
 use marginfi_type_crate::types::{Bank, BankConfig, BankConfigOpt, BankVaultType, EmodeEntry};
@@ -1512,8 +1513,8 @@ async fn marginfi_account_liquidation_emode(
 
 async fn setup_liquidatee_with_zero_weight_sol() -> anyhow::Result<(
     TestFixture,
-    fixtures::marginfi_account::MarginfiAccountFixture,
-    fixtures::marginfi_account::MarginfiAccountFixture,
+    MarginfiAccountFixture,
+    MarginfiAccountFixture,
     TokenAccountFixture,
 )> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;

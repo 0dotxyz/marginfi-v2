@@ -7,11 +7,14 @@ use fixtures::{assert_custom_error, prelude::*};
 use marginfi::instructions::marginfi_group::StakedSettingsEditConfigFast;
 use marginfi::prelude::*;
 use marginfi_type_crate::constants::CIRCUIT_BREAKER_ENABLED;
-use marginfi_type_crate::types::{BankConfigOpt, BankOperationalState};
+use marginfi_type_crate::types::{BankConfigOpt, BankOperationalState, EmodeEntry, RiskTier};
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::*;
+use solana_sdk::instruction::Instruction;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signer};
 use solana_sdk::transaction::Transaction;
+use std::iter::once;
 use test_case::test_case;
 
 /// Enables the circuit breaker on `bank`, pulses once to seed its reference, then trips it into an
@@ -1312,7 +1315,6 @@ async fn cb_gate_checks_emode_boosted_leg(
     borrow_opens_boosting_liability: bool,
     isolated_collateral: bool,
 ) -> anyhow::Result<()> {
-    use marginfi_type_crate::types::{EmodeEntry, RiskTier};
     const EMODE_COLLATERAL_TAG: u16 = 91;
     const EMODE_LIABILITY_TAG: u16 = 92;
 
@@ -1526,10 +1528,9 @@ fn max_balance_collateral_mints() -> Vec<(BankMint, f64)> {
 
 async fn measure_compute_units(
     test_f: &TestFixture,
-    ix: solana_sdk::instruction::Instruction,
+    ix: Instruction,
     also_execute: bool,
 ) -> anyhow::Result<u64> {
-    use solana_compute_budget_interface::ComputeBudgetInstruction;
     let ctx = test_f.context.borrow_mut();
     let tx = Transaction::new_signed_with_payer(
         &[
@@ -1566,7 +1567,7 @@ async fn cb_gate_withdraw_keeps_cu_headroom_at_max_balances() -> anyhow::Result<
 
     assert_eq!(max_balance_collateral_mints().len() + 1, MAX_BALANCES);
     let settings = TestSettings {
-        banks: std::iter::once(TestBankSetting {
+        banks: once(TestBankSetting {
             mint: BankMint::Usdc,
             config: None,
         })
@@ -1581,7 +1582,7 @@ async fn cb_gate_withdraw_keeps_cu_headroom_at_max_balances() -> anyhow::Result<
     let test_f = TestFixture::new(Some(settings)).await;
     let usdc = test_f.get_bank(&BankMint::Usdc);
 
-    let all_mints = std::iter::once(BankMint::Usdc).chain(
+    let all_mints = once(BankMint::Usdc).chain(
         max_balance_collateral_mints()
             .into_iter()
             .map(|(mint, _)| mint),
