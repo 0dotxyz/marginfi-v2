@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-gf256 = { version = "0.3", features = ["shamir", "thread-rng"] } 
-serde_json = "1"
+# Only gf256's field macro is used for share math; its `shamir` module is a dev-dependency so tests
+# can prove that shares it generated (all existing `ss1:` shares) still reconstruct.
+gf256 = "0.3"
+ed25519-dalek = "2"
+rand = { version = "0.8", default-features = false, features = ["getrandom"] }
+zeroize = { version = "1", features = ["std"] }
 bs58 = "0.5"
 anyhow = "1"
+
+[dev-dependencies]
+gf256 = { version = "0.3", features = ["shamir", "thread-rng"] }
