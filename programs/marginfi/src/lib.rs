@@ -757,7 +757,8 @@ pub mod marginfi {
     ///
     /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
     /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
-    /// banks use their own close instructions; Solend banks can't be closed.
+    /// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
+    /// leaving the Drift user and its nominal init deposit on Drift.
     pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
         marginfi_group::close_bank(ctx, force_close)
     }

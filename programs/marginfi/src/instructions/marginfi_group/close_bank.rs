@@ -29,6 +29,7 @@ pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> Marginf
         ASSET_TAG_KAMINO => msg!("use close_bank_kamino"),
         ASSET_TAG_JUPLEND => msg!("use close_bank_juplend"),
         ASSET_TAG_SOLEND => msg!("closing Solend banks is not supported"),
+        // Drift too: the Drift user and its nominal init deposit stay on Drift.
         _ => return sweep_and_close(ctx.accounts, force_close),
     }
     err!(MarginfiError::BankCannotClose)

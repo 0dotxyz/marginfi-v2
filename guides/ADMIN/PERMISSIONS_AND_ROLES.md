@@ -63,7 +63,7 @@ quickly, but it cannot make the risk-sensitive changes listed under `governance_
 - Freeze individual user accounts
 - Handle bankruptcy (in addition to `risk_admin`)
 - Close banks (when `CLOSE_ENABLED` flag is set; Kamino/JupLend banks use their own close
-  instructions, Solend banks can't be closed)
+  instructions, Drift banks leave their Drift user behind, Solend banks can't be closed)
 - Withdraw group or insurance fees and set a bank's permissionless fee-withdrawal destination
 - Use the staging/localnet-only `super_admin_deposit` and `super_admin_withdraw` recovery tools;
   both instructions panic on mainnet
