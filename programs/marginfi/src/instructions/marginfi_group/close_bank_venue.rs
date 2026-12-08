@@ -1,6 +1,6 @@
-//! `lending_pool_close_bank` for Kamino / JupLend banks: withdraws the bank's seed position into the
+//! `close_bank` for Kamino / JupLend banks: withdraws the bank's seed position into the
 //! liquidity vault and closes the venue accounts, then closes the bank like the regular one.
-// Glob: Anchor needs the nested `LendingPoolCloseBank`'s generated modules.
+// Glob: Anchor needs the nested `CloseBank`'s generated modules.
 use super::close_bank::*;
 use crate::bank_signer;
 use crate::check;
@@ -29,8 +29,8 @@ use marginfi_type_crate::{
     types::BankVaultType,
 };
 
-pub fn lending_pool_close_bank_kamino(
-    ctx: Context<LendingPoolCloseBankKamino>,
+pub fn close_bank_kamino(
+    ctx: Context<CloseBankKamino>,
     force_close: Option<bool>,
 ) -> MarginfiResult {
     let a = &ctx.accounts;
@@ -128,11 +128,11 @@ pub fn lending_pool_close_bank_kamino(
     }
 
     drop(bank);
-    close_bank(c, force_close)
+    sweep_and_close(c, force_close)
 }
 
-pub fn lending_pool_close_bank_juplend(
-    ctx: Context<LendingPoolCloseBankJuplend>,
+pub fn close_bank_juplend(
+    ctx: Context<CloseBankJuplend>,
     force_close: Option<bool>,
 ) -> MarginfiResult {
     let a = &ctx.accounts;
@@ -240,12 +240,12 @@ pub fn lending_pool_close_bank_juplend(
     }
 
     drop(bank);
-    close_bank(c, force_close)
+    sweep_and_close(c, force_close)
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolCloseBankKamino<'info> {
-    pub close: LendingPoolCloseBank<'info>,
+pub struct CloseBankKamino<'info> {
+    pub close: CloseBank<'info>,
 
     /// May never have been initialized.
     /// CHECK: address checked against the bank
@@ -302,8 +302,8 @@ pub struct LendingPoolCloseBankKamino<'info> {
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolCloseBankJuplend<'info> {
-    pub close: LendingPoolCloseBank<'info>,
+pub struct CloseBankJuplend<'info> {
+    pub close: CloseBank<'info>,
 
     #[account(
         mut,

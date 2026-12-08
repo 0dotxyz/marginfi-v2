@@ -139,7 +139,7 @@ describe("jlr14: Close JupLend bank with its position", () => {
     assert.isTrue(
       "meta" in plain &&
         plain.meta.logMessages.some((log) =>
-          log.includes("use lending_pool_close_bank_juplend"),
+          log.includes("use close_bank_juplend"),
         ),
     );
     assertBankrunTxFailed(plain, 6078);

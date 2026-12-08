@@ -1242,7 +1242,7 @@ export type CloseBankArgs = {
 
 export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
   const ix = program.methods
-    .lendingPoolCloseBank(args.forceClose ?? null)
+    .closeBank(args.forceClose ?? null)
     .accounts({
       // group: args.marginfiGroup,
       bank: args.bank,

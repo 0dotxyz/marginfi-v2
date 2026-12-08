@@ -273,14 +273,14 @@ export type CloseBankJuplendArgs = {
   claimAccount: PublicKey;
 };
 
-/** `lending_pool_close_bank_juplend`: redeems the seed position, then closes the bank. */
+/** `close_bank_juplend`: redeems the seed position, then closes the bank. */
 export const closeBankJuplend = (
   program: Program<Marginfi>,
   args: CloseBankJuplendArgs,
 ): Promise<TransactionInstruction> => {
   const { pool } = args;
   return program.methods
-    .lendingPoolCloseBankJuplend(args.forceClose ?? null)
+    .closeBankJuplend(args.forceClose ?? null)
     .accounts({
       close: {
         // group, admin, vaults and vault authorities: inferred

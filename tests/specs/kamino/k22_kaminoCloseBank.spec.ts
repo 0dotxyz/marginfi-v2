@@ -230,7 +230,7 @@ describe("k22: Close Kamino bank with its obligation", () => {
       await expectCloseFails(
         await plainCloseTx(),
         BANK_CANNOT_CLOSE,
-        "use lending_pool_close_bank_kamino",
+        "use close_bank_kamino",
       );
 
       const closed = [

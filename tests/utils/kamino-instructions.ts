@@ -378,7 +378,7 @@ export type CloseBankKaminoArgs = {
   reserveFarmState?: PublicKey | null;
 };
 
-/** `lending_pool_close_bank_kamino`: withdraws the seed position, then closes the bank. */
+/** `close_bank_kamino`: withdraws the seed position, then closes the bank. */
 export const closeBankKamino = (
   program: Program<Marginfi>,
   args: CloseBankKaminoArgs,
@@ -388,7 +388,7 @@ export const closeBankKamino = (
     args.bank,
   );
   return program.methods
-    .lendingPoolCloseBankKamino(args.forceClose ?? null)
+    .closeBankKamino(args.forceClose ?? null)
     .accounts({
       close: {
         // group, admin, vaults and vault authorities: inferred

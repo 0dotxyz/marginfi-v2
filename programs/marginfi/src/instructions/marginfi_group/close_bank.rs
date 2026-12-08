@@ -23,25 +23,19 @@ use marginfi_type_crate::{
 ///   open-position checks. Intended for legacy pre-0.1.4 banks whose position count is
 ///   non-authoritative. The zero-shares/zero-emissions checks are always enforced, so a bank still
 ///   holding value can never be force-closed.
-pub fn lending_pool_close_bank(
-    ctx: Context<LendingPoolCloseBank>,
-    force_close: Option<bool>,
-) -> MarginfiResult {
+pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
     let asset_tag = ctx.accounts.bank.load()?.config.asset_tag;
     match asset_tag {
-        ASSET_TAG_KAMINO => msg!("use lending_pool_close_bank_kamino"),
-        ASSET_TAG_JUPLEND => msg!("use lending_pool_close_bank_juplend"),
+        ASSET_TAG_KAMINO => msg!("use close_bank_kamino"),
+        ASSET_TAG_JUPLEND => msg!("use close_bank_juplend"),
         ASSET_TAG_SOLEND => msg!("closing Solend banks is not supported"),
-        _ => return close_bank(ctx.accounts, force_close),
+        _ => return sweep_and_close(ctx.accounts, force_close),
     }
     err!(MarginfiError::BankCannotClose)
 }
 
 /// Sweeps the vaults to the admin, then closes them and the bank.
-pub(super) fn close_bank(
-    accounts: &LendingPoolCloseBank,
-    force_close: Option<bool>,
-) -> MarginfiResult {
+pub(super) fn sweep_and_close(accounts: &CloseBank, force_close: Option<bool>) -> MarginfiResult {
     ix_utils::check_no_durable_nonce(&accounts.instruction_sysvar)?;
 
     let mut group = accounts.group.load_mut()?;
@@ -139,7 +133,7 @@ pub(super) fn close_bank(
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolCloseBank<'info> {
+pub struct CloseBank<'info> {
     #[account(
         mut,
         has_one = admin @ MarginfiError::Unauthorized,

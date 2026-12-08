@@ -14,6 +14,7 @@ import {
   bankrunProgram,
   bankRunProvider,
   ecosystem,
+  globalFeeWallet,
   groupAdmin,
   marginfiGroup,
   oracles,
@@ -24,7 +25,7 @@ import {
   defaultBankConfig,
   ORACLE_SETUP_PYTH_PUSH,
 } from "../../utils/types";
-import { addBankWithSeed } from "../../utils/group-instructions";
+import { addBankWithSeed, collectBankFees } from "../../utils/group-instructions";
 import {
   composeRemainingAccounts,
   depositIx,
@@ -36,7 +37,11 @@ import {
   deriveInsuranceVault,
   deriveLiquidityVault,
 } from "../../utils/pdas";
-import { createTransferInstruction } from "@solana/spl-token";
+import {
+  createAssociatedTokenAccountIdempotentInstruction,
+  createTransferInstruction,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
 import { bnToBigIntSafe } from "../../utils/bn-utils";
 import { assert } from "chai";
 import { bigNumberToWrappedI80F48 } from "@mrgnlabs/mrgn-common";
@@ -331,6 +336,48 @@ describe("Close bank", () => {
         assertI80F48Equal((await program.account.bank.fetch(bank))[field], 5);
       }
       const [liquidityVault] = deriveLiquidityVault(program.programId, bank);
+      assert.equal(await getTokenBalance(provider, liquidityVault), 0);
+
+      await send(await closeIx(bank));
+      assert.isNull(await provider.connection.getAccountInfo(bank));
+    });
+
+    it("closes once collecting program fees empties the liquidity vault", async () => {
+      const bank = await addTokenABank(new BN(987617));
+      const [liquidityVault] = deriveLiquidityVault(program.programId, bank);
+      await users[0].mrgnProgram.provider.sendAndConfirm(
+        new Transaction().add(
+          createTransferInstruction(
+            users[0].tokenAAccount,
+            liquidityVault,
+            users[0].wallet.publicKey,
+            3
+          )
+        )
+      );
+      const { offset } = owedToProtocol[0];
+      await patchBank(bank, offset, bigNumberToWrappedI80F48(5).value);
+      await expectFailedTxWithMessage(
+        async () => send(await closeIx(bank)),
+        "collect the program fees and premium before closing the bank"
+      );
+
+      const feeAta = getAssociatedTokenAddressSync(
+        ecosystem.tokenAMint.publicKey,
+        globalFeeWallet
+      );
+      await send(
+        createAssociatedTokenAccountIdempotentInstruction(
+          groupAdmin.wallet.publicKey,
+          feeAta,
+          globalFeeWallet,
+          ecosystem.tokenAMint.publicKey
+        )
+      );
+      const feeBefore = await getTokenBalance(provider, feeAta);
+      await send(await collectBankFees(groupAdmin.mrgnProgram, { bank, feeAta }));
+      // Collect pays min(owed, vault): all 3, leaving 2 owed and the vault empty.
+      assert.equal(await getTokenBalance(provider, feeAta), feeBefore + 3);
       assert.equal(await getTokenBalance(provider, liquidityVault), 0);
 
       await send(await closeIx(bank));
