@@ -1,4 +1,3 @@
-use super::close_bank_venue::{close_venue_position, venue_accounts_len};
 use crate::bank_signer;
 use crate::check;
 use crate::ix_utils;
@@ -7,39 +6,50 @@ use crate::utils::NumTraitsWithTolerance;
 use crate::{MarginfiError, MarginfiResult};
 use anchor_lang::prelude::*;
 use anchor_spl::token::accessor;
-use anchor_spl::token_interface::{close_account, CloseAccount, Mint};
+use anchor_spl::token_interface::{
+    close_account, CloseAccount, Mint, TokenAccount, TokenInterface,
+};
 use fixed::types::I80F48;
 use marginfi_type_crate::{
-    constants::{CLOSE_ENABLED_FLAG, ZERO_AMOUNT_THRESHOLD},
+    constants::{
+        ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOLEND, CLOSE_ENABLED_FLAG,
+        FEE_VAULT_AUTHORITY_SEED, FEE_VAULT_SEED, INSURANCE_VAULT_AUTHORITY_SEED,
+        INSURANCE_VAULT_SEED, LIQUIDITY_VAULT_AUTHORITY_SEED, LIQUIDITY_VAULT_SEED,
+        ZERO_AMOUNT_THRESHOLD,
+    },
     types::{Bank, BankVaultType, MarginfiGroup},
 };
-
-/// `[token_program, mint, admin_token_account, liquidity_vault, liquidity_vault_authority,
-/// insurance_vault, insurance_vault_authority, fee_vault, fee_vault_authority]`
-const CLOSE_VAULT_ACCOUNTS: usize = 9;
-
 /// * force_close - (admin escape hatch) when `Some(true)`, skips the `CLOSE_ENABLED_FLAG` and
 ///   open-position checks. Intended for legacy pre-0.1.4 banks whose position count is
 ///   non-authoritative. The zero-shares/zero-emissions checks are always enforced, so a bank still
 ///   holding value can never be force-closed.
-///
-/// Optional remaining accounts: `CLOSE_VAULT_ACCOUNTS`, then (Kamino / JupLend) the venue accounts
-/// (see `close_bank_venue`; Drift has none, Solend is unsupported), then transfer hook accounts.
-/// Venue banks first withdraw their seed position into the liquidity vault and close the venue
-/// accounts. Then every vault is swept to the admin's token account and closed. All rent goes to
-/// the admin.
-pub fn lending_pool_close_bank<'info>(
-    ctx: Context<'info, LendingPoolCloseBank<'info>>,
+pub fn lending_pool_close_bank(
+    ctx: Context<LendingPoolCloseBank>,
     force_close: Option<bool>,
 ) -> MarginfiResult {
-    ix_utils::check_no_durable_nonce(&ctx.accounts.instruction_sysvar)?;
+    let asset_tag = ctx.accounts.bank.load()?.config.asset_tag;
+    match asset_tag {
+        ASSET_TAG_KAMINO => msg!("use lending_pool_close_bank_kamino"),
+        ASSET_TAG_JUPLEND => msg!("use lending_pool_close_bank_juplend"),
+        ASSET_TAG_SOLEND => msg!("closing Solend banks is not supported"),
+        _ => return close_bank(ctx.accounts, force_close),
+    }
+    err!(MarginfiError::BankCannotClose)
+}
 
-    let mut group = ctx.accounts.group.load_mut()?;
+/// Sweeps the vaults to the admin, then closes them and the bank.
+pub(super) fn close_bank(
+    accounts: &LendingPoolCloseBank,
+    force_close: Option<bool>,
+) -> MarginfiResult {
+    ix_utils::check_no_durable_nonce(&accounts.instruction_sysvar)?;
+
+    let mut group = accounts.group.load_mut()?;
     // Note: Groups created prior to 0.1.2 have a non-authoritative count here, so subtraction
     // without saturation could reduce the count below zero.
     group.banks = group.banks.saturating_sub(1);
 
-    let bank = ctx.accounts.bank.load()?;
+    let bank = accounts.bank.load()?;
 
     if !force_close.unwrap_or(false) {
         // banks created prior to 0.1.4 can never be closed because we cannot guarantee an accurate
@@ -66,179 +76,65 @@ pub fn lending_pool_close_bank<'info>(
         MarginfiError::BankCannotClose
     );
 
-    // Owed to the protocol, not the group admin (sub-unit dust is uncollectable). Checked whether
-    // or not the vaults close: once the bank is gone nothing can sign for them.
+    // What the protocol is owed must not be swept to the admin. The collect instructions pay
+    // min(owed, vault), so they always unblock this. Sub-unit dust is uncollectable.
+    let owes_protocol = I80F48::from(bank.collected_program_fees_outstanding) >= I80F48::ONE
+        || I80F48::from(bank.collected_premium_outstanding) >= I80F48::ONE;
     check!(
-        I80F48::from(bank.collected_program_fees_outstanding) < I80F48::ONE
-            && I80F48::from(bank.collected_premium_outstanding) < I80F48::ONE,
+        !owes_protocol || accessor::amount(&accounts.liquidity_vault.to_account_info())? == 0,
         MarginfiError::BankCannotClose,
         "collect the program fees and premium before closing the bank"
     );
 
-    let remaining = ctx.remaining_accounts;
-    if !remaining.is_empty() {
-        let venue_accounts = venue_accounts_len(bank.config.asset_tag)?;
-        check!(
-            remaining.len() >= CLOSE_VAULT_ACCOUNTS + venue_accounts,
-            MarginfiError::BankCannotClose,
-            "expected at least {} close accounts, got {}",
-            CLOSE_VAULT_ACCOUNTS + venue_accounts,
-            remaining.len()
-        );
-        let (vault_accounts, rest) = remaining.split_at(CLOSE_VAULT_ACCOUNTS);
-        let (venue, hook_accounts) = rest.split_at(venue_accounts);
-        let admin = ctx.accounts.admin.to_account_info();
-
-        check_vault_accounts(&bank, ctx.accounts.bank.key(), &admin, vault_accounts)?;
-        if venue_accounts > 0 {
-            close_venue_position(
-                &bank,
-                ctx.accounts.bank.key(),
-                vault_accounts,
-                venue,
-                &admin,
-                hook_accounts,
-                &ctx.accounts.instruction_sysvar.to_account_info(),
-            )?;
-        }
-        close_vaults(
-            &bank,
-            ctx.accounts.bank.key(),
-            vault_accounts,
-            &admin,
-            hook_accounts,
-        )?;
-    }
-
-    drop(bank);
-    Ok(())
-}
-
-/// `[(vault type, vault, authority bump)]` in `CLOSE_VAULT_ACCOUNTS` order.
-fn bank_vaults(bank: &Bank) -> [(BankVaultType, Pubkey, u8); 3] {
-    [
+    // With no shares left, whatever the vaults hold is surplus.
+    let bank_key = accounts.bank.key();
+    for (vault_type, vault, authority, authority_bump) in [
         (
             BankVaultType::Liquidity,
-            bank.liquidity_vault,
+            &accounts.liquidity_vault,
+            &accounts.liquidity_vault_authority,
             bank.liquidity_vault_authority_bump,
         ),
         (
             BankVaultType::Insurance,
-            bank.insurance_vault,
+            &accounts.insurance_vault,
+            &accounts.insurance_vault_authority,
             bank.insurance_vault_authority_bump,
         ),
         (
             BankVaultType::Fee,
-            bank.fee_vault,
+            &accounts.fee_vault,
+            &accounts.fee_vault_authority,
             bank.fee_vault_authority_bump,
         ),
-    ]
-}
-
-fn check_vault_accounts(
-    bank: &Bank,
-    bank_key: Pubkey,
-    admin: &AccountInfo,
-    vault_accounts: &[AccountInfo],
-) -> MarginfiResult {
-    let [token_program, _mint, admin_token_account, vaults @ ..] = vault_accounts else {
-        return err!(MarginfiError::BankCannotClose);
-    };
-    let token_program = token_program.key();
-    check!(
-        token_program == anchor_spl::token::ID || token_program == anchor_spl::token_2022::ID,
-        MarginfiError::BankCannotClose,
-        "first vault account must be the token program"
-    );
-    check!(
-        accessor::authority(admin_token_account)? == admin.key(),
-        MarginfiError::BankCannotClose,
-        "admin_token_account must be owned by the admin"
-    );
-
-    for (i, (vault_type, vault_key, authority_bump)) in bank_vaults(bank).into_iter().enumerate() {
-        let vault = &vaults[2 * i];
-        let authority = &vaults[2 * i + 1];
-
-        check!(
-            vault.key() == vault_key,
-            MarginfiError::BankCannotClose,
-            "wrong {:?} vault",
-            vault_type
-        );
-        let expected_authority = Pubkey::create_program_address(
-            &[
-                vault_type.get_authority_seed(),
-                bank_key.as_ref(),
-                &[authority_bump],
-            ],
-            &crate::ID,
-        )
-        .map_err(|_| MarginfiError::BankCannotClose)?;
-        check!(
-            authority.key() == expected_authority,
-            MarginfiError::BankCannotClose,
-            "wrong {:?} vault authority",
-            vault_type
-        );
-        check!(
-            *vault.owner == token_program,
-            MarginfiError::BankCannotClose,
-            "{:?} vault is not owned by the passed token program",
-            vault_type
-        );
-    }
-    Ok(())
-}
-
-/// Sweeps the (checked) vaults to the admin's token account and closes them into `admin`. With no
-/// shares left, whatever they hold is surplus, so donations can't block the close.
-fn close_vaults<'info>(
-    bank: &Bank,
-    bank_key: Pubkey,
-    vault_accounts: &'info [AccountInfo<'info>],
-    admin: &AccountInfo<'info>,
-    hook_accounts: &[AccountInfo<'info>],
-) -> MarginfiResult {
-    let [token_program, mint, admin_token_account, vaults @ ..] = vault_accounts else {
-        return err!(MarginfiError::BankCannotClose);
-    };
-    let maybe_mint: Option<InterfaceAccount<Mint>> =
-        if token_program.key() == anchor_spl::token_2022::ID {
-            Some(InterfaceAccount::try_from(mint)?)
-        } else {
-            None
-        };
-
-    for (i, (vault_type, _, authority_bump)) in bank_vaults(bank).into_iter().enumerate() {
-        let vault = &vaults[2 * i];
-        let authority = &vaults[2 * i + 1];
+    ] {
         let signer: &[&[&[u8]]] = bank_signer!(vault_type, bank_key, authority_bump);
-
-        let amount = accessor::amount(vault)?;
+        // Read from the account: a venue withdrawal may have just paid into the liquidity vault.
+        let amount = accessor::amount(&vault.to_account_info())?;
         if amount > 0 {
             bank.withdraw_spl_transfer(
                 amount,
-                vault.clone(),
-                admin_token_account.clone(),
-                authority.clone(),
-                maybe_mint.as_ref(),
-                token_program.clone(),
+                vault.to_account_info(),
+                accounts.admin_token_account.to_account_info(),
+                authority.to_account_info(),
+                Some(&accounts.mint),
+                accounts.token_program.to_account_info(),
                 signer,
-                hook_accounts,
+                &[],
             )?;
         }
         close_account(CpiContext::new_with_signer(
-            token_program.key(),
+            accounts.token_program.key(),
             CloseAccount {
-                account: vault.clone(),
-                destination: admin.clone(),
-                authority: authority.clone(),
+                account: vault.to_account_info(),
+                destination: accounts.admin.to_account_info(),
+                authority: authority.to_account_info(),
             },
             signer,
         ))?;
     }
 
+    drop(bank);
     Ok(())
 }
 
@@ -253,6 +149,7 @@ pub struct LendingPoolCloseBank<'info> {
     #[account(
         mut,
         has_one = group @ MarginfiError::InvalidGroup,
+        has_one = mint @ MarginfiError::InvalidMint,
         close = admin,
     )]
     pub bank: AccountLoader<'info, Bank>,
@@ -263,4 +160,60 @@ pub struct LendingPoolCloseBank<'info> {
     /// CHECK: instruction sysvar
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
+
+    pub mint: Box<InterfaceAccount<'info, Mint>>,
+
+    #[account(
+        mut,
+        token::mint = mint,
+        token::authority = admin,
+        token::token_program = token_program,
+    )]
+    pub admin_token_account: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    #[account(
+        mut,
+        seeds = [LIQUIDITY_VAULT_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.liquidity_vault_bump,
+    )]
+    pub liquidity_vault: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    /// Writable for the venue withdrawals.
+    /// CHECK: PDA, seeds checked
+    #[account(
+        mut,
+        seeds = [LIQUIDITY_VAULT_AUTHORITY_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.liquidity_vault_authority_bump,
+    )]
+    pub liquidity_vault_authority: UncheckedAccount<'info>,
+
+    #[account(
+        mut,
+        seeds = [INSURANCE_VAULT_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.insurance_vault_bump,
+    )]
+    pub insurance_vault: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    /// CHECK: PDA, seeds checked
+    #[account(
+        seeds = [INSURANCE_VAULT_AUTHORITY_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.insurance_vault_authority_bump,
+    )]
+    pub insurance_vault_authority: UncheckedAccount<'info>,
+
+    #[account(
+        mut,
+        seeds = [FEE_VAULT_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.fee_vault_bump,
+    )]
+    pub fee_vault: Box<InterfaceAccount<'info, TokenAccount>>,
+
+    /// CHECK: PDA, seeds checked
+    #[account(
+        seeds = [FEE_VAULT_AUTHORITY_SEED.as_bytes(), bank.key().as_ref()],
+        bump = bank.load()?.fee_vault_authority_bump,
+    )]
+    pub fee_vault_authority: UncheckedAccount<'info>,
+
+    pub token_program: Interface<'info, TokenInterface>,
 }

@@ -4,10 +4,7 @@ import {
   PublicKey,
   Transaction,
 } from "@solana/web3.js";
-import {
-  createTransferInstruction,
-  TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
+import { createTransferInstruction } from "@solana/spl-token";
 import { assert } from "chai";
 import {
   A_FARM_STATE,
@@ -31,7 +28,7 @@ import {
 } from "../../utils/genericTests";
 import { closeBank } from "../../utils/group-instructions";
 import {
-  kaminoCloseBankAccounts,
+  closeBankKamino,
   makeAddKaminoBankIx,
   makeInitObligationIx,
 } from "../../utils/kamino-instructions";
@@ -52,6 +49,7 @@ import { FARMS_PROGRAM_ID, KLEND_PROGRAM_ID } from "../../utils/types";
 const SEED_AMOUNT = 500;
 const BANK_CANNOT_CLOSE = 6078;
 const INVALID_KAMINO_RESERVE = 6213;
+const CONSTRAINT_TOKEN_OWNER = 2015;
 
 type Case = {
   name: string;
@@ -152,27 +150,36 @@ const setupBank = async (c: Case) => {
   ) =>
     new Transaction().add(
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      await closeBankKamino(groupAdmin.mrgnBankrunProgram, {
+        bank,
+        mint,
+        adminTokenAccount,
+        lendingMarket: market,
+        reserve: closeReserve,
+        obligationFarmUserState,
+        reserveFarmState: farmState,
+      }),
+    );
+  // The plain close must refuse Kamino banks: it would strand the seed position.
+  const plainCloseTx = async () =>
+    new Transaction().add(
       await closeBank(groupAdmin.mrgnBankrunProgram, {
         marginfiGroup: kaminoGroup.publicKey,
         bank,
         admin: groupAdmin.wallet.publicKey,
-        closeVaults: {
-          tokenProgram: TOKEN_PROGRAM_ID,
-          mint,
-          adminTokenAccount,
-          venueAccounts: kaminoCloseBankAccounts({
-            marginfiProgramId: bankrunProgram.programId,
-            bank,
-            lendingMarket: market,
-            reserve: closeReserve,
-            obligationFarmUserState,
-            reserveFarmState: farmState,
-          }),
-        },
+        mint,
+        adminTokenAccount: c.adminTokenAccount(),
       }),
     );
 
-  return { bank, authority, obligation, obligationFarmUserState, closeTx };
+  return {
+    bank,
+    authority,
+    obligation,
+    obligationFarmUserState,
+    closeTx,
+    plainCloseTx,
+  };
 };
 
 const expectCloseFails = async (
@@ -201,8 +208,14 @@ describe("k22: Close Kamino bank with its obligation", () => {
 
   for (const c of cases) {
     it(`(admin) closes a ${c.name} bank, its vaults and obligation`, async () => {
-      const { bank, authority, obligation, obligationFarmUserState, closeTx } =
-        await setupBank(c);
+      const {
+        bank,
+        authority,
+        obligation,
+        obligationFarmUserState,
+        closeTx,
+        plainCloseTx,
+      } = await setupBank(c);
       const [userMetadata] = deriveUserMetadata(KLEND_PROGRAM_ID, authority);
 
       const otherReserve = cases.find((o) => o !== c).reserve();
@@ -212,8 +225,12 @@ describe("k22: Close Kamino bank with its obligation", () => {
       );
       await expectCloseFails(
         await closeTx(undefined, c.userTokenAccount()),
+        CONSTRAINT_TOKEN_OWNER,
+      );
+      await expectCloseFails(
+        await plainCloseTx(),
         BANK_CANNOT_CLOSE,
-        "admin_token_account must be owned by the admin",
+        "use lending_pool_close_bank_kamino",
       );
 
       const closed = [

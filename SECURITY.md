@@ -913,8 +913,11 @@ enabling it would be admin error (though harmless).
 The admin can force-close banks, including legacy banks that do not count positions accurately such
 that some users may still have outstanding Balances. It is the admin's responsibility to ensure that
 all legacy Balances are fully closed before the bank is closed, failure to do so creates various
-issues, but is admin error outside the scope of the bounty program. Likewise, the admin must
-withdraw all fees, and failure to do so is equally an admin error.
+issues, but is admin error outside the scope of the bounty program. Closing sweeps the vaults to the
+admin; program fees and premium still owed block it while the liquidity vault holds funds.
+If bad debt leaves the liquidity vault short of the fees owed, collection pays insurance and group
+fees before program fees, so the unpaid program fees are written off at close. This is known and
+accepted.
 
 In practice, the force close feature is used to close banks that were created in error and held only
 test deposits or never held deposits at all. In some instances, the feature is also used on defunct

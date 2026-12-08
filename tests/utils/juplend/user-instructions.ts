@@ -2,13 +2,9 @@ import { BN, Program } from "@coral-xyz/anchor";
 import {
   AccountMeta,
   PublicKey,
-  SystemProgram,
   TransactionInstruction,
 } from "@solana/web3.js";
-import {
-  ASSOCIATED_TOKEN_PROGRAM_ID,
-  TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
+import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 
 import { Marginfi } from "../../../target/types/marginfi";
 import type {
@@ -16,10 +12,7 @@ import type {
   JuplendLiquidityIdl,
   JuplendPoolKeys,
 } from "./types";
-import {
-  JUPLEND_LENDING_PROGRAM_ID,
-  JUPLEND_LIQUIDITY_PROGRAM_ID,
-} from "./juplend-pdas";
+import { JUPLEND_LIQUIDITY_PROGRAM_ID } from "./juplend-pdas";
 
 export type JuplendDepositAccounts = {
   marginfiAccount: PublicKey;
@@ -267,39 +260,47 @@ export const makeJuplendNativeUpdateRateIx = async (
     .instruction();
 };
 
-export type JuplendCloseBankAccountsArgs = {
+export type CloseBankJuplendArgs = {
+  bank: PublicKey;
+  /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
+  forceClose?: boolean;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives the seed and the vaults' contents. */
+  adminTokenAccount: PublicKey;
   pool: JuplendPoolKeys;
   fTokenVault: PublicKey;
   withdrawIntermediaryAta: PublicKey;
   claimAccount: PublicKey;
 };
 
-/** The JupLend tail of `closeBank`'s remaining accounts, in the order `close_bank.rs` expects. */
-export const juplendCloseBankAccounts = (
-  args: JuplendCloseBankAccountsArgs,
-): AccountMeta[] => {
-  const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
-    pubkey,
-    isSigner: false,
-    isWritable,
-  });
+/** `lending_pool_close_bank_juplend`: redeems the seed position, then closes the bank. */
+export const closeBankJuplend = (
+  program: Program<Marginfi>,
+  args: CloseBankJuplendArgs,
+): Promise<TransactionInstruction> => {
   const { pool } = args;
-  return [
-    meta(pool.lending, true),
-    meta(pool.fTokenMint, true),
-    meta(args.fTokenVault, true),
-    meta(args.withdrawIntermediaryAta, true),
-    meta(pool.lendingAdmin, false),
-    meta(pool.tokenReserve, true),
-    meta(pool.supplyPositionOnLiquidity, true),
-    meta(pool.rateModel, false),
-    meta(pool.vault, true),
-    meta(args.claimAccount, true),
-    meta(pool.liquidity, true),
-    meta(JUPLEND_LIQUIDITY_PROGRAM_ID, false),
-    meta(pool.lendingRewardsRateModel, false),
-    meta(JUPLEND_LENDING_PROGRAM_ID, false),
-    meta(ASSOCIATED_TOKEN_PROGRAM_ID, false),
-    meta(SystemProgram.programId, false),
-  ];
+  return program.methods
+    .lendingPoolCloseBankJuplend(args.forceClose ?? null)
+    .accounts({
+      close: {
+        // group, admin, vaults and vault authorities: inferred
+        bank: args.bank,
+        mint: args.mint,
+        adminTokenAccount: args.adminTokenAccount,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+      lending: pool.lending,
+      fTokenMint: pool.fTokenMint,
+      fTokenVault: args.fTokenVault,
+      withdrawIntermediaryAta: args.withdrawIntermediaryAta,
+      lendingAdmin: pool.lendingAdmin,
+      supplyTokenReservesLiquidity: pool.tokenReserve,
+      lendingSupplyPositionOnLiquidity: pool.supplyPositionOnLiquidity,
+      rateModel: pool.rateModel,
+      vault: pool.vault,
+      claimAccount: args.claimAccount,
+      liquidity: pool.liquidity,
+      rewardsRateModel: pool.lendingRewardsRateModel,
+    })
+    .instruction();
 };

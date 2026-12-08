@@ -674,6 +674,8 @@ describe("Bank e2e sunset due to illiquid asset", () => {
         marginfiGroup: throwawayGroup.publicKey,
         bank: banks[1],
         admin: groupAdmin.wallet.publicKey,
+        mint: ecosystem.lstAlphaMint.publicKey,
+        adminTokenAccount: groupAdmin.lstAlphaAccount,
       })
     );
     await processBankrunTransaction(bankrunContext, tx, [groupAdmin.wallet]);

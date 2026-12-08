@@ -754,20 +754,31 @@ pub mod marginfi {
     ///
     /// * **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to
     ///   guarantee this, a user can have a zero-share Balance, this could brick their account.)
-    /// * fee and insurance vault balances are withdrawn (unless you don't care if they are lost
-    ///   **FOREVER**).
-    /// * all three vault token-account balances are zero (or you don't care if anything remaining
-    ///   is lost **FOREVER**), including the liquidity vault
-    /// * all three outstanding-fee fields are zero (or you don't care if anything remaining is lost
-    ///   **FOREVER**)
     ///
-    /// Optional remaining accounts also sweep the vaults to the admin and close them and, for
-    /// Kamino/JupLend banks, unwind the seed position first (see `close_bank.rs`).
-    pub fn lending_pool_close_bank<'info>(
-        ctx: Context<'info, LendingPoolCloseBank<'info>>,
+    /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
+    /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
+    /// banks use their own close instructions; Solend banks can't be closed.
+    pub fn lending_pool_close_bank(
+        ctx: Context<LendingPoolCloseBank>,
         force_close: Option<bool>,
     ) -> MarginfiResult {
         marginfi_group::lending_pool_close_bank(ctx, force_close)
+    }
+
+    /// (admin only) `lending_pool_close_bank` for a Kamino bank, withdrawing its seed position first.
+    pub fn lending_pool_close_bank_kamino(
+        ctx: Context<LendingPoolCloseBankKamino>,
+        force_close: Option<bool>,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_close_bank_kamino(ctx, force_close)
+    }
+
+    /// (admin only) `lending_pool_close_bank` for a JupLend bank, withdrawing its seed position first.
+    pub fn lending_pool_close_bank_juplend(
+        ctx: Context<LendingPoolCloseBankJuplend>,
+        force_close: Option<bool>,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_close_bank_juplend(ctx, force_close)
     }
 
     /// (account authority) Transfer all positions to a new account under a new authority. The old

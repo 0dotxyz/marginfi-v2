@@ -1,6 +1,6 @@
 import { BN } from "@coral-xyz/anchor";
 import { Transaction } from "@solana/web3.js";
-import { createTransferInstruction, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { createTransferInstruction } from "@solana/spl-token";
 import { assert } from "chai";
 import {
   bankrunContext,
@@ -124,11 +124,8 @@ describe("d17: Close Drift bank", () => {
           marginfiGroup: driftGroup.publicKey,
           bank,
           admin: groupAdmin.wallet.publicKey,
-          closeVaults: {
-            tokenProgram: TOKEN_PROGRAM_ID,
-            mint,
-            adminTokenAccount: groupAdmin.usdcAccount,
-          },
+          mint,
+          adminTokenAccount: groupAdmin.usdcAccount,
         })
       ),
       [groupAdmin.wallet]

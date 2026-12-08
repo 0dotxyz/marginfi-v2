@@ -1,7 +1,6 @@
 import {
   AccountMeta,
   PublicKey,
-  SystemProgram,
   TransactionInstruction,
 } from "@solana/web3.js";
 import BN from "bn.js";
@@ -9,7 +8,7 @@ import { Marginfi } from "../../target/types/marginfi";
 import { Program } from "@coral-xyz/anchor";
 import { KaminoConfigCompact } from "./kamino-utils";
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
-import { FARMS_PROGRAM_ID, KLEND_PROGRAM_ID } from "./types";
+import { KLEND_PROGRAM_ID } from "./types";
 import {
   deriveBankWithSeed,
   deriveBaseObligation,
@@ -366,43 +365,60 @@ export const makeKaminoWithdrawIx = async (
   return ix;
 };
 
-export type KaminoCloseBankAccountsArgs = {
-  /** marginfi program id, also the "none" placeholder for the farm accounts */
-  marginfiProgramId: PublicKey;
+export type CloseBankKaminoArgs = {
   bank: PublicKey;
+  /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
+  forceClose?: boolean;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives the seed and the vaults' contents. */
+  adminTokenAccount: PublicKey;
   lendingMarket: PublicKey;
   reserve: PublicKey;
   obligationFarmUserState?: PublicKey | null;
   reserveFarmState?: PublicKey | null;
 };
 
-/** The Kamino tail of `closeBank`'s remaining accounts, in the order `close_bank.rs` expects. */
-export const kaminoCloseBankAccounts = (
-  args: KaminoCloseBankAccountsArgs,
-): AccountMeta[] => {
-  const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
-    pubkey,
-    isSigner: false,
-    isWritable,
-  });
+/** `lending_pool_close_bank_kamino`: withdraws the seed position, then closes the bank. */
+export const closeBankKamino = (
+  program: Program<Marginfi>,
+  args: CloseBankKaminoArgs,
+): Promise<TransactionInstruction> => {
   const [authority] = deriveLiquidityVaultAuthority(
-    args.marginfiProgramId,
+    program.programId,
     args.bank,
   );
-  const none = args.marginfiProgramId;
-  return [
-    meta(deriveBaseObligation(authority, args.lendingMarket)[0], true),
-    meta(args.reserve, true),
-    meta(args.lendingMarket, false),
-    meta(deriveLendingMarketAuthority(KLEND_PROGRAM_ID, args.lendingMarket)[0], false),
-    meta(deriveReserveLiquiditySupply(KLEND_PROGRAM_ID, args.reserve)[0], true),
-    meta(deriveReserveCollateralMint(KLEND_PROGRAM_ID, args.reserve)[0], true),
-    meta(deriveReserveCollateralSupply(KLEND_PROGRAM_ID, args.reserve)[0], true),
-    meta(args.obligationFarmUserState ?? none, !!args.obligationFarmUserState),
-    meta(args.reserveFarmState ?? none, !!args.reserveFarmState),
-    meta(KLEND_PROGRAM_ID, false),
-    meta(FARMS_PROGRAM_ID, false),
-    meta(TOKEN_PROGRAM_ID, false),
-    meta(SystemProgram.programId, false),
-  ];
+  return program.methods
+    .lendingPoolCloseBankKamino(args.forceClose ?? null)
+    .accounts({
+      close: {
+        // group, admin, vaults and vault authorities: inferred
+        bank: args.bank,
+        mint: args.mint,
+        adminTokenAccount: args.adminTokenAccount,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+      obligation: deriveBaseObligation(authority, args.lendingMarket)[0],
+      reserve: args.reserve,
+      lendingMarket: args.lendingMarket,
+      lendingMarketAuthority: deriveLendingMarketAuthority(
+        KLEND_PROGRAM_ID,
+        args.lendingMarket,
+      )[0],
+      reserveLiquiditySupply: deriveReserveLiquiditySupply(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      reserveCollateralMint: deriveReserveCollateralMint(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      reserveSourceCollateral: deriveReserveCollateralSupply(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      obligationFarmUserState: args.obligationFarmUserState ?? null,
+      reserveFarmState: args.reserveFarmState ?? null,
+      collateralTokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction();
 };

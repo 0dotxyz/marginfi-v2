@@ -61,6 +61,7 @@ pub use backfill_staked_bank_validator_vote_account::*;
 pub use clear_circuit_breaker::*;
 pub use clone_bank::*;
 pub use close_bank::*;
+pub use close_bank_venue::*;
 pub use collect_bank_fees::*;
 pub use collect_bank_premium_fees::*;
 pub use config_bank_emode::*;

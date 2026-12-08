@@ -1,8 +1,6 @@
 import { BN } from "@coral-xyz/anchor";
-import {
-  createMintToInstruction,
-  TOKEN_PROGRAM_ID,
-} from "@solana/spl-token";
+import { createMintToInstruction } from "@solana/spl-token";
+import { bnToBigIntSafe } from "../../utils/bn-utils";
 import { ComputeBudgetProgram, Transaction } from "@solana/web3.js";
 import { assert } from "chai";
 import {
@@ -15,7 +13,10 @@ import {
   juplendAccounts,
   oracles,
 } from "../../rootHooks";
-import { getTokenBalance } from "../../utils/genericTests";
+import {
+  assertBankrunTxFailed,
+  getTokenBalance,
+} from "../../utils/genericTests";
 import { closeBank } from "../../utils/group-instructions";
 import { addJuplendBankIx, makeJuplendInitPositionIx } from "../../utils/juplend/group-instructions";
 import {
@@ -25,7 +26,7 @@ import {
 } from "../../utils/juplend/juplend-pdas";
 import { JUPLEND_STATE_KEYS } from "../../utils/juplend/test-state";
 import { defaultJuplendBankConfig } from "../../utils/juplend/types";
-import { juplendCloseBankAccounts } from "../../utils/juplend/user-instructions";
+import { closeBankJuplend } from "../../utils/juplend/user-instructions";
 import { processBankrunTransaction } from "../../utils/tools";
 
 const BANK_SEED = new BN(1401);
@@ -54,7 +55,7 @@ describe("jlr14: Close JupLend bank with its position", () => {
           mint,
           groupAdmin.usdcAccount,
           globalProgramAdmin.wallet.publicKey,
-          BigInt(SEED_DEPOSIT.toString()),
+          bnToBigIntSafe(SEED_DEPOSIT),
         ),
       ),
       [globalProgramAdmin.wallet],
@@ -120,25 +121,41 @@ describe("jlr14: Close JupLend bank with its position", () => {
       getTokenBalance(bankRunProvider, groupAdmin.usdcAccount),
     ]);
 
-    await processBankrunTransaction(
+    // The plain close must refuse JupLend banks: it would strand the seed position.
+    const plain = await processBankrunTransaction(
       bankrunContext,
       new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await closeBank(groupAdmin.mrgnBankrunProgram, {
           marginfiGroup: group,
           bank: addresses.bank,
           admin: groupAdmin.wallet.publicKey,
-          closeVaults: {
-            tokenProgram: TOKEN_PROGRAM_ID,
-            mint,
-            adminTokenAccount: groupAdmin.usdcAccount,
-            venueAccounts: juplendCloseBankAccounts({
-              pool,
-              fTokenVault: addresses.fTokenVault,
-              withdrawIntermediaryAta: addresses.withdrawIntermediaryAta,
-              claimAccount,
-            }),
-          },
+          mint,
+          adminTokenAccount: groupAdmin.usdcAccount,
+        }),
+      ),
+      [groupAdmin.wallet],
+      true,
+    );
+    assert.isTrue(
+      "meta" in plain &&
+        plain.meta.logMessages.some((log) =>
+          log.includes("use lending_pool_close_bank_juplend"),
+        ),
+    );
+    assertBankrunTxFailed(plain, 6078);
+
+    await processBankrunTransaction(
+      bankrunContext,
+      new Transaction().add(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        await closeBankJuplend(groupAdmin.mrgnBankrunProgram, {
+          bank: addresses.bank,
+          mint,
+          adminTokenAccount: groupAdmin.usdcAccount,
+          pool,
+          fTokenVault: addresses.fTokenVault,
+          withdrawIntermediaryAta: addresses.withdrawIntermediaryAta,
+          claimAccount,
         }),
       ),
       [groupAdmin.wallet],

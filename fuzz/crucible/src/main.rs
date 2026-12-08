@@ -425,6 +425,7 @@ const SCOUT_TARGET_PROGRAM_ARTIFACT: &str = "programs/marginfi_program.so";
 
 
 // LendingPoolCloseBank.bank = match self.scout_mint_lending_pool_close_bank_guard_bank(true, 0, fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO) { Some(v) => v, None => return false }
+// LendingPoolCloseBank.admin_token_account = self.signer_token_account
 
 // EditGlobalFeeState.program_fee_rate = marginfi::types::WrappedI80F48::from_i80f48(fixed::types::I80F48::from_num(0.1))
 
@@ -5268,6 +5269,15 @@ impl MarginfiFixture {
                 group: group,
                 bank: bank,
                 admin: admin,
+                mint: self.bank_mint,
+                admin_token_account: self.signer_token_account,
+                liquidity_vault: Pubkey::find_program_address(&[LIQUIDITY_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                liquidity_vault_authority: Pubkey::find_program_address(&[LIQUIDITY_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                insurance_vault: Pubkey::find_program_address(&[INSURANCE_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                insurance_vault_authority: Pubkey::find_program_address(&[INSURANCE_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                fee_vault: Pubkey::find_program_address(&[FEE_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                fee_vault_authority: Pubkey::find_program_address(&[FEE_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                token_program: spl_token::id(),
             })
             .signers(&[&*self.payer])
             .send()
