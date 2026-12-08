@@ -33,29 +33,27 @@ pub fn close_bank_kamino(
     ctx: Context<CloseBankKamino>,
     force_close: Option<bool>,
 ) -> MarginfiResult {
-    let a = &ctx.accounts;
-    let c = &a.close;
-    let bank = c.bank.load()?;
-    check!(
-        bank.config.asset_tag == ASSET_TAG_KAMINO,
-        MarginfiError::WrongAssetTagForKaminoInstructions
-    );
+    let close = &ctx.accounts.close;
+    let authority_bump = {
+        let bank = close.bank.load()?;
+        check!(
+            bank.config.asset_tag == ASSET_TAG_KAMINO,
+            MarginfiError::WrongAssetTagForKaminoInstructions
+        );
+        bank.liquidity_vault_authority_bump
+    };
 
     // Never initialized (bank still `Uninitialized`) or already closed.
-    if *a.obligation.owner == KAMINO_PROGRAM_ID {
-        let bank_key = c.bank.key();
-        let signer: &[&[&[u8]]] = bank_signer!(
-            BankVaultType::Liquidity,
-            bank_key,
-            bank.liquidity_vault_authority_bump
-        );
-        let authority = c.liquidity_vault_authority.to_account_info();
+    if *ctx.accounts.obligation.owner == KAMINO_PROGRAM_ID {
+        let bank_key = close.bank.key();
+        let signer: &[&[&[u8]]] = bank_signer!(BankVaultType::Liquidity, bank_key, authority_bump);
+        let authority = close.liquidity_vault_authority.to_account_info();
 
         refresh_reserves_batch(
             CpiContext::new(KAMINO_PROGRAM_ID, RefreshReservesBatch {}).with_remaining_accounts(
                 vec![
-                    a.reserve.to_account_info(),
-                    a.lending_market.to_account_info(),
+                    ctx.accounts.reserve.to_account_info(),
+                    ctx.accounts.lending_market.to_account_info(),
                 ],
             ),
             true,
@@ -64,11 +62,11 @@ pub fn close_bank_kamino(
             CpiContext::new(
                 KAMINO_PROGRAM_ID,
                 RefreshObligation {
-                    lending_market: a.lending_market.to_account_info(),
-                    obligation: a.obligation.to_account_info(),
+                    lending_market: ctx.accounts.lending_market.to_account_info(),
+                    obligation: ctx.accounts.obligation.to_account_info(),
                 },
             )
-            .with_remaining_accounts(vec![a.reserve.to_account_info()]),
+            .with_remaining_accounts(vec![ctx.accounts.reserve.to_account_info()]),
         )?;
         // Kamino closes the emptied obligation, rent to the authority.
         withdraw_obligation_collateral_and_redeem_reserve_collateral_v2(
@@ -77,38 +75,55 @@ pub fn close_bank_kamino(
                 WithdrawObligationCollateralAndRedeemReserveCollateralV2 {
                     withdraw_accounts: WithdrawObligationCollateralAndRedeemReserveCollateral {
                         owner: authority.clone(),
-                        obligation: a.obligation.to_account_info(),
-                        lending_market: a.lending_market.to_account_info(),
-                        lending_market_authority: a.lending_market_authority.to_account_info(),
-                        withdraw_reserve: a.reserve.to_account_info(),
-                        reserve_liquidity_mint: c.mint.to_account_info(),
-                        reserve_source_collateral: a.reserve_source_collateral.to_account_info(),
-                        reserve_collateral_mint: a.reserve_collateral_mint.to_account_info(),
-                        reserve_liquidity_supply: a.reserve_liquidity_supply.to_account_info(),
-                        user_destination_liquidity: c.liquidity_vault.to_account_info(),
+                        obligation: ctx.accounts.obligation.to_account_info(),
+                        lending_market: ctx.accounts.lending_market.to_account_info(),
+                        lending_market_authority: ctx
+                            .accounts
+                            .lending_market_authority
+                            .to_account_info(),
+                        withdraw_reserve: ctx.accounts.reserve.to_account_info(),
+                        reserve_liquidity_mint: close.mint.to_account_info(),
+                        reserve_source_collateral: ctx
+                            .accounts
+                            .reserve_source_collateral
+                            .to_account_info(),
+                        reserve_collateral_mint: ctx
+                            .accounts
+                            .reserve_collateral_mint
+                            .to_account_info(),
+                        reserve_liquidity_supply: ctx
+                            .accounts
+                            .reserve_liquidity_supply
+                            .to_account_info(),
+                        user_destination_liquidity: close.liquidity_vault.to_account_info(),
                         placeholder_user_destination_collateral: None,
-                        collateral_token_program: a.collateral_token_program.to_account_info(),
-                        liquidity_token_program: c.token_program.to_account_info(),
-                        instruction_sysvar_account: c.instruction_sysvar.to_account_info(),
+                        collateral_token_program: ctx
+                            .accounts
+                            .collateral_token_program
+                            .to_account_info(),
+                        liquidity_token_program: close.token_program.to_account_info(),
+                        instruction_sysvar_account: close.instruction_sysvar.to_account_info(),
                     },
                     withdraw_farms_accounts: DepositFarmsAccounts {
-                        obligation_farm_user_state: a
+                        obligation_farm_user_state: ctx
+                            .accounts
                             .obligation_farm_user_state
                             .as_ref()
                             .map(|acc| acc.to_account_info()),
-                        reserve_farm_state: a
+                        reserve_farm_state: ctx
+                            .accounts
                             .reserve_farm_state
                             .as_ref()
                             .map(|acc| acc.to_account_info()),
                     },
-                    farms_program: a.farms_program.to_account_info(),
+                    farms_program: ctx.accounts.farms_program.to_account_info(),
                 },
                 signer,
             ),
             u64::MAX,
         )?;
         check!(
-            a.obligation.data_is_empty(),
+            ctx.accounts.obligation.data_is_empty(),
             MarginfiError::BankCannotClose,
             "Kamino obligation still open after withdrawing everything"
         );
@@ -119,7 +134,7 @@ pub fn close_bank_kamino(
                 System::id(),
                 Transfer {
                     from: authority.clone(),
-                    to: c.admin.to_account_info(),
+                    to: close.admin.to_account_info(),
                 },
                 signer,
             ),
@@ -127,120 +142,7 @@ pub fn close_bank_kamino(
         )?;
     }
 
-    drop(bank);
-    sweep_and_close(c, force_close)
-}
-
-pub fn close_bank_juplend(
-    ctx: Context<CloseBankJuplend>,
-    force_close: Option<bool>,
-) -> MarginfiResult {
-    let a = &ctx.accounts;
-    let c = &a.close;
-    let bank = c.bank.load()?;
-    check!(
-        bank.config.asset_tag == ASSET_TAG_JUPLEND,
-        MarginfiError::WrongBankAssetTagForJuplendOperation
-    );
-
-    let bank_key = c.bank.key();
-    let signer: &[&[&[u8]]] = bank_signer!(
-        BankVaultType::Liquidity,
-        bank_key,
-        bank.liquidity_vault_authority_bump
-    );
-    let authority = c.liquidity_vault_authority.to_account_info();
-    let token_program = c.token_program.to_account_info();
-    let mint = c.mint.to_account_info();
-    let f_token_vault = a.f_token_vault.to_account_info();
-    let intermediary_ata = a.withdraw_intermediary_ata.to_account_info();
-
-    // Only withdraws use this ATA, so it may not exist yet.
-    create_idempotent(CpiContext::new(
-        anchor_spl::associated_token::ID,
-        Create {
-            payer: c.admin.to_account_info(),
-            associated_token: intermediary_ata.clone(),
-            authority: authority.clone(),
-            mint: mint.clone(),
-            system_program: a.system_program.to_account_info(),
-            token_program: token_program.clone(),
-        },
-    ))?;
-    if accessor::amount(&f_token_vault)? > 0 {
-        update_rate(CpiContext::new(
-            juplend_mocks::ID,
-            UpdateRate {
-                lending: a.lending.to_account_info(),
-                mint: mint.clone(),
-                f_token_mint: a.f_token_mint.to_account_info(),
-                supply_token_reserves_liquidity: a
-                    .supply_token_reserves_liquidity
-                    .to_account_info(),
-                rewards_rate_model: a.rewards_rate_model.to_account_info(),
-            },
-        ))?;
-        // `u64::MAX` redeems the whole fToken balance.
-        juplend_withdraw(
-            CpiContext::new_with_signer(
-                juplend_mocks::ID,
-                JuplendWithdrawCpi {
-                    signer: authority.clone(),
-                    owner_token_account: f_token_vault.clone(),
-                    recipient_token_account: intermediary_ata.clone(),
-                    lending_admin: a.lending_admin.to_account_info(),
-                    lending: a.lending.to_account_info(),
-                    mint: mint.clone(),
-                    f_token_mint: a.f_token_mint.to_account_info(),
-                    supply_token_reserves_liquidity: a
-                        .supply_token_reserves_liquidity
-                        .to_account_info(),
-                    lending_supply_position_on_liquidity: a
-                        .lending_supply_position_on_liquidity
-                        .to_account_info(),
-                    rate_model: a.rate_model.to_account_info(),
-                    vault: a.vault.to_account_info(),
-                    claim_account: Some(a.claim_account.to_account_info()),
-                    liquidity: a.liquidity.to_account_info(),
-                    liquidity_program: a.liquidity_program.to_account_info(),
-                    rewards_rate_model: a.rewards_rate_model.to_account_info(),
-                    token_program: token_program.clone(),
-                    associated_token_program: a.associated_token_program.to_account_info(),
-                    system_program: a.system_program.to_account_info(),
-                },
-                signer,
-            ),
-            u64::MAX,
-        )?;
-    }
-
-    let redeemed = accessor::amount(&intermediary_ata)?;
-    if redeemed > 0 {
-        bank.withdraw_spl_transfer(
-            redeemed,
-            intermediary_ata.clone(),
-            c.liquidity_vault.to_account_info(),
-            authority.clone(),
-            Some(&c.mint),
-            token_program.clone(),
-            signer,
-            &[],
-        )?;
-    }
-    for account in [f_token_vault, intermediary_ata] {
-        close_account(CpiContext::new_with_signer(
-            token_program.key(),
-            CloseAccount {
-                account,
-                destination: c.admin.to_account_info(),
-                authority: authority.clone(),
-            },
-            signer,
-        ))?;
-    }
-
-    drop(bank);
-    sweep_and_close(c, force_close)
+    sweep_and_close(close, force_close)
 }
 
 #[derive(Accounts)]
@@ -299,6 +201,121 @@ pub struct CloseBankKamino<'info> {
     pub collateral_token_program: Program<'info, Token>,
 
     pub system_program: Program<'info, System>,
+}
+
+pub fn close_bank_juplend(
+    ctx: Context<CloseBankJuplend>,
+    force_close: Option<bool>,
+) -> MarginfiResult {
+    let close = &ctx.accounts.close;
+    let authority_bump = {
+        let bank = close.bank.load()?;
+        check!(
+            bank.config.asset_tag == ASSET_TAG_JUPLEND,
+            MarginfiError::WrongBankAssetTagForJuplendOperation
+        );
+        bank.liquidity_vault_authority_bump
+    };
+
+    let bank_key = close.bank.key();
+    let signer: &[&[&[u8]]] = bank_signer!(BankVaultType::Liquidity, bank_key, authority_bump);
+    let authority = close.liquidity_vault_authority.to_account_info();
+    let token_program = close.token_program.to_account_info();
+    let mint = close.mint.to_account_info();
+    let f_token_vault = ctx.accounts.f_token_vault.to_account_info();
+    let intermediary_ata = ctx.accounts.withdraw_intermediary_ata.to_account_info();
+
+    // Only withdraws use this ATA, so it may not exist yet.
+    create_idempotent(CpiContext::new(
+        anchor_spl::associated_token::ID,
+        Create {
+            payer: close.admin.to_account_info(),
+            associated_token: intermediary_ata.clone(),
+            authority: authority.clone(),
+            mint: mint.clone(),
+            system_program: ctx.accounts.system_program.to_account_info(),
+            token_program: token_program.clone(),
+        },
+    ))?;
+    if accessor::amount(&f_token_vault)? > 0 {
+        update_rate(CpiContext::new(
+            juplend_mocks::ID,
+            UpdateRate {
+                lending: ctx.accounts.lending.to_account_info(),
+                mint: mint.clone(),
+                f_token_mint: ctx.accounts.f_token_mint.to_account_info(),
+                supply_token_reserves_liquidity: ctx
+                    .accounts
+                    .supply_token_reserves_liquidity
+                    .to_account_info(),
+                rewards_rate_model: ctx.accounts.rewards_rate_model.to_account_info(),
+            },
+        ))?;
+        // `u64::MAX` redeems the whole fToken balance.
+        juplend_withdraw(
+            CpiContext::new_with_signer(
+                juplend_mocks::ID,
+                JuplendWithdrawCpi {
+                    signer: authority.clone(),
+                    owner_token_account: f_token_vault.clone(),
+                    recipient_token_account: intermediary_ata.clone(),
+                    lending_admin: ctx.accounts.lending_admin.to_account_info(),
+                    lending: ctx.accounts.lending.to_account_info(),
+                    mint: mint.clone(),
+                    f_token_mint: ctx.accounts.f_token_mint.to_account_info(),
+                    supply_token_reserves_liquidity: ctx
+                        .accounts
+                        .supply_token_reserves_liquidity
+                        .to_account_info(),
+                    lending_supply_position_on_liquidity: ctx
+                        .accounts
+                        .lending_supply_position_on_liquidity
+                        .to_account_info(),
+                    rate_model: ctx.accounts.rate_model.to_account_info(),
+                    vault: ctx.accounts.vault.to_account_info(),
+                    claim_account: Some(ctx.accounts.claim_account.to_account_info()),
+                    liquidity: ctx.accounts.liquidity.to_account_info(),
+                    liquidity_program: ctx.accounts.liquidity_program.to_account_info(),
+                    rewards_rate_model: ctx.accounts.rewards_rate_model.to_account_info(),
+                    token_program: token_program.clone(),
+                    associated_token_program: ctx
+                        .accounts
+                        .associated_token_program
+                        .to_account_info(),
+                    system_program: ctx.accounts.system_program.to_account_info(),
+                },
+                signer,
+            ),
+            u64::MAX,
+        )?;
+    }
+
+    let redeemed = accessor::amount(&intermediary_ata)?;
+    if redeemed > 0 {
+        close.bank.load()?.withdraw_spl_transfer(
+            redeemed,
+            intermediary_ata.clone(),
+            close.liquidity_vault.to_account_info(),
+            authority.clone(),
+            Some(&close.mint),
+            token_program.clone(),
+            signer,
+            &[],
+        )?;
+    }
+    for account in [f_token_vault, intermediary_ata] {
+        close_account(CpiContext::new_with_signer(
+            token_program.key(),
+            CloseAccount {
+                account,
+                destination: close.admin.to_account_info(),
+                authority: authority.clone(),
+            },
+            signer,
+        ))?;
+    }
+
+    sweep_and_close(close, force_close)
 }
 
 #[derive(Accounts)]

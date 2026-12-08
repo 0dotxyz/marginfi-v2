@@ -129,7 +129,6 @@ pub(super) fn sweep_and_close(accounts: &CloseBank, force_close: Option<bool>) -
         ))?;
     }
 
-    drop(bank);
     Ok(())
 }
 

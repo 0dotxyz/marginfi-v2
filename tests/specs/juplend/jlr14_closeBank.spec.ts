@@ -22,7 +22,6 @@ import { addJuplendBankIx, makeJuplendInitPositionIx } from "../../utils/juplend
 import {
   deriveJuplendMrgnAddresses,
   deriveJuplendPoolKeys,
-  findJuplendClaimAccountPda,
 } from "../../utils/juplend/juplend-pdas";
 import { JUPLEND_STATE_KEYS } from "../../utils/juplend/test-state";
 import { defaultJuplendBankConfig } from "../../utils/juplend/types";
@@ -43,10 +42,6 @@ describe("jlr14: Close JupLend bank with its position", () => {
       bankMint: mint,
       bankSeed: BANK_SEED,
     });
-    const [claimAccount] = findJuplendClaimAccountPda(
-      addresses.liquidityVaultAuthority,
-      mint,
-    );
 
     await processBankrunTransaction(
       bankrunContext,
@@ -142,7 +137,7 @@ describe("jlr14: Close JupLend bank with its position", () => {
           log.includes("use close_bank_juplend"),
         ),
     );
-    assertBankrunTxFailed(plain, 6078);
+    assertBankrunTxFailed(plain, 6078); // BankCannotClose
 
     await processBankrunTransaction(
       bankrunContext,
@@ -155,12 +150,10 @@ describe("jlr14: Close JupLend bank with its position", () => {
           pool,
           fTokenVault: addresses.fTokenVault,
           withdrawIntermediaryAta: addresses.withdrawIntermediaryAta,
-          claimAccount,
+          claimAccount: addresses.claimAccount,
         }),
       ),
       [groupAdmin.wallet],
-      false,
-      true,
     );
 
     for (const k of [...closed, addresses.withdrawIntermediaryAta]) {

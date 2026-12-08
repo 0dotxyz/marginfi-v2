@@ -262,8 +262,6 @@ export const makeJuplendNativeUpdateRateIx = async (
 
 export type CloseBankJuplendArgs = {
   bank: PublicKey;
-  /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
-  forceClose?: boolean;
   mint: PublicKey;
   /** The admin's token account for the bank's mint; receives the seed and the vaults' contents. */
   adminTokenAccount: PublicKey;
@@ -280,7 +278,7 @@ export const closeBankJuplend = (
 ): Promise<TransactionInstruction> => {
   const { pool } = args;
   return program.methods
-    .closeBankJuplend(args.forceClose ?? null)
+    .closeBankJuplend(null)
     .accounts({
       close: {
         // group, admin, vaults and vault authorities: inferred

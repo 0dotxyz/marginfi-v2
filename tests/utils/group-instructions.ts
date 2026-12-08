@@ -1237,7 +1237,6 @@ export type CloseBankArgs = {
   mint: PublicKey;
   /** The admin's token account for the bank's mint; receives whatever the vaults hold. */
   adminTokenAccount: PublicKey;
-  tokenProgram?: PublicKey;
 };
 
 export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
@@ -1249,7 +1248,7 @@ export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
       // admin: args.admin,
       mint: args.mint,
       adminTokenAccount: args.adminTokenAccount,
-      tokenProgram: args.tokenProgram ?? TOKEN_PROGRAM_ID,
+      tokenProgram: TOKEN_PROGRAM_ID,
     })
     .instruction();
   return ix;
