@@ -295,6 +295,8 @@ pub enum MarginfiError {
     InvalidGovernanceBankOperationalState, // 6144
     #[msg("Receivership cannot seize zero-weight collateral that did not back health at start")]
     ZeroWeightCollateralNotSeizable, // 6145
+    #[msg("Calculated interest rate exceeds the maximum APR")]
+    InterestRateTooHigh, // 6146
 
     // ************** BEGIN KAMINO ERRORS (starting at 6200)
     #[msg("Wrong asset tag for standard instructions, expected DEFAULT, SOL, or STAKED asset tag")]
@@ -463,9 +465,7 @@ pub enum MarginfiError {
     CircuitBreakerAdminOnly, // 6601
     #[msg("Invalid circuit breaker config")]
     CircuitBreakerInvalidConfig, // 6602
-    #[msg(
-        "Circuit breaker cannot be enabled until the oracle price cache is warm (call pulse first)"
-    )]
+    #[msg("Deprecated: enabling the circuit breaker no longer needs a cached price")]
     CircuitBreakerRequiresWarmCache, // 6603
     #[msg("Oracle price deviates too far from the circuit breaker reference; action rejected")]
     CircuitBreakerPriceJump, // 6604
@@ -717,6 +717,7 @@ impl From<u32> for MarginfiError {
             6143 => MarginfiError::InvalidFastBankOperationalState,
             6144 => MarginfiError::InvalidGovernanceBankOperationalState,
             6145 => MarginfiError::ZeroWeightCollateralNotSeizable,
+            6146 => MarginfiError::InterestRateTooHigh,
 
             // Kamino-specific errors (starting at 6200)
             6200 => MarginfiError::WrongAssetTagForStandardInstructions,
