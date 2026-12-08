@@ -562,7 +562,8 @@ pub mod marginfi {
 
     /// (permissionless keeper) End Order execution
     /// * Closes the Order (keeper keeps the rent)
-    /// * Closes the borrow position involved in the Order, the lending position remains open
+    /// * Closes the borrow position involved in the Order; the lending balance slot remains open.
+    ///   If its assets are emptied, its tag is cleared and other Orders sharing it are orphaned.
     /// * User health must be "unchanged" (within Order requirements i.e. minus slippage). Keeper
     ///   may keep any slippage in excess of what was needed to complete the Order as profit.
     /// * `StartExecuteOrder` must appear earlier in the tx
@@ -928,12 +929,21 @@ pub mod marginfi {
         marginfi_group::initialize_staked_settings(ctx, settings)
     }
 
-    /// (slow governance_admin only) Edit the staked collateral settings for the group.
+    /// (slow governance_admin only) Edit the staked collateral settings for the group, other than
+    /// the circuit breaker (see `edit_staked_settings_fast`).
     pub fn edit_staked_settings(
         ctx: Context<EditStakedSettings>,
         settings: StakedSettingsEditConfig,
     ) -> MarginfiResult {
         marginfi_group::edit_staked_settings(ctx, settings)
+    }
+
+    /// (admin only) Edit the circuit breaker settings that staked collateral banks inherit.
+    pub fn edit_staked_settings_fast(
+        ctx: Context<EditStakedSettingsFast>,
+        settings: StakedSettingsEditConfigFast,
+    ) -> MarginfiResult {
+        marginfi_group::edit_staked_settings_fast(ctx, settings)
     }
 
     /// (permissionless) Propagate updated staked settings to a staked collateral bank.
@@ -1114,6 +1124,10 @@ pub mod marginfi {
     /// (user) Deposit into a Kamino pool through a marginfi account
     /// * amount - in the liquidity token (e.g. if there is a Kamino USDC bank, pass the amount of
     ///   USDC desired), in native decimals.
+    /// * refresh_reserve - defaults to false. When true, refresh the reserve and then the
+    ///   obligation before calculating amounts. The reserve refresh skips oracle price updates;
+    ///   callers may need a separate Kamino price refresh. When false, callers must supply the
+    ///   necessary reserve and obligation refreshes before this instruction.
     pub fn kamino_deposit<'info>(
         ctx: Context<'info, KaminoDeposit<'info>>,
         amount: u64,
@@ -1129,7 +1143,10 @@ pub mod marginfi {
     ///   `remaining_accounts`
     /// * flags - optional bitflags:
     ///   - bit 0 (`0x01`): withdraw all
-    ///   - bit 1 (`0x02`): refresh reserve via batch refresh
+    ///   - bit 1 (`0x02`): refresh the reserve and then the obligation before calculating amounts
+    ///     (the reserve refresh skips oracle price updates)
+    ///   With bit 1 unset, callers must supply the necessary reserve and obligation refreshes.
+    ///   A separate Kamino price refresh may still be needed when bit 1 is set.
     pub fn kamino_withdraw<'info>(
         ctx: Context<'info, KaminoWithdraw<'info>>,
         amount: u64,
@@ -1322,10 +1339,10 @@ pub mod marginfi {
 use solana_security_txt::security_txt;
 #[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
-    name: "marginfi v2",
-    project_url: "https://app.marginfi.com/",
-    contacts: "email:security@mrgn.group",
-    policy: "https://github.com/mrgnlabs/marginfi-v2/blob/main/SECURITY.md",
+    name: "Project 0",
+    project_url: "https://app.0.xyz",
+    contacts: "email:hello@0.xyz",
+    policy: "https://github.com/0dotxyz/marginfi-v2/blob/main/SECURITY.md",
     preferred_languages: "en",
-    source_code: "https://github.com/mrgnlabs/marginfi-v2"
+    source_code: "https://github.com/0dotxyz/marginfi-v2"
 }

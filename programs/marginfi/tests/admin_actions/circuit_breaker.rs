@@ -4,13 +4,59 @@ use fixtures::bank::BankFixture;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::test::{PYTH_PYUSD_FEED, PYTH_SOL_FEED, PYTH_USDC_FEED};
 use fixtures::{assert_custom_error, prelude::*};
+use marginfi::instructions::marginfi_group::StakedSettingsEditConfigFast;
 use marginfi::prelude::*;
+use marginfi_type_crate::constants::CIRCUIT_BREAKER_ENABLED;
 use marginfi_type_crate::types::{BankConfigOpt, BankOperationalState};
-use solana_program_test::{BanksClientError, *};
+use solana_program_test::*;
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signer};
 use solana_sdk::transaction::Transaction;
 use test_case::test_case;
+
+/// Enables the circuit breaker on `bank`, pulses once to seed its reference, then trips it into an
+/// active halt by pulsing a large oracle spike, driving the halt entirely through real instructions.
+/// Afterward `feed` is restored to `base_native` and every standard feed is refreshed to the
+/// post-trip clock, so callers can exercise a halted but otherwise healthy bank.
+async fn enable_cb_and_trip_halt(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    feed: Pubkey,
+    base_native: i64,
+) -> anyhow::Result<()> {
+    let warm_time: i64 = 100;
+    let warm_slot: u64 = 1_000;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, warm_time)
+        .await;
+    test_f.set_clock(warm_slot, warm_time).await;
+    bank.update_config(standard_cb_config(), None).await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // A single +100% spike trips a halt on the first breaching pulse.
+    let trip_time = warm_time + 1;
+    test_f.set_clock(warm_slot + 10, trip_time).await;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native.saturating_mul(2), 0, trip_time)
+        .await;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // Restore the feed so callers don't trip the inline price gate, and refresh the standard
+    // feeds so post-trip borrows/withdraws see fresh oracles.
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, trip_time)
+        .await;
+    for refreshed in [PYTH_SOL_FEED, PYTH_USDC_FEED, PYTH_PYUSD_FEED] {
+        test_f.set_pyth_oracle_timestamp(refreshed, trip_time).await;
+    }
+    Ok(())
+}
 
 async fn enable_cb_and_trip_tier3_storm(
     test_f: &TestFixture,
@@ -25,12 +71,12 @@ async fn enable_cb_and_trip_tier3_storm(
         .set_pyth_oracle_price_native(feed, base_native, 0, clock_time)
         .await;
     test_f.set_clock(clock_slot, clock_time).await;
+    bank.update_config(standard_cb_config(), None).await?;
     test_f
         .marginfi_group
         .try_pulse_bank_price_cache(bank)
         .await?;
 
-    bank.update_config(standard_cb_config(), None).await?;
     if let Some(operational_state) = pre_break_state {
         bank.update_config(
             BankConfigOpt {
@@ -95,7 +141,7 @@ async fn cb_halt_blocks_borrow_on_halted_bank() -> anyhow::Result<()> {
     let borrower_sol_acc = test_f.sol_mint.create_empty_token_account().await;
 
     // Trip the SOL bank (the bank being borrowed from) into a real halt.
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
 
     let result = borrower
         .try_bank_borrow(borrower_sol_acc.key, sol_bank, 1)
@@ -133,7 +179,7 @@ async fn cb_halt_blocks_risk_withdraw_on_halted_bank() -> anyhow::Result<()> {
         .try_bank_borrow(borrower_sol_acc.key, sol_bank, 1)
         .await?;
 
-    arm_and_trip_circuit_breaker(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
 
     let result = borrower
         .try_bank_withdraw(borrower_usdc_acc.key, usdc_bank, 100, None)
@@ -158,7 +204,7 @@ async fn cb_halt_allows_riskless_withdraw_on_halted_bank() -> anyhow::Result<()>
         .try_bank_deposit(token_acc.key, usdc_bank, 500, None)
         .await?;
 
-    arm_and_trip_circuit_breaker(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
 
     depositor
         .try_bank_withdraw(token_acc.key, usdc_bank, 100, None)
@@ -195,7 +241,7 @@ async fn cb_halt_allows_repay_on_halted_bank() -> anyhow::Result<()> {
         .try_bank_borrow(borrower_sol_acc.key, sol_bank, 1)
         .await?;
 
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
 
     // Repay must succeed under halt.
     borrower
@@ -231,7 +277,7 @@ async fn cb_halt_allows_deposit_only_with_existing_balance() -> anyhow::Result<(
         .create_token_account_and_mint_to(1_000)
         .await;
 
-    arm_and_trip_circuit_breaker(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, usdc_bank, PYTH_USDC_FEED, 1_000_000).await?;
 
     existing
         .try_bank_deposit(existing_acc.key, usdc_bank, 500, None)
@@ -291,7 +337,7 @@ async fn cb_halt_on_other_balance_blocks_non_admin_direct_liquidation(
     }
 
     // Trip a real halt on the unrelated PyUSD leg.
-    arm_and_trip_circuit_breaker(&test_f, pyusd_bank, PYTH_PYUSD_FEED, 1_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, pyusd_bank, PYTH_PYUSD_FEED, 1_000_000).await?;
 
     // Make the account unhealthy through the SOL debt leg.
     test_f
@@ -367,7 +413,7 @@ async fn clear_circuit_breaker_restores_borrow_and_withdraw() -> anyhow::Result<
         .await?;
     let borrower_sol_acc = test_f.sol_mint.create_empty_token_account().await;
 
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
 
     // Pre-clear: borrow blocked.
     let pre_clear = borrower
@@ -452,19 +498,13 @@ async fn pyth_spike_trips_tier1_then_escalates_to_tier2_then_admin_clears() -> a
     let base_native: i64 = 10_000_000_000; // $10.00 * 1e9
     let spike_native: i64 = 10_990_000_000; // $10.99 * 1e9 (~9.9% spike)
 
-    // ---- Setup: warm the cache, then enable CB. Configure-bank's CB-enable path requires
-    // `last_oracle_price > 0` and seeds `cb_reference_price` from it.
+    // ---- Setup: enable CB, then pulse once to seed `cb_reference_price`.
     let mut clock_time: i64 = 100;
     let mut clock_slot: u64 = 1_000;
     test_f
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, base_native, 0, clock_time)
         .await;
     test_f.set_clock(clock_slot, clock_time).await;
-    test_f
-        .marginfi_group
-        .try_pulse_bank_price_cache(sol_bank)
-        .await?;
-
     sol_bank
         .update_config(
             BankConfigOpt {
@@ -477,6 +517,10 @@ async fn pyth_spike_trips_tier1_then_escalates_to_tier2_then_admin_clears() -> a
             },
             None,
         )
+        .await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(sol_bank)
         .await?;
 
     // ---- Stage 1: bank operational → borrow succeeds.
@@ -611,79 +655,105 @@ async fn pyth_spike_trips_tier1_then_escalates_to_tier2_then_admin_clears() -> a
     Ok(())
 }
 
-/// Enabling CB on a bank that was never pulsed must fail with `CircuitBreakerRequiresWarmCache`.
-/// The seed-from-cache path needs a populated `last_oracle_price` to anchor the EMA reference.
+/// Enabling CB needs no cached price. It clears the references, and the next pulse seeds them
+/// from the live oracle. A re-enable drops the reference left over from before the disable.
 #[tokio::test]
-async fn cb_enable_fails_on_cold_cache() -> anyhow::Result<()> {
+async fn cb_enable_clears_references_and_next_pulse_seeds() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
 
-    // Note: no pulse_bank_price_cache call. `last_oracle_price` is zero on a fresh bank.
-    let result = sol_bank
-        .update_config(
-            BankConfigOpt {
-                circuit_breaker_enabled: Some(true),
-                cb_deviation_bps_tiers: Some([500, 1000, 2500]),
-                cb_tier_durations_seconds: Some([600, 3600, 14400]),
-                cb_escalation_window_mult: Some(2),
-                cb_ema_alpha_bps: Some(1000),
-                ..Default::default()
-            },
-            None,
-        )
-        .await;
-    // `update_config` wraps the BanksClientError in anyhow::Error — downcast to access the
-    // custom-error matcher.
-    let err = result.unwrap_err().downcast::<BanksClientError>().unwrap();
-    assert_custom_error!(err, MarginfiError::CircuitBreakerRequiresWarmCache);
-    Ok(())
-}
+    let mut clock_time: i64 = 100;
+    let mut clock_slot: u64 = 1_000;
+    test_f.set_clock(clock_slot, clock_time).await;
 
-/// Enabling CB when the cached price is older than `CB_ENABLE_MAX_PRICE_AGE_SECONDS` must fail —
-/// otherwise an attacker who pulses with a manipulated price minutes before admin's enable tx
-/// could lock the EMA on a bad value. The freshness window forces admin to bundle (or near-bundle)
-/// a pulse with the enable.
-#[tokio::test]
-async fn cb_enable_fails_on_stale_cache() -> anyhow::Result<()> {
-    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let never_pulsed = sol_bank.load().await;
+    assert_eq!(
+        I80F48::from(never_pulsed.cache.last_oracle_price),
+        I80F48::ZERO
+    );
+    sol_bank.update_config(standard_cb_config(), None).await?;
+    let enabled = sol_bank.load().await;
+    assert_eq!(
+        enabled.flags & CIRCUIT_BREAKER_ENABLED,
+        CIRCUIT_BREAKER_ENABLED
+    );
+    assert_eq!(I80F48::from(enabled.cb_reference_price), I80F48::ZERO);
+    assert_eq!(
+        I80F48::from(enabled.cb_window_reference_price),
+        I80F48::ZERO
+    );
+    assert_eq!(enabled.cb_window_started_at, 0);
 
-    // Warm the cache with a pulse, then advance the clock past the freshness window.
-    let initial_clock_time: i64 = 100;
-    let initial_clock_slot: u64 = 1_000;
     test_f
-        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 10_000_000_000, 0, initial_clock_time)
-        .await;
-    test_f
-        .set_clock(initial_clock_slot, initial_clock_time)
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 10_000_000_000, 0, clock_time)
         .await;
     test_f
         .marginfi_group
         .try_pulse_bank_price_cache(sol_bank)
         .await?;
+    let seeded = sol_bank.load().await;
+    assert_eq!(
+        I80F48::from(seeded.cb_reference_price),
+        I80F48::from_num(10)
+    );
+    assert_eq!(
+        I80F48::from(seeded.cb_window_reference_price),
+        I80F48::from_num(10)
+    );
+    assert_eq!(seeded.cb_window_started_at, clock_time);
 
-    // Bump the clock 60s into the future (well past CB_ENABLE_MAX_PRICE_AGE_SECONDS = 30).
-    test_f
-        .set_clock(initial_clock_slot + 1_000, initial_clock_time + 60)
-        .await;
-
-    let result = sol_bank
+    sol_bank
         .update_config(
             BankConfigOpt {
-                circuit_breaker_enabled: Some(true),
-                cb_deviation_bps_tiers: Some([500, 1000, 2500]),
-                cb_tier_durations_seconds: Some([600, 3600, 14400]),
-                cb_escalation_window_mult: Some(2),
-                cb_ema_alpha_bps: Some(1000),
+                circuit_breaker_enabled: Some(false),
                 ..Default::default()
             },
             None,
         )
+        .await?;
+    let disabled = sol_bank.load().await;
+    assert_eq!(
+        I80F48::from(disabled.cb_reference_price),
+        I80F48::from_num(10)
+    );
+
+    // Re-enable an hour after the last cached price, then pulse at double the old reference.
+    clock_time += 3_600;
+    clock_slot += 9_000;
+    // Warp for a fresh blockhash: the enable and pulse below repeat earlier transactions.
+    test_f
+        .context
+        .borrow_mut()
+        .warp_to_slot(clock_slot)
+        .unwrap();
+    test_f.set_clock(clock_slot, clock_time).await;
+    sol_bank.update_config(standard_cb_config(), None).await?;
+    let reenabled = sol_bank.load().await;
+    assert_eq!(I80F48::from(reenabled.cb_reference_price), I80F48::ZERO);
+    assert_eq!(
+        I80F48::from(reenabled.cb_window_reference_price),
+        I80F48::ZERO
+    );
+    assert_eq!(reenabled.cb_window_started_at, 0);
+
+    test_f
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 20_000_000_000, 0, clock_time)
         .await;
-    // `update_config` wraps the BanksClientError in anyhow::Error — downcast to access the
-    // custom-error matcher.
-    let err = result.unwrap_err().downcast::<BanksClientError>().unwrap();
-    assert_custom_error!(err, MarginfiError::CircuitBreakerRequiresWarmCache);
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(sol_bank)
+        .await?;
+    let reseeded = sol_bank.load().await;
+    assert_eq!(
+        I80F48::from(reseeded.cb_reference_price),
+        I80F48::from_num(20)
+    );
+    assert_eq!(
+        I80F48::from(reseeded.cb_window_reference_price),
+        I80F48::from_num(20)
+    );
+    assert_eq!(reseeded.cb_window_started_at, clock_time);
+    assert_eq!(reseeded.cb_tier, 0);
     Ok(())
 }
 
@@ -722,7 +792,7 @@ async fn cb_halt_freezes_interest_accrual() -> anyhow::Result<()> {
 
     // Halt (tier 3: span [101, 14_501]), then consume the pre-halt accrual tail with a deposit
     // (halt-safe for an existing balance, and calls accrue_interest) shortly into the halt.
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
     test_f.set_clock(1_200, 200).await;
     let tail_lp_sol = test_f.sol_mint.create_token_account_and_mint_to(10).await;
     lp.try_bank_deposit(tail_lp_sol.key, sol_bank, 1, None)
@@ -784,7 +854,7 @@ async fn cb_disable_mid_halt_consumes_interest_freeze() -> anyhow::Result<()> {
 
     // Halt SOL (tier 3: span [101, 14_501]), then consume the pre-halt accrual tail with a
     // deposit shortly into the halt so only frozen time remains ahead.
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
     test_f.set_clock(1_200, 200).await;
     let tail_lp_sol = test_f.sol_mint.create_token_account_and_mint_to(10).await;
     lp.try_bank_deposit(tail_lp_sol.key, sol_bank, 1, None)
@@ -883,7 +953,7 @@ async fn cb_observes_price_through_operational_path() -> anyhow::Result<()> {
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
 
-    // Warm the cache and enable CB on SOL with a tight tier 1 threshold.
+    // Enable CB on SOL with a tight tier 1 threshold, then pulse once to seed its reference.
     let mut clock_time: i64 = 100;
     let mut clock_slot: u64 = 1_000;
     let base_native: i64 = 10_000_000_000; // $10
@@ -891,10 +961,6 @@ async fn cb_observes_price_through_operational_path() -> anyhow::Result<()> {
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, base_native, 0, clock_time)
         .await;
     test_f.set_clock(clock_slot, clock_time).await;
-    test_f
-        .marginfi_group
-        .try_pulse_bank_price_cache(sol_bank)
-        .await?;
     sol_bank
         .update_config(
             BankConfigOpt {
@@ -907,6 +973,10 @@ async fn cb_observes_price_through_operational_path() -> anyhow::Result<()> {
             },
             None,
         )
+        .await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(sol_bank)
         .await?;
 
     // Set up a borrower so withdraw paths fetch a live price.
@@ -959,7 +1029,7 @@ async fn clear_circuit_breaker_accepts_either_authority() -> anyhow::Result<()> 
     // Halt, then clear with admin (not risk_admin). In this fixture both are payer, so we
     // exercise the admin branch by passing payer to both calls — the semantic is that the path
     // accepts an authority that equals admin OR risk_admin, not strictly risk_admin.
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, 10_000_000_000).await?;
     let admin = test_f.payer().clone();
     let clear_ix = sol_bank.make_clear_circuit_breaker_ix(admin, false).await;
     {
@@ -1010,7 +1080,7 @@ async fn paused_pulse_escalates_cb_and_banks_frozen_span() -> anyhow::Result<()>
         .await?;
 
     // Trip a real tier-3 halt on the SOL bank: records [101, 14501], last_update = 101.
-    arm_and_trip_circuit_breaker(&test_f, sol_bank, PYTH_SOL_FEED, base_native).await?;
+    enable_cb_and_trip_halt(&test_f, sol_bank, PYTH_SOL_FEED, base_native).await?;
     let tripped = sol_bank.load().await;
     assert_eq!(tripped.cb_tier, 3);
     assert_eq!(tripped.cb_halt_started_at, 101);
@@ -1611,5 +1681,43 @@ async fn cb_gate_withdraw_keeps_cu_headroom_at_max_balances() -> anyhow::Result<
         units_with_cb <= max_allowed_units,
         "{units_with_cb} CU leaves < {MIN_CU_HEADROOM_PERCENT}% headroom under {TX_COMPUTE_UNIT_LIMIT}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn staked_cb_settings_require_fast_admin() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let slow_admin = Keypair::new();
+    test_f
+        .marginfi_group
+        .try_set_governance_admin(&slow_admin)
+        .await?;
+
+    let settings = || StakedSettingsEditConfigFast {
+        circuit_breaker_enabled: Some(true),
+        cb_deviation_bps_tiers: Some([600, 1050, 1800]),
+        cb_tier_durations_seconds: Some([600, 1800, 7200]),
+        cb_escalation_window_mult: Some(2),
+        cb_ema_alpha_bps: Some(2000),
+        ..Default::default()
+    };
+
+    let slow_result = test_f
+        .marginfi_group
+        .try_edit_staked_settings_fast_with_signer(&slow_admin, settings())
+        .await;
+    assert_custom_error!(slow_result.unwrap_err(), MarginfiError::Unauthorized);
+
+    test_f
+        .marginfi_group
+        .try_edit_staked_settings_fast(settings())
+        .await?;
+
+    let staked = test_f.marginfi_group.load_staked_settings().await;
+    assert_eq!(staked.flags, CIRCUIT_BREAKER_ENABLED);
+    assert_eq!(staked.cb_deviation_bps_tiers, [600, 1050, 1800]);
+    assert_eq!(staked.cb_tier_durations_seconds, [600, 1800, 7200]);
+    assert_eq!(staked.cb_escalation_window_mult, 2);
+    assert_eq!(staked.cb_ema_alpha_bps, 2000);
     Ok(())
 }
