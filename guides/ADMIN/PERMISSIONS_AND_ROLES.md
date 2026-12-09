@@ -278,7 +278,12 @@ Some instructions can be called by anyone:
 
 The fast group admin can freeze any individual user account. When frozen:
 - The account's authority is blocked from all operations.
-- Only the slow `governance_admin` can operate on the account (e.g. to withdraw or rebalance).
+- Only the slow `governance_admin` can operate on the account (e.g. to withdraw or repay).
+- Rebalance orders are paused: keepers cannot execute them, and no one (including
+  `governance_admin`) can update or close them by authority, or withdraw the rebalance fee pool,
+  until the account is unfrozen. Permissionless paths still work: anyone may top up the fee pool,
+  keepers may settle escrowed tips from earlier moves, and a keeper may close an order that no
+  longer holds a position.
 - The account remains frozen until explicitly unfrozen by `governance_admin`; the fast `admin`
   cannot clear the state.
 
