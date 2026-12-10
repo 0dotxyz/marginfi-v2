@@ -830,13 +830,13 @@ pub mod marginfi {
     }
 
     /// (admin only) Enable LST unwinds into a SOL bank.
-    pub fn lending_pool_init_bank_unwind(
-        ctx: Context<LendingPoolInitBankUnwind>,
+    pub fn init_bank_unwind(
+        ctx: Context<InitBankUnwind>,
         fee_multiplier_bps: u32,
         max_pending_unwind_bps: u32,
         min_unwind_lamports: u64,
     ) -> MarginfiResult {
-        marginfi_group::lending_pool_init_bank_unwind(
+        marginfi_group::init_bank_unwind(
             ctx,
             fee_multiplier_bps,
             max_pending_unwind_bps,
@@ -845,13 +845,13 @@ pub mod marginfi {
     }
 
     /// (admin only) Update a SOL bank's unwind settings.
-    pub fn lending_pool_configure_bank_unwind(
-        ctx: Context<LendingPoolConfigureBankUnwind>,
+    pub fn configure_bank_unwind(
+        ctx: Context<ConfigureBankUnwind>,
         fee_multiplier_bps: u32,
         max_pending_unwind_bps: u32,
         min_unwind_lamports: u64,
     ) -> MarginfiResult {
-        marginfi_group::lending_pool_configure_bank_unwind(
+        marginfi_group::configure_bank_unwind(
             ctx,
             fee_multiplier_bps,
             max_pending_unwind_bps,
@@ -862,17 +862,17 @@ pub mod marginfi {
     /// (account authority only) Repay all SOL debt with LST collateral redeemed through the
     /// SPL Stake Pool; the SOL reaches the bank at settlement. The unwind fee goes to the
     /// protocol. Remaining accounts: the usual banks and oracles for the health check.
-    pub fn lending_account_unwind_lst<'info>(
-        ctx: Context<'info, LendingAccountUnwindLst<'info>>,
+    pub fn unwind_lst<'info>(
+        ctx: Context<'info, UnwindLst<'info>>,
         max_lst_in: u64,
     ) -> MarginfiResult {
-        marginfi_account::lending_account_unwind_lst(ctx, max_lst_in)
+        marginfi_account::unwind_lst(ctx, max_lst_in)
     }
 
     /// (permissionless) Move a settled unwind's SOL into the SOL bank's liquidity vault. The stake
     /// rewards above principal go to SOL depositors.
-    pub fn lending_pool_settle_unwind(ctx: Context<LendingPoolSettleUnwind>) -> MarginfiResult {
-        marginfi_account::lending_pool_settle_unwind(ctx)
+    pub fn settle_unwind(ctx: Context<SettleUnwind>) -> MarginfiResult {
+        marginfi_account::settle_unwind(ctx)
     }
 
     /// (Permissionless) Refresh the cached oracle price for a bank.
@@ -975,12 +975,21 @@ pub mod marginfi {
         marginfi_group::initialize_staked_settings(ctx, settings)
     }
 
-    /// (slow governance_admin only) Edit the staked collateral settings for the group.
+    /// (slow governance_admin only) Edit the staked collateral settings for the group, other than
+    /// the circuit breaker (see `edit_staked_settings_fast`).
     pub fn edit_staked_settings(
         ctx: Context<EditStakedSettings>,
         settings: StakedSettingsEditConfig,
     ) -> MarginfiResult {
         marginfi_group::edit_staked_settings(ctx, settings)
+    }
+
+    /// (admin only) Edit the circuit breaker settings that staked collateral banks inherit.
+    pub fn edit_staked_settings_fast(
+        ctx: Context<EditStakedSettingsFast>,
+        settings: StakedSettingsEditConfigFast,
+    ) -> MarginfiResult {
+        marginfi_group::edit_staked_settings_fast(ctx, settings)
     }
 
     /// (permissionless) Propagate updated staked settings to a staked collateral bank.
@@ -1376,10 +1385,10 @@ pub mod marginfi {
 use solana_security_txt::security_txt;
 #[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
-    name: "marginfi v2",
-    project_url: "https://app.marginfi.com/",
-    contacts: "email:security@mrgn.group",
-    policy: "https://github.com/mrgnlabs/marginfi-v2/blob/main/SECURITY.md",
+    name: "Project 0",
+    project_url: "https://app.0.xyz",
+    contacts: "email:hello@0.xyz",
+    policy: "https://github.com/0dotxyz/marginfi-v2/blob/main/SECURITY.md",
     preferred_languages: "en",
-    source_code: "https://github.com/mrgnlabs/marginfi-v2"
+    source_code: "https://github.com/0dotxyz/marginfi-v2"
 }

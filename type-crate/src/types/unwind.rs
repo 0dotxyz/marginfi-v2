@@ -4,6 +4,7 @@ use {
     bytemuck::{Pod, Zeroable},
 };
 
+use super::WrappedI80F48;
 use crate::{assert_struct_align, assert_struct_size, constants::discriminators};
 
 #[cfg(feature = "anchor")]
@@ -56,7 +57,10 @@ pub struct UnwindRecord {
     pub stake_rent_prefund_lamports: u64,
     pub bump: u8,
     pub _pad0: [u8; 7],
-    pub _reserved0: [u64; 4],
+    /// The borrow premium included in `principal_lamports`, booked as collected premium on the SOL
+    /// bank only at settlement, when its lamports reach the vault.
+    pub premium: WrappedI80F48,
+    pub _reserved0: [u64; 2],
 }
 
 impl UnwindRecord {

@@ -10,14 +10,14 @@ use fixtures::{
     assert_custom_error, bank::BankFixture, marginfi_account::MarginfiAccountFixture, prelude::*,
 };
 use marginfi::{
-    events::{LendingAccountUnwindLstEvent, LendingPoolSettleUnwindEvent},
+    events::{SettleUnwindEvent, UnwindLstEvent},
     prelude::MarginfiError,
 };
 use marginfi_type_crate::{
-    constants::{UNWIND_CONFIG_SEED, UNWIND_RECORD_SEED},
+    constants::{PREMIUM_ACTIVE, UNWIND_CONFIG_SEED, UNWIND_RECORD_SEED},
     types::{
-        Bank, BankConfigOpt, BankOperationalState, BankVaultType, OracleSetup, UnwindConfig,
-        UnwindRecord,
+        Bank, BankConfigOpt, BankOperationalState, BankVaultType, MarginfiAccount, OracleSetup,
+        UnwindConfig, UnwindRecord,
     },
 };
 use pretty_assertions::assert_eq;
@@ -143,7 +143,7 @@ fn config_ix(
     let (group, unwind_config) = (test_f.marginfi_group.key, config_pda(sol_bank));
     let (accounts, data) = if init {
         (
-            marginfi::accounts::LendingPoolInitBankUnwind {
+            marginfi::accounts::InitBankUnwind {
                 group,
                 admin,
                 sol_bank,
@@ -152,7 +152,7 @@ fn config_ix(
                 instruction_sysvar: sysvar::instructions::ID,
             }
             .to_account_metas(Some(true)),
-            marginfi::instruction::LendingPoolInitBankUnwind {
+            marginfi::instruction::InitBankUnwind {
                 fee_multiplier_bps,
                 max_pending_unwind_bps,
                 min_unwind_lamports,
@@ -161,7 +161,7 @@ fn config_ix(
         )
     } else {
         (
-            marginfi::accounts::LendingPoolConfigureBankUnwind {
+            marginfi::accounts::ConfigureBankUnwind {
                 group,
                 admin,
                 sol_bank,
@@ -169,7 +169,7 @@ fn config_ix(
                 instruction_sysvar: sysvar::instructions::ID,
             }
             .to_account_metas(Some(true)),
-            marginfi::instruction::LendingPoolConfigureBankUnwind {
+            marginfi::instruction::ConfigureBankUnwind {
                 fee_multiplier_bps,
                 max_pending_unwind_bps,
                 min_unwind_lamports,
@@ -187,7 +187,7 @@ fn config_ix(
 fn unwind_ix(s: &Setup, stake_account: Pubkey, max_lst_in: u64) -> Instruction {
     let payer = s.test_f.payer();
     let lst = s.lst_bank();
-    let mut accounts = marginfi::accounts::LendingAccountUnwindLst {
+    let mut accounts = marginfi::accounts::UnwindLst {
         group: s.test_f.marginfi_group.key,
         marginfi_account: s.user.key,
         authority: payer,
@@ -220,14 +220,14 @@ fn unwind_ix(s: &Setup, stake_account: Pubkey, max_lst_in: u64) -> Instruction {
     Instruction {
         program_id: marginfi::ID,
         accounts,
-        data: marginfi::instruction::LendingAccountUnwindLst { max_lst_in }.data(),
+        data: marginfi::instruction::UnwindLst { max_lst_in }.data(),
     }
 }
 
 fn settle_ix(s: &Setup, stake_account: Pubkey, rent_recipient: Pubkey) -> Instruction {
     Instruction {
         program_id: marginfi::ID,
-        accounts: marginfi::accounts::LendingPoolSettleUnwind {
+        accounts: marginfi::accounts::SettleUnwind {
             group: s.test_f.marginfi_group.key,
             sol_bank: s.sol_bank.key,
             unwind_record: record_pda(stake_account),
@@ -241,7 +241,7 @@ fn settle_ix(s: &Setup, stake_account: Pubkey, rent_recipient: Pubkey) -> Instru
             token_program: spl_token::ID,
         }
         .to_account_metas(Some(true)),
-        data: marginfi::instruction::LendingPoolSettleUnwind {}.data(),
+        data: marginfi::instruction::SettleUnwind {}.data(),
     }
 }
 
@@ -573,7 +573,7 @@ async fn unwind_lst_then_settle(kind: PoolKind) -> anyhow::Result<()> {
         metadata.compute_units_consumed
     );
     assert!(tx_size <= PACKET_DATA_SIZE);
-    let event: LendingAccountUnwindLstEvent = find_event(&metadata.log_messages);
+    let event: UnwindLstEvent = find_event(&metadata.log_messages);
     let fee_lst = event.unwind_fee_lst;
     let pool_tokens_in = event.lst_debited_total - fee_lst;
     println!(
@@ -695,7 +695,7 @@ async fn unwind_lst_then_settle(kind: PoolKind) -> anyhow::Result<()> {
     println!("{kind:?} settled {vault_gain} lamports");
     assert_eq!(vault_gain, stake_lamports - stake_rent);
     assert!(vault_gain >= expected_debt);
-    let settled: LendingPoolSettleUnwindEvent = find_event(&res.metadata.unwrap().log_messages);
+    let settled: SettleUnwindEvent = find_event(&res.metadata.unwrap().log_messages);
     assert_eq!(settled.sol_bank, s.sol_bank.key);
     assert_eq!(settled.stake_account, stake.pubkey());
     assert_eq!(settled.principal_lamports, expected_debt);
@@ -758,6 +758,53 @@ async fn unwind_below_stake_rent_settles() -> anyhow::Result<()> {
     assert_eq!(
         lamports(test_f, payer.pubkey()).await - payer_before,
         stake_rent + record_rent
+    );
+    Ok(())
+}
+
+/// The borrow premium repaid by an unwind reaches the vault only at settlement, so it is booked as
+/// collected premium only then.
+#[tokio::test]
+async fn unwind_books_premium_at_settlement() -> anyhow::Result<()> {
+    let s = setup(PoolKind::Reserve, LAMPORTS_PER_SOL, 3_000, true, SOL_DEBT).await;
+    let test_f = &s.test_f;
+    let payer = test_f.payer_keypair();
+    let premium = I80F48::from_num(12_345);
+    patch_bank(test_f, s.sol_bank.key, |bank| bank.flags |= PREMIUM_ACTIVE).await;
+    let mut account = test_f.try_load(&s.user.key).await?.unwrap();
+    {
+        let user: &mut MarginfiAccount = bytemuck::from_bytes_mut(&mut account.data[8..]);
+        let balance = user
+            .lending_account
+            .balances
+            .iter_mut()
+            .find(|b| b.is_active() && b.bank_pk == s.sol_bank.key)
+            .unwrap();
+        // A zero rate snapshot accrues nothing more, so the receivable stays exact.
+        balance.premium_outstanding = premium.into();
+        balance.premium_rate_snapshot = 0;
+    }
+    test_f
+        .context
+        .borrow_mut()
+        .set_account(&s.user.key, &account.into());
+    let collected_before = I80F48::from(s.sol_bank.load().await.collected_premium_outstanding);
+
+    let (stake, _, _) = try_unwind(&s, u64::MAX).await?;
+    assert_eq!(
+        I80F48::from(s.sol_bank.load().await.collected_premium_outstanding),
+        collected_before
+    );
+    let record: UnwindRecord = test_f
+        .load_and_deserialize(&record_pda(stake.pubkey()))
+        .await;
+    assert_eq!(I80F48::from(record.premium), premium);
+
+    let ix = settle_ix(&s, stake.pubkey(), payer.pubkey());
+    send(test_f, &[ix], &[&payer]).await?;
+    assert_eq!(
+        I80F48::from(s.sol_bank.load().await.collected_premium_outstanding),
+        collected_before + premium
     );
     Ok(())
 }

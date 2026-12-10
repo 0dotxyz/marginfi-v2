@@ -2,7 +2,7 @@ use anchor_lang::err;
 use anchor_lang::prelude::*;
 use fixed::types::I80F48;
 use marginfi_type_crate::{
-    constants::SECONDS_PER_YEAR,
+    constants::{MAX_INTEREST_RATE_APR, SECONDS_PER_YEAR},
     types::{
         u32_to_centi, u32_to_milli, InterestRateConfig, InterestRateConfigOpt, MarginfiGroup,
         RatePoint, CURVE_POINTS, INTEREST_CURVE_LEGACY, INTEREST_CURVE_SEVEN_POINT,
@@ -223,6 +223,13 @@ impl InterestRateCalc {
             .ok_or_else(math_error!())?
             .checked_add(fee_fixed)
             .ok_or_else(math_error!())?;
+
+        // Sanity check: if an attacker brings ur~=0.000...1 they can otherwise inflate share value rapidly.
+        check!(
+            lending_rate_apr <= MAX_INTEREST_RATE_APR
+                && borrowing_rate_apr <= MAX_INTEREST_RATE_APR,
+            MarginfiError::InterestRateTooHigh
+        );
 
         let group_fee_apr: I80F48 = calc_fee_rate(base_rate_apr, group_fee_rate, group_fee_fixed)
             .ok_or_else(math_error!())?;

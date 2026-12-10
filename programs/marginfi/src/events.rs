@@ -1,4 +1,4 @@
-use crate::StakedSettingsEditConfig;
+use crate::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
 use anchor_lang::prelude::*;
 use marginfi_type_crate::{
     constants::ORDER_ACTIVE_TAGS,
@@ -93,6 +93,12 @@ pub struct LendingPoolBankConfigureFrozenEvent {
 pub struct EditStakedSettingsEvent {
     pub group: Pubkey,
     pub settings: StakedSettingsEditConfig,
+}
+
+#[event]
+pub struct EditStakedSettingsFastEvent {
+    pub group: Pubkey,
+    pub settings: StakedSettingsEditConfigFast,
 }
 
 #[event]
@@ -516,7 +522,7 @@ pub struct CircuitBreakerAutoBrokenEvent {
 }
 
 #[event]
-pub struct LendingAccountUnwindLstEvent {
+pub struct UnwindLstEvent {
     pub header: AccountEventHeader,
     pub lst_bank: Pubkey,
     pub sol_bank: Pubkey,
@@ -539,7 +545,7 @@ pub struct LendingPoolBankUnwindConfigureEvent {
 }
 
 #[event]
-pub struct LendingPoolSettleUnwindEvent {
+pub struct SettleUnwindEvent {
     pub header: GroupEventHeader,
     pub sol_bank: Pubkey,
     pub stake_account: Pubkey,

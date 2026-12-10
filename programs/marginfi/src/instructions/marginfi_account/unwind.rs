@@ -15,7 +15,7 @@ use spl_stake_pool::{instruction as pool_ix, state::StakePool};
 use crate::{
     bank_signer, check,
     constants::PROGRAM_VERSION,
-    events::{AccountEventHeader, LendingAccountUnwindLstEvent},
+    events::{AccountEventHeader, UnwindLstEvent},
     math_error,
     state::{
         bank::BankImpl,
@@ -62,16 +62,13 @@ pub use settle::*;
 ///   less than the curve's lowest-kink utilization) is debited in LST and booked as program fees
 ///   on the LST bank. The protocol keeps it; SOL depositors get the stake rewards at settlement
 ///   instead;
-/// * `lending_pool_settle_unwind` moves the SOL into the vault once the stake is inactive.
+/// * `settle_unwind` moves the SOL into the vault once the stake is inactive.
 ///
 /// `max_lst_in` bounds the total LST debited (redemption + fee).
 ///
 /// Remaining accounts: the usual banks and oracles for the post-unwind health check. With the
 /// group rate limiter enabled, the LST bank's oracle must be among them.
-pub fn lending_account_unwind_lst<'info>(
-    ctx: Context<'info, LendingAccountUnwindLst<'info>>,
-    max_lst_in: u64,
-) -> MarginfiResult {
+pub fn unwind_lst<'info>(ctx: Context<'info, UnwindLst<'info>>, max_lst_in: u64) -> MarginfiResult {
     let clock = Clock::get()?;
     let accounts = &ctx.accounts;
     let remaining = ctx.remaining_accounts;
@@ -103,7 +100,15 @@ pub fn lending_account_unwind_lst<'info>(
     let pool = load_unwind_stake_pool(accounts, &clock)?;
 
     let epoch_seconds_remaining = seconds_until_epoch_end(&clock)?;
-    let (debt_lamports, fee_lamports, pool_tokens_in, pool_withdrawal_fee_lst, fee_lst, lst_debit) = {
+    let (
+        debt_lamports,
+        premium,
+        fee_lamports,
+        pool_tokens_in,
+        pool_withdrawal_fee_lst,
+        fee_lst,
+        lst_debit,
+    ) = {
         let mut lst_bank = accounts.lst_bank.load_mut()?;
         let mut sol_bank = accounts.sol_bank.load_mut()?;
         validate_bank_state(&lst_bank, InstructionKind::FailsInPausedState, false)?;
@@ -132,13 +137,19 @@ pub fn lending_account_unwind_lst<'info>(
             .calc_interest_rate(fee_utilization(utilization, &ir_config))?
             .borrowing_rate_apr;
 
-        // Repaid on credit: the lamports reach the vault at settlement.
+        // Repaid on credit: the lamports, premium included, reach the vault at settlement, so the
+        // premium is booked as collected only then.
+        let premium_before: I80F48 = sol_bank.collected_premium_outstanding.into();
         let (debt_lamports, _) = BankAccountWrapper::find(
             &sol_bank_key,
             &mut sol_bank,
             &mut marginfi_account.lending_account,
         )?
         .repay_all(false, true)?;
+        let premium = I80F48::from(sol_bank.collected_premium_outstanding)
+            .checked_sub(premium_before)
+            .ok_or_else(math_error!())?;
+        sol_bank.collected_premium_outstanding = premium_before.into();
         check!(
             debt_lamports >= config.min_unwind_lamports,
             MarginfiError::UnwindBelowMinimum
@@ -206,6 +217,7 @@ pub fn lending_account_unwind_lst<'info>(
         lst_bank.update_bank_cache(&group)?;
         (
             debt_lamports,
+            premium,
             fee_lamports,
             pool_tokens_in,
             pool_withdrawal_fee_lst,
@@ -240,11 +252,12 @@ pub fn lending_account_unwind_lst<'info>(
     record.sol_bank = sol_bank_key;
     record.rent_recipient = accounts.payer.key();
     record.principal_lamports = debt_lamports;
+    record.premium = premium.into();
     record.stake_rent_prefund_lamports = stake_rent_prefund_lamports;
     record.bump = ctx.bumps.unwind_record;
     drop(record);
 
-    emit!(LendingAccountUnwindLstEvent {
+    emit!(UnwindLstEvent {
         header: AccountEventHeader {
             signer: Some(accounts.authority.key()),
             marginfi_account: accounts.marginfi_account.key(),
@@ -266,10 +279,7 @@ pub fn lending_account_unwind_lst<'info>(
 
 /// The LST bank's stake pool, refreshed this epoch so the quote matches the redemption. Identity
 /// (key, owner, mint) is checked as for pricing; the full pool is decoded for the quote.
-fn load_unwind_stake_pool(
-    accounts: &LendingAccountUnwindLst,
-    clock: &Clock,
-) -> MarginfiResult<StakePool> {
+fn load_unwind_stake_pool(accounts: &UnwindLst, clock: &Clock) -> MarginfiResult<StakePool> {
     let lst_bank = accounts.lst_bank.load()?;
     check!(
         lst_bank.config.oracle_setup == OracleSetup::PythLST,
@@ -324,7 +334,7 @@ fn check_health_and_refresh_premium<'info>(
 /// Creates the stake account, redeems `pool_tokens_in` from the LST vault into it (at least
 /// `min_lamports`), and starts deactivating it. Returns the stake account's rent prefund.
 fn redeem_into_deactivating_stake(
-    accounts: &LendingAccountUnwindLst,
+    accounts: &UnwindLst,
     pool_tokens_in: u64,
     min_lamports: u64,
     lst_bump: u8,
@@ -409,7 +419,7 @@ fn redeem_into_deactivating_stake(
 }
 
 #[derive(Accounts)]
-pub struct LendingAccountUnwindLst<'info> {
+pub struct UnwindLst<'info> {
     pub group: AccountLoader<'info, MarginfiGroup>,
 
     #[account(

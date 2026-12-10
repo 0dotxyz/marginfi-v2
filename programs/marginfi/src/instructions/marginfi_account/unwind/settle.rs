@@ -9,7 +9,7 @@ use solana_stake_interface::{
 
 use crate::{
     bank_signer,
-    events::{GroupEventHeader, LendingPoolSettleUnwindEvent},
+    events::{GroupEventHeader, SettleUnwindEvent},
     math_error,
     state::{bank::BankImpl, marginfi_group::MarginfiGroupImpl},
     MarginfiError, MarginfiResult,
@@ -21,15 +21,16 @@ use marginfi_type_crate::{
 
 /// (permissionless) Settle an unwind record once its stake has fully deactivated: move the
 /// stake's lamports into the SOL bank's liquidity vault, refund the rent to the record's
-/// `rent_recipient`, and release the record's pending principal. Anything received above the
-/// principal (the stake's last-epoch rewards) goes to SOL depositors through
-/// `asset_share_value`; a shortfall is socialized to them.
+/// `rent_recipient`, and release the record's pending principal. The borrow premium in it is now
+/// booked as collected. Anything received above the principal (the stake's last-epoch rewards)
+/// goes to SOL depositors through `asset_share_value`; a shortfall is written off against the
+/// premium first, and the rest socialized to them.
 ///
 /// If `rent_recipient` can't be credited (it has since become an executable account), the rent
 /// goes to the vault instead, so it can't block the settlement.
 ///
 /// Fails inside the Stake program while the stake is still deactivating.
-pub fn lending_pool_settle_unwind(ctx: Context<LendingPoolSettleUnwind>) -> MarginfiResult {
+pub fn settle_unwind(ctx: Context<SettleUnwind>) -> MarginfiResult {
     let accounts = &ctx.accounts;
     let record = *accounts.unwind_record.load()?;
     let sol_bank_key = accounts.sol_bank.key();
@@ -82,11 +83,16 @@ pub fn lending_pool_settle_unwind(ctx: Context<LendingPoolSettleUnwind>) -> Marg
         #[cfg(not(feature = "client"))]
         sol_bank_key,
     )?;
-    book_unwind_settlement(&mut bank, received_lamports, record.principal_lamports)?;
+    book_unwind_settlement(
+        &mut bank,
+        received_lamports,
+        record.principal_lamports,
+        record.premium.into(),
+    )?;
     bank.complete_tokenless_repayments_if_discharged();
     bank.update_bank_cache(&group)?;
 
-    emit!(LendingPoolSettleUnwindEvent {
+    emit!(SettleUnwindEvent {
         header: GroupEventHeader {
             marginfi_group: accounts.group.key(),
             signer: None,
@@ -103,13 +109,14 @@ pub(super) fn book_unwind_settlement(
     bank: &mut Bank,
     received_lamports: u64,
     principal_lamports: u64,
+    premium: I80F48,
 ) -> MarginfiResult {
     bank.pending_unwind_lamports = bank
         .pending_unwind_lamports
         .checked_sub(principal_lamports)
         .ok_or(MarginfiError::InternalLogicError)?;
 
-    if received_lamports >= principal_lamports {
+    let premium_collected = if received_lamports >= principal_lamports {
         let total_shares: I80F48 = bank.total_asset_shares.into();
         if total_shares > I80F48::ZERO {
             let surplus_per_share = I80F48::from_num(received_lamports - principal_lamports)
@@ -120,19 +127,28 @@ pub(super) fn book_unwind_settlement(
                 .ok_or_else(math_error!())?
                 .into();
         }
+        premium
     } else {
         // Not expected: the redemption delivered at least the principal into the stake account,
-        // and Solana stake isn't slashed. Kept as a safety net.
+        // and Solana stake isn't slashed. Kept as a safety net. The protocol's premium absorbs
+        // the shortfall before depositors do.
         let shortfall = I80F48::from_num(principal_lamports - received_lamports);
-        if bank.socialize_loss(shortfall)? {
+        let premium_lost = premium.min(shortfall);
+        let socialized = shortfall - premium_lost;
+        if socialized > I80F48::ZERO && bank.socialize_loss(socialized)? {
             bank.config.operational_state = BankOperationalState::KilledByBankruptcy;
         }
-    }
+        premium - premium_lost
+    };
+    bank.collected_premium_outstanding = I80F48::from(bank.collected_premium_outstanding)
+        .checked_add(premium_collected)
+        .ok_or_else(math_error!())?
+        .into();
     Ok(())
 }
 
 fn withdraw_stake<'info>(
-    accounts: &LendingPoolSettleUnwind<'info>,
+    accounts: &SettleUnwind<'info>,
     destination: AccountInfo<'info>,
     lamports: u64,
     signer_seeds: &[&[&[u8]]],
@@ -159,7 +175,7 @@ fn withdraw_stake<'info>(
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolSettleUnwind<'info> {
+pub struct SettleUnwind<'info> {
     #[account(
         constraint = (
             !group.load()?.is_protocol_paused()

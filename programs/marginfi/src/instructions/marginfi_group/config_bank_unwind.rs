@@ -15,8 +15,8 @@ const MAX_FEE_MULTIPLIER_BPS: u32 = 30_000;
 const MAX_PENDING_UNWIND_BPS: u32 = 5_000;
 
 /// (admin only) Enable LST unwinds into a SOL bank. See `UnwindConfig` for the parameters.
-pub fn lending_pool_init_bank_unwind(
-    ctx: Context<LendingPoolInitBankUnwind>,
+pub fn init_bank_unwind(
+    ctx: Context<InitBankUnwind>,
     fee_multiplier_bps: u32,
     max_pending_unwind_bps: u32,
     min_unwind_lamports: u64,
@@ -41,8 +41,8 @@ pub fn lending_pool_init_bank_unwind(
 
 /// (admin only) Update a SOL bank's unwind settings. A zero cap stops new unwinds; open records
 /// still settle.
-pub fn lending_pool_configure_bank_unwind(
-    ctx: Context<LendingPoolConfigureBankUnwind>,
+pub fn configure_bank_unwind(
+    ctx: Context<ConfigureBankUnwind>,
     fee_multiplier_bps: u32,
     max_pending_unwind_bps: u32,
     min_unwind_lamports: u64,
@@ -101,7 +101,7 @@ fn set_unwind_config(
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolInitBankUnwind<'info> {
+pub struct InitBankUnwind<'info> {
     #[account(has_one = admin @ MarginfiError::Unauthorized)]
     pub group: AccountLoader<'info, MarginfiGroup>,
 
@@ -133,7 +133,7 @@ pub struct LendingPoolInitBankUnwind<'info> {
 }
 
 #[derive(Accounts)]
-pub struct LendingPoolConfigureBankUnwind<'info> {
+pub struct ConfigureBankUnwind<'info> {
     #[account(has_one = admin @ MarginfiError::Unauthorized)]
     pub group: AccountLoader<'info, MarginfiGroup>,
 

@@ -178,8 +178,38 @@ fn settlement_releases_principal_and_books_the_difference_to_depositors() {
         (400, I80F48::ONE - per_share),
     ] {
         let mut bank = bank_with_pending(800);
-        book_unwind_settlement(&mut bank, received, 500).unwrap();
+        book_unwind_settlement(&mut bank, received, 500, I80F48::ZERO).unwrap();
         assert_eq!(bank.pending_unwind_lamports, 300);
+        let share_value = I80F48::from(bank.asset_share_value);
+        assert!((share_value - expected_share_value).abs() < I80F48::from_num(1e-12));
+    }
+}
+
+#[test]
+fn settlement_books_premium_and_writes_it_off_first_on_shortfall() {
+    for (received, expected_premium, expected_share_value) in [
+        (500, I80F48::from_num(30), I80F48::ONE),
+        // The surplus goes to depositors; the premium is booked separately
+        (
+            600,
+            I80F48::from_num(30),
+            I80F48::ONE + I80F48::from_num(100) / I80F48::from_num(1_000_000),
+        ),
+        // A 20-lamport shortfall is absorbed by the 30-lamport premium
+        (480, I80F48::from_num(10), I80F48::ONE),
+        // A 50-lamport shortfall exhausts the premium; depositors absorb the other 20
+        (
+            450,
+            I80F48::ZERO,
+            I80F48::ONE - I80F48::from_num(20) / I80F48::from_num(1_000_000),
+        ),
+    ] {
+        let mut bank = bank_with_pending(800);
+        book_unwind_settlement(&mut bank, received, 500, I80F48::from_num(30)).unwrap();
+        assert_eq!(
+            I80F48::from(bank.collected_premium_outstanding),
+            expected_premium
+        );
         let share_value = I80F48::from(bank.asset_share_value);
         assert!((share_value - expected_share_value).abs() < I80F48::from_num(1e-12));
     }
@@ -188,7 +218,7 @@ fn settlement_releases_principal_and_books_the_difference_to_depositors() {
 #[test]
 fn settlement_rejects_principal_above_pending() {
     let mut bank = bank_with_pending(100);
-    let err = book_unwind_settlement(&mut bank, 500, 500).unwrap_err();
+    let err = book_unwind_settlement(&mut bank, 500, 500, I80F48::ZERO).unwrap_err();
     assert_eq!(err, MarginfiError::InternalLogicError.into());
 }
 
@@ -245,7 +275,7 @@ fn tokenless_repayments_complete_only_once_pending_settles() {
     bank.complete_tokenless_repayments_if_discharged();
     assert!(!bank.get_flag(TOKENLESS_REPAYMENTS_COMPLETE));
 
-    book_unwind_settlement(&mut bank, 500, 500).unwrap();
+    book_unwind_settlement(&mut bank, 500, 500, I80F48::ZERO).unwrap();
     bank.complete_tokenless_repayments_if_discharged();
     assert!(bank.get_flag(TOKENLESS_REPAYMENTS_COMPLETE));
 }
