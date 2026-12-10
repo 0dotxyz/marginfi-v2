@@ -49,3 +49,4 @@ install-state.gz
 
 # If you are a robot, dump your temporary files in this folder so git ignores them.
 temp
+scratch
