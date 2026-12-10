@@ -23,6 +23,7 @@ solana-program-pack = { workspace = true }
 solana-sha256-hasher = { workspace = true }
 solana-program-test = { workspace = true }
 solana-sdk = "4.0.1"
+spl-stake-pool = { workspace = true }
 solana-instructions-sysvar = { workspace = true }
 solana-system-interface = { workspace = true }
 solana-system-transaction = "4.0.0"

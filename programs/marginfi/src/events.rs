@@ -520,3 +520,37 @@ pub struct CircuitBreakerAutoBrokenEvent {
     pub consecutive_tier3_trips: u8,
     pub current_timestamp: i64,
 }
+
+#[event]
+pub struct UnwindLstEvent {
+    pub header: AccountEventHeader,
+    pub lst_bank: Pubkey,
+    pub sol_bank: Pubkey,
+    pub stake_account: Pubkey,
+    pub debt_repaid_lamports: u64,
+    pub unwind_fee_lamports: u64,
+    pub unwind_fee_lst: u64,
+    pub lst_debited_total: u64,
+    pub pool_withdrawal_fee_lst: u64,
+    pub epoch_seconds_remaining: u64,
+}
+
+#[event]
+pub struct LendingPoolBankUnwindConfigureEvent {
+    pub header: GroupEventHeader,
+    pub sol_bank: Pubkey,
+    pub fee_multiplier_bps: u32,
+    pub max_pending_unwind_bps: u32,
+    pub min_unwind_lamports: u64,
+}
+
+#[event]
+pub struct SettleUnwindEvent {
+    pub header: GroupEventHeader,
+    pub sol_bank: Pubkey,
+    pub stake_account: Pubkey,
+    pub principal_lamports: u64,
+    /// Lamports booked into the liquidity vault; any difference from principal is credited to
+    /// (or socialized among) SOL depositors.
+    pub received_lamports: u64,
+}

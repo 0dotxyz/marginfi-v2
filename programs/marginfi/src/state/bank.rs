@@ -10,8 +10,8 @@ use crate::{
         bank_cache::update_interest_rates,
         bank_config::BankConfigImpl,
         interest_rate::{
-            calc_interest_rate_accrual_state_changes, InterestRateConfigImpl,
-            InterestRateStateChanges,
+            calc_interest_rate_accrual_state_changes, calculate_utilization_split,
+            InterestRateConfigImpl, InterestRateStateChanges,
         },
         price::OraclePriceWithMultiplier,
     },
@@ -30,6 +30,7 @@ use marginfi_type_crate::{
         ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, CIRCUIT_BREAKER_ENABLED, CLOSE_ENABLED_FLAG,
         DEFAULT_LIQUIDATION_FEE, FREEZE_SETTINGS, GROUP_FLAGS, MAX_LIQUIDATION_FEE_U32,
         PERMISSIONLESS_BAD_DEBT_SETTLEMENT_FLAG, TOKENLESS_REPAYMENTS_ALLOWED,
+        TOKENLESS_REPAYMENTS_COMPLETE, ZERO_AMOUNT_THRESHOLD,
     },
     types::{
         u32_to_centi, Bank, BankConfig, BankConfigOpt, BankOperationalState, MarginfiGroup,
@@ -196,6 +197,8 @@ pub trait BankImpl {
     fn get_asset_amount(&self, shares: I80F48) -> MarginfiResult<I80F48>;
     fn get_liability_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
     fn get_asset_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
+    /// Liabilities plus `pending_unwind_lamports`: the SOL lent out or in transit to the vault.
+    fn get_effective_liability_amount(&self) -> MarginfiResult<I80F48>;
     /// Conservative deposit allowance in whole bank-accounting units (Drift uses scaled balances).
     /// Reserves one accounting unit of headroom, then rounds down. Returns 0 near or above the
     /// ceiling and `u64::MAX` when unlimited. Accrue interest first to account for pending yield.
@@ -210,6 +213,11 @@ pub trait BankImpl {
         bypass_borrow_limit: bool,
     ) -> MarginfiResult;
     fn check_utilization_ratio(&self) -> MarginfiResult;
+    /// Adds `amount` to `pending_unwind_lamports`, keeping it within `cap_bps` of total assets.
+    fn add_pending_unwind(&mut self, amount: u64, cap_bps: u32) -> MarginfiResult;
+    /// During deleverage, once the bank's debts are fully discharged (including pending unwinds),
+    /// mark tokenless repayments complete, empowering the risk admin to purge lender balances.
+    fn complete_tokenless_repayments_if_discharged(&mut self);
     fn configure(&mut self, config: &BankConfigOpt) -> MarginfiResult;
     fn configure_unfrozen_fields_only(&mut self, config: &BankConfigOpt) -> MarginfiResult;
     fn accrue_interest(
@@ -354,6 +362,13 @@ impl BankImpl for Bank {
             .ok_or_else(math_error!())?)
     }
 
+    fn get_effective_liability_amount(&self) -> MarginfiResult<I80F48> {
+        Ok(self
+            .get_liability_amount(self.total_liability_shares.into())?
+            .checked_add(I80F48::from_num(self.pending_unwind_lamports))
+            .ok_or_else(math_error!())?)
+    }
+
     fn get_remaining_deposit_capacity(&self) -> MarginfiResult<u64> {
         if !self.config.is_deposit_limit_active() {
             return Ok(u64::MAX);
@@ -441,8 +456,7 @@ impl BankImpl for Bank {
             .into();
 
         if !bypass_borrow_limit && shares.is_positive() && self.config.is_borrow_limit_active() {
-            let total_liability_amount =
-                self.get_liability_amount(self.total_liability_shares.into())?;
+            let total_liability_amount = self.get_effective_liability_amount()?;
             let borrow_limit = I80F48::from_num(self.config.borrow_limit);
 
             if total_liability_amount >= borrow_limit {
@@ -458,7 +472,7 @@ impl BankImpl for Bank {
 
     fn check_utilization_ratio(&self) -> MarginfiResult {
         let total_assets = self.get_asset_amount(self.total_asset_shares.into())?;
-        let total_liabilities = self.get_liability_amount(self.total_liability_shares.into())?;
+        let total_liabilities = self.get_effective_liability_amount()?;
 
         if total_assets < total_liabilities {
             let assets_num: f64 = total_assets.to_num();
@@ -467,6 +481,33 @@ impl BankImpl for Bank {
             return err!(MarginfiError::IllegalUtilizationRatio);
         }
 
+        Ok(())
+    }
+
+    fn complete_tokenless_repayments_if_discharged(&mut self) {
+        let liabs: I80F48 = self.total_liability_shares.into();
+        if self.get_flag(TOKENLESS_REPAYMENTS_ALLOWED)
+            && liabs.abs() < ZERO_AMOUNT_THRESHOLD * I80F48::from_num(10)
+            && self.pending_unwind_lamports == 0
+        {
+            self.update_flag(true, TOKENLESS_REPAYMENTS_COMPLETE);
+        }
+    }
+
+    fn add_pending_unwind(&mut self, amount: u64, cap_bps: u32) -> MarginfiResult {
+        self.pending_unwind_lamports = self
+            .pending_unwind_lamports
+            .checked_add(amount)
+            .ok_or_else(math_error!())?;
+        let cap = self
+            .get_asset_amount(self.total_asset_shares.into())?
+            .checked_mul(I80F48::from_num(cap_bps))
+            .and_then(|v| v.checked_div(I80F48::from_num(10_000)))
+            .ok_or_else(math_error!())?;
+        check!(
+            I80F48::from_num(self.pending_unwind_lamports) <= cap,
+            MarginfiError::UnwindPendingCapExceeded
+        );
         Ok(())
     }
 
@@ -659,6 +700,7 @@ impl BankImpl for Bank {
 
         let total_assets = self.get_asset_amount(self.total_asset_shares.into())?;
         let total_liabilities = self.get_liability_amount(self.total_liability_shares.into())?;
+        let effective_liabilities = self.get_effective_liability_amount()?;
 
         if (total_assets == I80F48::ZERO) || (total_liabilities == I80F48::ZERO) {
             #[cfg(not(feature = "client"))]
@@ -691,6 +733,7 @@ impl BankImpl for Bank {
             time_delta,
             total_assets,
             total_liabilities,
+            effective_liabilities,
             &ir_calc,
             self.asset_share_value.into(),
             self.liability_share_value.into(),
@@ -768,8 +811,9 @@ impl BankImpl for Bank {
         let total_assets_amount: I80F48 = self.get_asset_amount(self.total_asset_shares.into())?;
         let total_liabilities_amount: I80F48 =
             self.get_liability_amount(self.total_liability_shares.into())?;
+        let effective_liabilities = self.get_effective_liability_amount()?;
 
-        if (total_assets_amount == I80F48::ZERO) || (total_liabilities_amount == I80F48::ZERO) {
+        if (total_assets_amount == I80F48::ZERO) || (effective_liabilities == I80F48::ZERO) {
             self.cache.reset_preserving_oracle_state();
             return Ok(());
         }
@@ -779,10 +823,14 @@ impl BankImpl for Bank {
             .interest_rate_config
             .create_interest_rate_calculator(group);
 
-        let utilization_rate: I80F48 = total_liabilities_amount
-            .checked_div(total_assets_amount)
-            .ok_or_else(math_error!())?;
-        let interest_rates = ir_calc.calc_interest_rate(utilization_rate)?;
+        let utilization = calculate_utilization_split(
+            total_assets_amount,
+            total_liabilities_amount,
+            effective_liabilities,
+        )?;
+
+        let interest_rates = ir_calc
+            .calc_interest_rates_split_utilization(utilization.effective, utilization.actual)?;
 
         update_interest_rates(&mut self.cache, &interest_rates);
 

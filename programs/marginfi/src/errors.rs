@@ -547,7 +547,14 @@ pub enum MarginfiError {
     ScopeStalePrice, // 6802
     #[msg("Use lending_pool_configure_bank_oracle_scope; Scope requires an entry index")]
     UseConfigureBankOracleScope, // 6803
-                                 // **************END SCOPE ERRORS
+    // **************END SCOPE ERRORS
+
+    // ************** BEGIN UNWIND ERRORS (starting at 6900)
+    #[msg("SOL debt is below the minimum unwind size")]
+    UnwindBelowMinimum = 900, // 6900
+    #[msg("Unwind would exceed the SOL bank's pending unwind cap")]
+    UnwindPendingCapExceeded, // 6901
+                              // ************** END UNWIND ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -841,6 +848,8 @@ impl From<u32> for MarginfiError {
             6801 => MarginfiError::ScopeInvalidEntry,
             6802 => MarginfiError::ScopeStalePrice,
             6803 => MarginfiError::UseConfigureBankOracleScope,
+            6900 => MarginfiError::UnwindBelowMinimum,
+            6901 => MarginfiError::UnwindPendingCapExceeded,
 
             _ => MarginfiError::InternalLogicError,
         }
