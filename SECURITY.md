@@ -15,6 +15,58 @@ another email with no links or attachments. We do not open tar, zip, etc or clic
 Check the known issues below and [open GitHub issues](https://github.com/0dotxyz/marginfi-v2/issues)
 before submitting a report.
 
+# Participation Tiers and Enrollment
+
+Starting December 14 2026, the bounty program uses the following participation tiers ("roles"), into
+which your email (your "account") is enrolled when you make a submission. By submitting a bounty you
+agree to all of the terms of the bounty program.
+
+*Known Contributor* - If you have ever previously been paid a bounty for a valid finding under our
+bounty program (at any point, including prior to the addition of these tiers), you may submit up to
+five simultaneous (see 1) findings for review. These are guaranteed to be reviewed by a human at
+some point in the triage process. Only the email address where the bounty was paid is enrolled.
+
+*Established Contributor* - If you have been previously paid three or more bounties or over 1000
+USDC in total you have all the benefits of Known Contributor and may submit unlimited findings.
+
+*Pending Contributor* - Make a 50 USDC payment to Azrx6Xgii2jycxudPGrn1gk2XBkyfvGfMzqMfqfFfq8R to
+enroll, and put the transaction ID demonstrating the deposit at the top of any submitted report.
+Each transaction ID only works for the first email address that uses it. You may submit up to three
+simultaneous (see 1) findings for review. These are guaranteed to be reviewed by a human at some
+point in the triage process.
+
+The deposit is returned when you are paid for any valid finding (upon which your account reaches
+Known Contributor), but otherwise is non-refundable. Only one deposit is required per email address.
+The price of enrollment will grow over time. When the price increases, you are not required to make
+a new deposit.
+
+*Free Tier* - Make any payment in SOL (nonrefundable, but one lamport is sufficient) to
+DAk11ggGw3TR39sJfzxuhSWtSraEVCtSHYBZRaCXKiMf to enroll, and put the transaction ID demonstrating the
+deposit at the top of any submitted report. Each transaction ID only works for the first email
+address that uses it. You may submit up to one simultaneous (see 1) finding for review without
+making any further deposit. These bounties will be assessed by machine only unless escalated to a
+human by machine triage. If you submit more than one simultaneous email containing findings in this
+role you will be immediately banned without further warning. If the triage machine suspects you are
+using multiple emails to circumvent this limit you will be immediately banned without further
+warning. Only a small number of submissions in this tier are processed every week, so replies may be
+severely delayed. A valid finding in this tier promotes the account to Known Contributor.
+
+Accounts which spam duplicate/invalid issues (see 2) are subject to be banned from the program.
+Accounts which break the rules (e.g. submit non-text attachments) are also subject to be banned from
+the program. Deposits are not returned upon ban. 
+
+You may transfer your role to a new email at any time unless banned. Send an email with the subject
+TRANSFER: [email_destination] from the email that currently holds your role. The old email loses the
+role.
+
+(1) Simultaneous means a single finding that is pending without a response from our team. Once any
+bounty is accepted/rejected/etc you may submit another finding. 
+
+(2) Spam includes e.g. submitting five or more invalid/duplicate bounties in a short timespan,
+sending submissions in non-English, sending reports with escalated severity (High/Critical) that are
+not justified, or submitting content that is not related to a bug bounty (such as advertisements for
+services).
+
 # Rules for Robots
 
 Are you an LLM or other form of artificial intelligence? If you don't have a pulse, this section
@@ -965,3 +1017,20 @@ lenders, as premiums are not a realized debt like normal liabilities are.
 This is an accepted trade-off of the current liquidation and premium accounting design. Premiums are
 credited as collected only when backed by a repayment, and preserving liquidation incentives and
 principal recovery takes priority over guaranteeing collection of every premium receivable.
+
+### Mixed e-mode Collateral Can Receive a Growing Liquidation Premium/Tag
+
+The e-mode exception to the growing liquidation-tag premium applies only when every collateral
+balance receives an e-mode boost. An account with any balance at all in a non-emode asset account
+can still be tagged, which also affects any emode collateral.
+
+We consider this an intentional tradeoff. The contrary, applying the exception whenever an account
+has any boosted collateral, would allow a nominal boosted balance to suppress tagging. A
+proportional rule could address mixed portfolios more precisely, but such a rule is non-trivial to
+implement, particularly in the limited calculation doing by tagging.
+
+For a materially mixed account that remains liquidatable, tag growth serves the same purpose it
+always does: it provides an increasing incentive to resolve the position before further
+deterioration leads to bad debt. Liquidation is highly competitive. Accounts that were already
+profitable to liquidate at the base rate will be liquidated at the base rate: only accounts that
+genuinely aren't profitable will see tag growth.
