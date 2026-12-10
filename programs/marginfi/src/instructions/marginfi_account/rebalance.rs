@@ -27,12 +27,11 @@
 //! closes the record at `end_rebalance`. The record's lifetime is independent of the order's and
 //! the account's.
 //!
-//! Residual risk (accepted): the sandwich forbids in-transaction rate manipulation, but a Jito
-//! bundle can spike a destination's utilization-derived rate in a PRIOR transaction, pass both rate
-//! gates, and unwind afterwards, so the move itself can be induced. Settlement pays the tip only on
-//! realized yield, by any margin above zero: a spike realizing nothing refunds the tip and leaves
-//! unpaid griefing bounded by the per-order cooldown and the conservation dust, while any realized
-//! edge pays the full tip for a move that did leave the position in the better venue.
+//! Residual risk (accepted): the sandwich restricts in-transaction rate manipulation, trusting any
+//! transfer hook on the listed order mint. A Jito bundle can spike a destination's utilization-derived
+//! rate in a PRIOR transaction, pass both rate gates, and unwind afterwards, so the move itself can be
+//! induced. Settlement compares venue yield indices from the move until settlement, paying the tip if
+//! the destination out-yielded the source. This comparison does not track later position moves.
 
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
@@ -53,8 +52,9 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            calc_value, check_account_maint_health, get_remaining_accounts_per_bank,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            account_not_frozen_for_authority, calc_value, check_account_maint_health,
+            get_remaining_accounts_per_bank, run_cb_price_gate, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -290,7 +290,7 @@ pub struct PlaceRebalanceOrder<'info> {
 }
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
-/// mid-operation, see `check_order_close_state`). Permissionlessly, anyone may close a stale order once it can no longer act: the
+/// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
 /// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
@@ -303,9 +303,15 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
             None => (Pubkey::default(), Pubkey::default(), false),
             Some(mut marginfi_account) => {
                 check_order_close_state(&marginfi_account)?;
-                // The authority may close their own order anytime; anyone else may close it only
-                // once it holds no position in any allowed venue.
+                // The authority may close their own order anytime (unless the account is frozen);
+                // anyone else may close it only once it holds no position in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
+                if let Some(signer) = signer {
+                    check!(
+                        account_not_frozen_for_authority(&marginfi_account, signer),
+                        MarginfiError::AccountFrozen
+                    );
+                }
                 let allowed = &order.allowed_banks[..order.allowed_bank_count as usize];
                 let has_allowed_position = marginfi_account
                     .lending_account
@@ -432,7 +438,13 @@ pub fn update_rebalance_order(
 
 #[derive(Accounts)]
 pub struct UpdateRebalanceOrder<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -570,7 +582,13 @@ pub fn withdraw_rebalance_fee_pool(
 
 #[derive(Accounts)]
 pub struct WithdrawRebalanceFeePool<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -990,6 +1008,7 @@ pub fn start_rebalance<'info>(
         &ctx.accounts.instruction_sysvar,
         &ctx.accounts.marginfi_account.key(),
         allowed,
+        &order.mint,
     )?;
     Ok(())
 }
@@ -1458,9 +1477,14 @@ pub fn settle_rebalance_tip<'info>(
     }
 
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
-    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)? {
-        None => (Pubkey::default(), Pubkey::default()),
+    // Loading the account is only for event metadata. A closed legacy-keypair account may have been
+    // recreated with unrelated data, so a load failure must not prevent settlement.
+    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)
+        .ok()
+        .flatten()
+    {
         Some(account) => (account.authority, account.group),
+        None => (Pubkey::default(), Pubkey::default()),
     };
     emit!(RebalanceTipSettledEvent {
         header: AccountEventHeader {

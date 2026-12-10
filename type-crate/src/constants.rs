@@ -40,6 +40,8 @@ pub const DEFAULT_LIQUIDATION_FEE: I80F48 = I80F48!(0.025);
 pub const MAX_LIQUIDATION_FEE_U32: u32 = u32::MAX / 2;
 
 pub const SECONDS_PER_YEAR: I80F48 = I80F48!(31_536_000);
+/// Maximum calculated lending or borrowing APR, expressed as a fraction (100,000%).
+pub const MAX_INTEREST_RATE_APR: I80F48 = I80F48!(1_000);
 pub const DAILY_RESET_INTERVAL: i64 = 24 * 60 * 60; // 24 hours
 pub const HOURLY_RESET_DURATION: u64 = 60 * 60; // 1 hour in seconds
 
@@ -53,7 +55,7 @@ pub const ORDER_ACTIVE_TAGS: usize = 2;
 /// Compile-time guard to ensure ORDER_ACTIVE_TAGS stays 2 as assumed
 /// in several places in the code for simplicity.
 /// It can be removed when orders are extended to allow more balances.
-pub const _: () = assert!(ORDER_ACTIVE_TAGS == 2);
+const _: () = assert!(ORDER_ACTIVE_TAGS == 2);
 /// Padding length (in bytes) to preserve `Order` layout when more balances are added.
 pub const ORDER_TAG_PADDING: usize = 32;
 

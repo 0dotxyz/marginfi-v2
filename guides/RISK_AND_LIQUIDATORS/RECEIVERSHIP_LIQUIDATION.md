@@ -92,8 +92,16 @@ profitable route between A and B, simply abort the entire tx.
 - The liquidator can withdraw/repay from as many positions as they'd like, but cannot open new
   positions
 
-- Isolated positions, positions with an asset weight of zero, and positions with a price of 0 cannot
-  be withdrawn during liquidation.
+- A position whose bank has zero initial asset weight can be withdrawn only if it has effective
+  maintenance weight at Start. This includes collateral boosted by e-mode and a bank with zero
+  initial weight but positive maintenance weight, such as a bank being wound down. Isolated assets
+  do not qualify for this exception since they always have zero maintenance weight. Eligibility is
+  snapshotted at Start and remains valid even if repaying a debt removes the e-mode boost, so
+  liquidators can repay a debt that would remove an e-mode benefit before withdrawing the associated
+  collateral. A zero-initial-weight withdrawal that does not meet these exceptions fails with
+  `ZeroWeightCollateralNotSeizable`. Broadly speaking: the rule is that assets which are "worthless"
+  cannot be withdrawn during receivership, assets with any value from a maintenance point of view
+  can be withdrawn.
 
 - Liquidators can opt to withdraw or repay from as many positions as they wish, provided the above
   rules are adhered to.
