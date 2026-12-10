@@ -1209,11 +1209,17 @@ export type AdminCloseBankruptAccountArgs = {
   globalFeeWallet: PublicKey;
   /** The bank of every active balance, in balance order. No oracles. */
   banks: PublicKey[];
+  /**
+   * Per isolated deposit to seize, in balance order: liquidity vault (w), vault authority, global
+   * fee wallet's ATA (w), token program, and the mint for Token-2022 banks.
+   */
+  seizeAccounts?: AccountMeta[];
 };
 
 /**
- * (risk admin) Close an account left disabled by bankruptcy, purging its residual balances. Rent
- * and the rebalance fee pool go to the global fee wallet.
+ * (risk admin) Close an account left disabled by bankruptcy, purging its residual balances and
+ * seizing isolated deposits. Rent, the rebalance fee pool and seized deposits go to the global fee
+ * wallet.
  */
 export const adminCloseBankruptAccount = (
   program: Program<Marginfi>,
@@ -1234,7 +1240,7 @@ export const adminCloseBankruptAccount = (
       globalFeeWallet: args.globalFeeWallet,
       // rebalanceFeePool: // implied from seed
     })
-    .remainingAccounts(bankMeta)
+    .remainingAccounts([...bankMeta, ...(args.seizeAccounts ?? [])])
     .instruction();
 };
 

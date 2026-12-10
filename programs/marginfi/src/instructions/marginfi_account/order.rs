@@ -187,12 +187,14 @@ pub fn keeper_close_order(ctx: Context<KeeperCloseOrder>) -> MarginfiResult {
                 check_order_close_state(&marginfi_account)?;
 
                 let balances = &marginfi_account.lending_account.balances;
-                // Can close if any of the balances used in the order no longer exists (or if its tag was cleared)
-                let can_close = order.tags.iter().any(|tag| {
-                    !balances
-                        .iter()
-                        .any(|balance| balance.is_active() && balance.tag == *tag)
-                });
+                // Can close if the account is disabled (it can never execute the order) or any of
+                // the balances used in the order no longer exists (or if its tag was cleared)
+                let can_close = marginfi_account.get_flag(ACCOUNT_DISABLED)
+                    || order.tags.iter().any(|tag| {
+                        !balances
+                            .iter()
+                            .any(|balance| balance.is_active() && balance.tag == *tag)
+                    });
                 if can_close {
                     marginfi_account.decrement_active_orders()?;
                 }

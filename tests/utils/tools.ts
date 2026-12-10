@@ -641,6 +641,23 @@ export async function getBankrunTime(ctx: ProgramTestContext): Promise<number> {
   return Number(clock.unixTimestamp);
 }
 
+/** Byte offset of `MarginfiAccount.last_update`, discriminator included */
+const ACCOUNT_LAST_UPDATE_OFFSET = 8 + 2200;
+
+/**
+ * Zeroes an account's `last_update`, so closes gated on 60 days of inactivity pass without moving
+ * the shared clock.
+ */
+export async function makeAccountInactive(
+  ctx: ProgramTestContext,
+  account: PublicKey,
+): Promise<void> {
+  const info = await ctx.banksClient.getAccount(account);
+  const data = Buffer.from(info.data);
+  data.writeBigUInt64LE(0n, ACCOUNT_LAST_UPDATE_OFFSET);
+  ctx.setAccount(account, { ...info, data });
+}
+
 /**
  * Returns the user's active asset shares for a given bank as raw BigNumber precision.
  * Returns zero when no active balance exists for that bank.

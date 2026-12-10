@@ -811,9 +811,10 @@ pub mod marginfi {
     }
 
     /// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
-    /// purging its residual balances. Fails on isolated-tier collateral or unsettled debt. Rent and
-    /// the rebalance fee pool go to the global fee wallet.
-    /// Remaining accounts: one writable bank per active balance, in balance order.
+    /// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+    /// pool and seized deposits go to the global fee wallet.
+    /// Remaining accounts: one writable bank per active balance, in balance order, then the
+    /// seizure accounts of each isolated deposit (see the handler).
     pub fn admin_close_bankrupt_account<'info>(
         ctx: Context<'info, AdminCloseBankruptAccount<'info>>,
     ) -> MarginfiResult {

@@ -12,7 +12,8 @@ use marginfi_type_crate::{
 /// * force_close - (admin escape hatch) when `Some(true)`, skips the `CLOSE_ENABLED_FLAG` and
 ///   open-position checks. Intended for legacy pre-0.1.4 banks whose position count is
 ///   non-authoritative. The zero-shares/zero-emissions checks are always enforced, so a bank still
-///   holding value can never be force-closed.
+///   holding value can never be force-closed (shares destroyed by `admin_close_bankrupt_account`
+///   aside: they belong to nobody).
 pub fn lending_pool_close_bank(
     ctx: Context<LendingPoolCloseBank>,
     force_close: Option<bool>,
@@ -40,8 +41,11 @@ pub fn lending_pool_close_bank(
             "Only banks with no open positions can close"
         );
     }
+    // Destroyed shares belong to nobody, so they don't keep the bank open.
+    let owned_asset_shares =
+        I80F48::from(bank.total_asset_shares) - I80F48::from(bank.destroyed_asset_shares);
     check!(
-        I80F48::from(bank.total_asset_shares).is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
+        owned_asset_shares.is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
             && I80F48::from(bank.total_liability_shares)
                 .is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD),
         MarginfiError::BankCannotClose

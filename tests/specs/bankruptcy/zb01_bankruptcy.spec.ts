@@ -57,6 +57,7 @@ import {
   dumpBankrunLogs,
   getBankrunBlockhash,
   logHealthCache,
+  makeAccountInactive,
 } from "../../utils/tools";
 
 const USER_ACCOUNT_THROWAWAY = "throwaway_account_zb01";
@@ -755,8 +756,10 @@ describe("Bank bankruptcy tests", () => {
 
   it("(risk admin) Closes bankrupt user 0, purging its residual balances - happy path", async () => {
     const userAccount = users[0].accounts.get(USER_ACCOUNT_THROWAWAY);
+    await makeAccountInactive(bankrunContext, userAccount);
     const accBefore =
       await bankrunProgram.account.marginfiAccount.fetch(userAccount);
+    assert.equal(accBefore.lastUpdate.toNumber(), 0);
     const balances = accBefore.lendingAccount.balances.filter(
       (balance) => balance.active != 0,
     );
@@ -790,11 +793,17 @@ describe("Bank bankruptcy tests", () => {
       const balance = balances[i];
       const before = banksBefore[i];
       const after = await bankrunProgram.account.bank.fetch(balance.bankPk);
-      // Exactly the account's shares leave the bank's totals
+      // Asset shares stay in the totals (their tokens stay in the vault), counted as destroyed
       assert.equal(
         toI80Scaled(after.totalAssetShares),
-        toI80Scaled(before.totalAssetShares) - toI80Scaled(balance.assetShares),
+        toI80Scaled(before.totalAssetShares),
       );
+      assert.equal(
+        toI80Scaled(after.destroyedAssetShares),
+        toI80Scaled(before.destroyedAssetShares) +
+          toI80Scaled(balance.assetShares),
+      );
+      // Debt shares leave the totals
       assert.equal(
         toI80Scaled(after.totalLiabilityShares),
         toI80Scaled(before.totalLiabilityShares) -

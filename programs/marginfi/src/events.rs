@@ -422,14 +422,17 @@ pub struct AdminCloseAccountEvent {
     pub global_fee_wallet: Pubkey,
 }
 
-/// One balance purged by `admin_close_bankrupt_account`: its shares before the purge and the
-/// premium written off.
+/// One balance purged by `admin_close_bankrupt_account`: its shares before the purge, the premium
+/// written off, the debt value socialized among the bank's depositors, and the native tokens of an
+/// isolated deposit seized to the global fee wallet.
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
 pub struct PurgedBalance {
     pub bank: Pubkey,
     pub asset_shares: f64,
     pub liability_shares: f64,
     pub premium_written_off: f64,
+    pub debt_socialized: f64,
+    pub isolated_seized: u64,
 }
 
 #[event]

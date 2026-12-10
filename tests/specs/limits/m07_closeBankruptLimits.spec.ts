@@ -24,7 +24,10 @@ import {
   composeRemainingAccounts,
   depositIx,
 } from "../../utils/user-instructions";
-import { processBankrunTransaction } from "../../utils/tools";
+import {
+  makeAccountInactive,
+  processBankrunTransaction,
+} from "../../utils/tools";
 import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
 import { genericMultiBankTestSetup } from "../../genericSetups";
 
@@ -160,6 +163,7 @@ describe("m07: Close a bankrupted account with 16 balances", () => {
 
   it("(risk admin) Closes user 0 with all 16 balances in one transaction", async () => {
     const userAccount = users[0].accounts.get(USER_ACCOUNT_THROWAWAY);
+    await makeAccountInactive(bankrunContext, userAccount);
     const accBefore =
       await bankrunProgram.account.marginfiAccount.fetch(userAccount);
     const balances = accBefore.lendingAccount.balances.filter(

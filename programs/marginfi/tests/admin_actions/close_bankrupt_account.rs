@@ -6,6 +6,7 @@ use marginfi_type_crate::constants::LIQUIDATION_RECORD_SEED;
 use marginfi_type_crate::types::{
     Balance, Bank, BankOperationalState, LiquidationRecord, MarginfiAccount, OrderTrigger,
     RiskTier, WrappedI80F48, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_RECEIVERSHIP,
+    SECONDS_PER_DAY,
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
@@ -75,10 +76,17 @@ async fn bankrupt(test_f: &TestFixture, user: &MarginfiAccountFixture) -> anyhow
     Ok(())
 }
 
+/// A bankrupted account, already past the 60-day wait.
 async fn setup_bankrupt(test_f: &mut TestFixture) -> anyhow::Result<MarginfiAccountFixture> {
     let user = setup_borrower(test_f).await?;
     bankrupt(test_f, &user).await?;
+    wait_out_inactivity(test_f).await;
     Ok(user)
+}
+
+/// Moves the clock past the close's 60-day inactivity wait.
+async fn wait_out_inactivity(test_f: &TestFixture) {
+    test_f.advance_time(61 * SECONDS_PER_DAY).await;
 }
 
 async fn edit_account(
@@ -238,44 +246,7 @@ async fn close_bankrupt_account_mainnet_3hmoe_residual_debt() -> anyhow::Result<
             .await?;
     }
     assert!(lamports(&test_f, record).await.is_none());
-    let before = user.load().await;
-    assert_eq!(before.liquidation_record, Pubkey::default());
-    let sol_before = test_f.get_bank(&BankMint::Sol).load().await;
-    let uxd_before = test_f.get_bank(&BankMint::Fixed).load().await;
-    let usdc_before = test_f.get_bank(&BankMint::Usdc).load().await;
-
-    // SOL dust and the UXD asset are processed first; the USDC debt then rejects the close.
-    let err = user
-        .try_admin_close_bankrupt_account(fee_wallet, &banks, None)
-        .await
-        .unwrap_err();
-    assert_custom_error!(err, MarginfiError::BankruptAccountHasUnsettledDebt);
-    assert_eq!(user.load().await.lending_account, before.lending_account);
-    assert!(lamports(&test_f, user.key).await.is_some());
-    assert_eq!(
-        test_f
-            .get_bank(&BankMint::Sol)
-            .load()
-            .await
-            .total_liability_shares,
-        sol_before.total_liability_shares
-    );
-    assert_eq!(
-        test_f
-            .get_bank(&BankMint::Fixed)
-            .load()
-            .await
-            .total_asset_shares,
-        uxd_before.total_asset_shares
-    );
-    assert_eq!(
-        test_f
-            .get_bank(&BankMint::Usdc)
-            .load()
-            .await
-            .total_liability_shares,
-        usdc_before.total_liability_shares
-    );
+    assert_eq!(user.load().await.liquidation_record, Pubkey::default());
 
     // The real balance order is sorted by real bank keys. The fixture uses different keys, so
     // restore the invariant before the observation-account helper sorts by those fixture keys.
@@ -286,13 +257,32 @@ async fn close_bankrupt_account_mainnet_3hmoe_residual_debt() -> anyhow::Result<
             .sort_by_key(|balance| core::cmp::Reverse(balance.bank_pk));
     })
     .await?;
-    // Neither liability reaches one share, so the ordinary bankruptcy health check rejects it.
+    // Neither liability reaches one share, so the ordinary bankruptcy health check rejects it...
     let err = test_f
         .marginfi_group
         .try_handle_bankruptcy(test_f.get_bank(&BankMint::Usdc), &user)
         .await
         .unwrap_err();
     assert_custom_error!(err, MarginfiError::AccountNotBankrupt);
+
+    // ...so the close removes both, and keeps the UXD deposit's shares as destroyed.
+    let (_, usdc_residue) = balance_shares(&user.load().await, usdc);
+    let (uxd_shares, _) = balance_shares(&user.load().await, uxd);
+    let uxd_before = test_f.get_bank(&BankMint::Fixed).load().await;
+    let usdc_before = test_f.get_bank(&BankMint::Usdc).load().await;
+    let banks = user.active_balance_banks().await;
+    user.try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await?;
+    assert!(lamports(&test_f, user.key).await.is_none());
+
+    let usdc_after = test_f.get_bank(&BankMint::Usdc).load().await;
+    assert_eq!(
+        I80F48::from(usdc_after.total_liability_shares),
+        I80F48::from(usdc_before.total_liability_shares) - usdc_residue
+    );
+    let uxd_after = test_f.get_bank(&BankMint::Fixed).load().await;
+    assert_eq!(uxd_after.total_asset_shares, uxd_before.total_asset_shares);
+    assert_eq!(I80F48::from(uxd_after.destroyed_asset_shares), uxd_shares);
     Ok(())
 }
 
@@ -300,7 +290,8 @@ async fn close_bankrupt_account_mainnet_3hmoe_residual_debt() -> anyhow::Result<
 #[tokio::test]
 async fn close_bankrupt_account_after_bankruptcy() -> anyhow::Result<()> {
     let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let user = setup_bankrupt(&mut test_f).await?;
+    let user = setup_borrower(&mut test_f).await?;
+    bankrupt(&test_f, &user).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol).key;
 
     let payer = test_f.payer();
@@ -328,6 +319,16 @@ async fn close_bankrupt_account_after_bankruptcy() -> anyhow::Result<()> {
 
     let banks = user.active_balance_banks().await;
     assert_eq!(banks.len(), 2);
+
+    // Bankruptcy restarts the 60-day inactivity clock
+    let bankrupted_at = user.load().await.last_update as i64;
+    test_f.set_time(bankrupted_at + 60 * SECONDS_PER_DAY);
+    let err = user
+        .try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::IllegalAction);
+    test_f.set_time(bankrupted_at + 60 * SECONDS_PER_DAY + 1);
     user.try_admin_close_bankrupt_account(fee_wallet, &banks, None)
         .await?;
 
@@ -338,11 +339,16 @@ async fn close_bankrupt_account_after_bankruptcy() -> anyhow::Result<()> {
         fee_wallet_before + account_lamports + pool_lamports
     );
 
-    // The dust collateral is removed from the bank, and stops counting as a lending position
+    // The dust collateral's tokens stay in the vault, so its shares stay in the totals as
+    // destroyed, and stop counting as a lending position
     let usdc_after = test_f.get_bank(&BankMint::Usdc).load().await;
     assert_eq!(
-        I80F48::from(usdc_after.total_asset_shares),
-        I80F48::from(usdc_before.total_asset_shares) - DUST
+        usdc_after.total_asset_shares,
+        usdc_before.total_asset_shares
+    );
+    assert_eq!(
+        I80F48::from(usdc_after.destroyed_asset_shares),
+        I80F48::from(usdc_before.destroyed_asset_shares) + DUST
     );
     assert_eq!(
         usdc_after.lending_position_count,
@@ -389,140 +395,76 @@ async fn close_bankrupt_account_with_closed_bank(closed: BankMint) -> anyhow::Re
     Ok(())
 }
 
-/// Dust debt in a live bank is removed, and the bank accrues interest up to now first.
+/// Debt of any size is removed and its value socialized among the bank's depositors, even if that
+/// kills the bank.
+#[test_case(false; "socialized")]
+#[test_case(true; "kills bank")]
 #[tokio::test]
-async fn close_bankrupt_account_dust_debt_accrues_bank() -> anyhow::Result<()> {
+async fn close_bankrupt_account_socializes_any_debt(kills: bool) -> anyhow::Result<()> {
     let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    // Another borrower keeps the SOL bank accruing
-    setup_borrower(&mut test_f).await?;
     let user = setup_borrower(&mut test_f).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol).key;
-    let dust_debt = I80F48!(0.00001);
-    edit_account(&user, |account| {
-        account.set_flag(ACCOUNT_DISABLED, false);
-        let balance = account
-            .lending_account
-            .balances
-            .iter_mut()
-            .find(|balance| balance.bank_pk == sol_bank)
-            .unwrap();
-        balance.liability_shares = dust_debt.into();
-    })
-    .await?;
-    let sol_before = test_f.get_bank(&BankMint::Sol).load().await;
-    test_f.advance_time(86_400).await;
-
-    let banks = user.active_balance_banks().await;
-    user.try_admin_close_bankrupt_account(test_f.marginfi_group.fee_wallet, &banks, None)
-        .await?;
-
-    let sol_after = test_f.get_bank(&BankMint::Sol).load().await;
-    assert_eq!(
-        I80F48::from(sol_after.total_liability_shares),
-        I80F48::from(sol_before.total_liability_shares) - dust_debt
-    );
-    assert!(I80F48::from(sol_after.asset_share_value) > I80F48::from(sol_before.asset_share_value));
-    Ok(())
-}
-
-/// A leg worth less than the remaining collateral can still be bankrupted once the account is
-/// disabled, so it never blocks the close.
-#[test_case(false; "not disabled")]
-#[test_case(true; "disabled")]
-#[tokio::test]
-async fn close_bankrupt_account_leg_below_assets(disabled: bool) -> anyhow::Result<()> {
-    let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let user = setup_borrower(&mut test_f).await?;
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc).key;
-    let sol_bank = test_f.get_bank(&BankMint::Sol).key;
-    // $0.001 of collateral against ~$0.00001 of debt
-    edit_account(&user, |account| {
-        for balance in account.lending_account.balances.iter_mut() {
-            if balance.bank_pk == usdc_bank {
-                balance.asset_shares = DUST.into();
-            } else if balance.bank_pk == sol_bank {
-                balance.liability_shares = I80F48!(1_000).into();
-            }
-        }
-        if disabled {
-            account.set_flag(ACCOUNT_DISABLED, false);
-        }
-    })
-    .await?;
-
-    let res = test_f
-        .marginfi_group
-        .try_handle_bankruptcy(test_f.get_bank(&BankMint::Sol), &user)
-        .await;
-    if !disabled {
-        assert_custom_error!(res.unwrap_err(), MarginfiError::AccountNotBankrupt);
-        return Ok(());
-    }
-    res?;
-
-    let banks = user.active_balance_banks().await;
-    user.try_admin_close_bankrupt_account(test_f.marginfi_group.fee_wallet, &banks, None)
-        .await?;
-    assert_eq!(lamports(&test_f, user.key).await, None);
-    Ok(())
-}
-
-/// Unsettled debt must go through bankruptcy, which uses insurance first. In a bank already killed
-/// by bankruptcy it is removed as is.
-#[test_case(false; "live bank")]
-#[test_case(true; "killed bank")]
-#[tokio::test]
-async fn close_bankrupt_account_unsettled_debt(killed: bool) -> anyhow::Result<()> {
-    let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let user = setup_borrower(&mut test_f).await?;
     edit_account(&user, |account| account.set_flag(ACCOUNT_DISABLED, false)).await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol).key;
-    if killed {
+    wait_out_inactivity(&test_f).await;
+    let banks = user.active_balance_banks().await;
+    // Accrue now, so the close itself moves no share value
+    test_f
+        .marginfi_group
+        .try_accrue_interest(test_f.get_bank(&BankMint::Sol))
+        .await?;
+    if kills {
+        // Deposits worth less than the debt
         edit_bank(&test_f, sol_bank, |bank| {
-            bank.config.operational_state = BankOperationalState::KilledByBankruptcy
+            bank.asset_share_value = I80F48!(0.000001).into()
         })
         .await;
     }
     let (_, debt_shares) = balance_shares(&user.load().await, sol_bank);
     let sol_before = test_f.get_bank(&BankMint::Sol).load().await;
 
-    let banks = user.active_balance_banks().await;
-    let res = user
-        .try_admin_close_bankrupt_account(test_f.marginfi_group.fee_wallet, &banks, None)
-        .await;
+    user.try_admin_close_bankrupt_account(test_f.marginfi_group.fee_wallet, &banks, None)
+        .await?;
 
-    if killed {
-        res?;
-        let sol_after = test_f.get_bank(&BankMint::Sol).load().await;
+    let sol_after = test_f.get_bank(&BankMint::Sol).load().await;
+    assert_eq!(
+        I80F48::from(sol_after.total_liability_shares),
+        I80F48::from(sol_before.total_liability_shares) - debt_shares
+    );
+    if kills {
+        assert_eq!(I80F48::from(sol_after.asset_share_value), I80F48::ZERO);
         assert_eq!(
-            I80F48::from(sol_after.total_liability_shares),
-            I80F48::from(sol_before.total_liability_shares) - debt_shares
+            sol_after.config.operational_state,
+            BankOperationalState::KilledByBankruptcy
         );
-        assert_eq!(sol_after.asset_share_value, sol_before.asset_share_value);
     } else {
-        assert_custom_error!(
-            res.unwrap_err(),
-            MarginfiError::BankruptAccountHasUnsettledDebt
+        let total_shares = I80F48::from(sol_before.total_asset_shares);
+        let debt = debt_shares * I80F48::from(sol_before.liability_share_value);
+        assert!(debt > I80F48::ZERO);
+        assert_eq!(
+            I80F48::from(sol_after.asset_share_value),
+            (total_shares * I80F48::from(sol_before.asset_share_value) - debt) / total_shares
+        );
+        assert_eq!(
+            sol_after.config.operational_state,
+            BankOperationalState::Operational
         );
     }
     Ok(())
 }
 
 /// Isolated-tier collateral carries no weight in the bankruptcy check, so it may still be worth
-/// real tokens. Dust below one native unit is not.
+/// real tokens: the close seizes it to the global fee wallet. Dust below one native unit is purged
+/// like any other deposit.
 #[test_case(false; "meaningful isolated collateral")]
 #[test_case(true; "isolated dust")]
 #[tokio::test]
 async fn close_bankrupt_account_isolated_collateral(dust_only: bool) -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc).key;
+    let bank_f = test_f.get_bank(&BankMint::Usdc);
+    let usdc_bank = bank_f.key;
     let user = test_f.create_marginfi_account().await;
-    let user_usdc = test_f
-        .get_bank(&BankMint::Usdc)
-        .mint
-        .create_token_account_and_mint_to(1_000)
-        .await;
-    user.try_bank_deposit(user_usdc.key, test_f.get_bank(&BankMint::Usdc), 100, None)
+    let user_usdc = bank_f.mint.create_token_account_and_mint_to(1_000).await;
+    user.try_bank_deposit(user_usdc.key, bank_f, 100, None)
         .await?;
     edit_account(&user, |account| {
         account.set_flag(ACCOUNT_DISABLED, false);
@@ -535,20 +477,59 @@ async fn close_bankrupt_account_isolated_collateral(dust_only: bool) -> anyhow::
         bank.config.risk_tier = RiskTier::Isolated
     })
     .await;
-
-    let res = user
-        .try_admin_close_bankrupt_account(test_f.marginfi_group.fee_wallet, &[usdc_bank], None)
-        .await;
+    wait_out_inactivity(&test_f).await;
+    let fee_wallet = test_f.marginfi_group.fee_wallet;
 
     if dust_only {
-        res?;
+        let before = bank_f.load().await;
+        user.try_admin_close_bankrupt_account(fee_wallet, &[usdc_bank], None)
+            .await?;
         assert_eq!(lamports(&test_f, user.key).await, None);
-    } else {
-        assert_custom_error!(
-            res.unwrap_err(),
-            MarginfiError::BankruptAccountHasIsolatedCollateral
+        let after = bank_f.load().await;
+        assert_eq!(after.total_asset_shares, before.total_asset_shares);
+        assert_eq!(
+            I80F48::from(after.destroyed_asset_shares),
+            I80F48::from(before.destroyed_asset_shares) + I80F48!(0.5)
         );
+        return Ok(());
     }
+
+    // Without the seizure accounts the close can't proceed
+    let err = user
+        .try_admin_close_bankrupt_account(fee_wallet, &[usdc_bank], None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::InvalidBankAccount);
+
+    let fee_ata = TokenAccountFixture::new_from_ata(
+        test_f.context.clone(),
+        &bank_f.mint.key,
+        &fee_wallet,
+        &bank_f.get_token_program(),
+    )
+    .await;
+    // The tokens must go to the global fee wallet's ATA
+    let wrong = MarginfiAccountFixture::isolated_seize_metas(bank_f, user_usdc.key);
+    let err = user
+        .try_admin_close_bankrupt_account_with_seizures(fee_wallet, &[usdc_bank], &wrong, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::InvalidFeeAta);
+
+    let bank_before = bank_f.load().await;
+    let seizures = MarginfiAccountFixture::isolated_seize_metas(bank_f, fee_ata.key);
+    user.try_admin_close_bankrupt_account_with_seizures(fee_wallet, &[usdc_bank], &seizures, None)
+        .await?;
+
+    assert_eq!(lamports(&test_f, user.key).await, None);
+    assert_eq!(fee_ata.balance().await, 100 * 10u64.pow(6));
+    let bank_after = bank_f.load().await;
+    assert_eq!(
+        bank_after.lending_position_count,
+        bank_before.lending_position_count - 1
+    );
+    assert!(I80F48::from(bank_after.total_asset_shares).is_zero());
+    assert!(I80F48::from(bank_after.destroyed_asset_shares).is_zero());
     Ok(())
 }
 
@@ -558,6 +539,7 @@ enum Ineligible {
     Migrated,
     Flag(u64),
     LiquidationRecord,
+    ActiveOrder,
 }
 
 #[test_case(Ineligible::NotDisabled)]
@@ -565,6 +547,7 @@ enum Ineligible {
 #[test_case(Ineligible::Flag(ACCOUNT_FROZEN))]
 #[test_case(Ineligible::Flag(ACCOUNT_IN_RECEIVERSHIP))]
 #[test_case(Ineligible::LiquidationRecord)]
+#[test_case(Ineligible::ActiveOrder)]
 #[tokio::test]
 async fn close_bankrupt_account_rejects_ineligible(case: Ineligible) -> anyhow::Result<()> {
     let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -577,10 +560,12 @@ async fn close_bankrupt_account_rejects_ineligible(case: Ineligible) -> anyhow::
             Ineligible::Migrated => account.migrated_to = Pubkey::new_unique(),
             Ineligible::Flag(flag) => account.set_flag(flag, false),
             Ineligible::LiquidationRecord => account.liquidation_record = Pubkey::new_unique(),
+            Ineligible::ActiveOrder => account.active_orders = 1,
             Ineligible::NotDisabled => {}
         }
     })
     .await?;
+    wait_out_inactivity(&test_f).await;
 
     let banks = user.active_balance_banks().await;
     let res = user
@@ -590,8 +575,32 @@ async fn close_bankrupt_account_rejects_ineligible(case: Ineligible) -> anyhow::
     Ok(())
 }
 
-/// Open orders don't block the close; the orphaned order can still be closed with
-/// `marginfi_account_keeper_close_order` afterwards.
+/// A disabled account can't take on new positions as a liquidator, which the close would purge.
+#[tokio::test]
+async fn disabled_account_cannot_liquidate() -> anyhow::Result<()> {
+    let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let liquidatee = setup_borrower(&mut test_f).await?;
+    let liquidator = test_f.create_marginfi_account().await;
+    edit_account(&liquidator, |account| {
+        account.set_flag(ACCOUNT_DISABLED, false)
+    })
+    .await?;
+
+    let err = liquidator
+        .try_liquidate(
+            &liquidatee,
+            test_f.get_bank(&BankMint::Usdc),
+            1,
+            test_f.get_bank(&BankMint::Sol),
+        )
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::AccountDisabled);
+    Ok(())
+}
+
+/// Open orders block the close, but a keeper may close the orders of a disabled account even while
+/// their balances remain.
 #[tokio::test]
 async fn close_bankrupt_account_with_open_order() -> anyhow::Result<()> {
     let mut test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
@@ -607,19 +616,34 @@ async fn close_bankrupt_account_with_open_order() -> anyhow::Result<()> {
             },
         )
         .await?;
-    bankrupt(&test_f, &user).await?;
+    let fee_wallet = test_f.marginfi_group.fee_wallet;
+    let keeper = test_f.payer_keypair();
+
+    // Both tagged balances remain, so only the disabled flag lets the keeper close the order
+    let err = user
+        .try_keeper_close_order(order, &keeper, fee_wallet)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::LiquidatorOrderCloseNotAllowed);
+    edit_account(&user, |account| account.set_flag(ACCOUNT_DISABLED, false)).await?;
+    wait_out_inactivity(&test_f).await;
     assert_eq!(user.load().await.active_orders, 1);
 
-    let fee_wallet = test_f.marginfi_group.fee_wallet;
     let banks = user.active_balance_banks().await;
-    user.try_admin_close_bankrupt_account(fee_wallet, &banks, None)
-        .await?;
-    assert_eq!(lamports(&test_f, user.key).await, None);
+    let err = user
+        .try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::IllegalAction);
 
-    let keeper = test_f.payer_keypair();
     user.try_keeper_close_order(order, &keeper, fee_wallet)
         .await?;
     assert_eq!(lamports(&test_f, order).await, None);
+    assert_eq!(user.load().await.active_orders, 0);
+
+    user.try_admin_close_bankrupt_account(fee_wallet, &banks, None)
+        .await?;
+    assert_eq!(lamports(&test_f, user.key).await, None);
     Ok(())
 }
 
