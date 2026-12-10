@@ -254,7 +254,7 @@ async fn kamino_withdraw_records_underlying_on_bank_rate_limiter(
     );
 
     if internal_refresh {
-        warp_clock_forward(&setup).await?;
+        advance_kamino_clock(&setup).await;
         setup
             .test_f
             .run_kamino_withdraw_with_options(
@@ -414,14 +414,13 @@ async fn kamino_withdraw_local_instruction_call_failure_oversized_amount(
     Ok(())
 }
 
-async fn warp_clock_forward(setup: &KaminoBankSetup) -> anyhow::Result<()> {
+async fn advance_kamino_clock(setup: &KaminoBankSetup) {
     let clock = setup.test_f.get_clock().await;
     let next_slot = clock.slot + WARP_DAYS * SOLANA_SLOTS_PER_DAY;
     let next_timestamp = clock.unix_timestamp + (WARP_DAYS * 24 * 60 * 60) as i64;
-    // Kamino accrues interest using slots or timestamps depending on the reserve configuration.
-    setup.test_f.context.borrow_mut().warp_to_slot(next_slot)?;
+    // Kamino reads the Clock sysvar for slot- or time-based interest accrual. Advancing the
+    // sysvar directly avoids making program-test process 30 days of validator slots.
     setup.test_f.set_clock(next_slot, next_timestamp).await;
-    Ok(())
 }
 
 async fn send_kamino_ixs(
@@ -485,6 +484,80 @@ async fn kamino_cb_first_observation_seeds_multiplier_adjusted_reference() -> an
 
     let seeded_ref: I80F48 = warmed.cb_reference_price.into();
     assert_eq!(seeded_ref, raw_price * multiplier);
+    Ok(())
+}
+
+#[test_case(true; "zero weight permits withdrawal and records the halt")]
+#[test_case(false; "positive weight rejects the price jump")]
+#[tokio::test]
+async fn kamino_withdraw_gates_before_cache_update(zero_weight: bool) -> anyhow::Result<()> {
+    let setup =
+        TestFixture::setup_kamino_bank(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let test_f = &setup.test_f;
+    let now = test_f.get_clock().await.unix_timestamp;
+    for feed in [PYTH_SOL_FEED, PYTH_PYUSD_FEED, PYTH_USDC_FEED] {
+        test_f.set_pyth_oracle_timestamp(feed, now).await;
+    }
+    let (user, tokens) = setup.create_user_with_liquidity(500.0).await;
+    test_f
+        .run_kamino_deposit(&setup.bank_f, &user, tokens.key, 100_000_000)
+        .await?;
+    if zero_weight {
+        setup.bank_f.set_asset_weights_to_zero().await?;
+    }
+
+    let sol = test_f.get_bank(&BankMint::Sol);
+    let healthy = test_f.sol_mint.create_token_account_and_mint_to(100).await;
+    user.try_bank_deposit(healthy.key, sol, 100, None).await?;
+    let pyusd = test_f.get_bank(&BankMint::PyUSD);
+    let lender = test_f.create_marginfi_account().await;
+    let supply = test_f
+        .pyusd_mint
+        .create_token_account_and_mint_to(1_000)
+        .await;
+    lender
+        .try_bank_deposit(supply.key, pyusd, 1_000, None)
+        .await?;
+    let debt = test_f.pyusd_mint.create_empty_token_account().await;
+    user.try_bank_borrow(debt.key, pyusd, 1).await?;
+
+    // Enable first, then seed the multiplier-adjusted reference through a withdrawal.
+    test_f
+        .set_pyth_oracle_price_native(PYTH_USDC_FEED, 1_000_000, 0, now)
+        .await;
+    setup
+        .bank_f
+        .update_config(standard_cb_config(), None)
+        .await?;
+    test_f
+        .run_kamino_withdraw(&setup.bank_f, &user, tokens.key, 100_000, Some(false))
+        .await?;
+    let seeded = setup.bank_f.load().await;
+    assert!(I80F48::from(seeded.cb_reference_price) > I80F48::ZERO);
+    assert!(!seeded.is_cb_halted(now));
+
+    let clock = test_f.get_clock().await;
+    test_f.set_clock(clock.slot + 100, now + 1).await;
+    for feed in [PYTH_SOL_FEED, PYTH_PYUSD_FEED] {
+        test_f.set_pyth_oracle_timestamp(feed, now + 1).await;
+    }
+    test_f
+        .set_pyth_oracle_price_native(PYTH_USDC_FEED, 3_000_000, 0, now + 1)
+        .await;
+    let result = test_f
+        .run_kamino_withdraw(&setup.bank_f, &user, tokens.key, 1_000_000, Some(false))
+        .await;
+    if zero_weight {
+        result?;
+        assert!(setup.bank_f.load().await.is_cb_halted(now + 1));
+        let halted = test_f
+            .run_kamino_withdraw(&setup.bank_f, &user, tokens.key, 2_000_000, Some(false))
+            .await;
+        assert_custom_error!(halted.unwrap_err(), MarginfiError::BankCircuitBreakerHalted);
+    } else {
+        assert_custom_error!(result.unwrap_err(), MarginfiError::CircuitBreakerPriceJump);
+        assert!(!setup.bank_f.load().await.is_cb_halted(now + 1));
+    }
     Ok(())
 }
 
@@ -598,7 +671,7 @@ async fn kamino_deposit_refresh_flag_uses_refreshed_exchange_rate() -> anyhow::R
         .await
         .expect("initial deposit must create an active balance");
 
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
     TestFixture::process_ixs(
         setup.test_f.context.clone(),
         &[user
@@ -638,7 +711,7 @@ async fn kamino_deposit_refresh_flag_uses_refreshed_exchange_rate() -> anyhow::R
     );
 
     let pre_internal_reserve = setup.load_reserve().await;
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
 
     setup
         .test_f
@@ -718,7 +791,7 @@ async fn kamino_deposit_with_caller_supplied_refresh_succeeds(
         .expect("initial deposit must create an active balance");
     let pre_reserve = setup.load_reserve().await;
 
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
 
     setup
         .test_f
@@ -790,7 +863,7 @@ async fn kamino_withdraw_uses_refreshed_exchange_rate(
         .await
         .expect("Kamino balance must be active before withdrawing");
     let pre_reserve = setup.load_reserve().await;
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
 
     let amount = if withdraw_all {
         0
@@ -891,7 +964,7 @@ async fn kamino_withdraw_without_refresh_flag_fails_on_stale_state(
         .run_kamino_deposit(&setup.bank_f, &user, user_token.key, 5_000_000_000)
         .await?;
 
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
 
     if refresh_reserve_first {
         TestFixture::process_ixs(
@@ -1049,7 +1122,7 @@ async fn kamino_withdraw_rolls_back_when_obligation_refresh_fails(
         .test_f
         .run_kamino_deposit(&setup.bank_f, &user, user_token.key, 100_000_000)
         .await?;
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
 
     // Keep the reserve valid, but make Kamino reject the obligation's market after the reserve
     // refresh. Marginfi's own deposit-reserve constraints still pass.
@@ -1094,7 +1167,7 @@ async fn kamino_withdraw_rolls_back_when_obligation_refresh_fails(
 async fn kamino_deposit_rolls_back_refresh_when_transfer_fails() -> anyhow::Result<()> {
     let setup = TestFixture::setup_kamino_bank(None).await;
     let (user, user_token) = setup.create_user_with_liquidity(10.0).await;
-    warp_clock_forward(&setup).await?;
+    advance_kamino_clock(&setup).await;
     let before = kamino_account_data(&setup, user.key, user_token.key).await?;
 
     let mut ix = user
