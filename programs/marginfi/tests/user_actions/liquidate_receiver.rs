@@ -3186,10 +3186,8 @@ async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// $19 of SOL against $10 of USDC and $9.50 of PyUSD, in bad debt, with PyUSD put in `pyusd_state`.
-async fn setup_bad_debt_liquidatee(
-    pyusd_state: BankOperationalState,
-) -> anyhow::Result<(
+/// $19 of SOL against $10 of USDC and $9.50 of PyUSD, in bad debt.
+async fn setup_bad_debt_liquidatee() -> anyhow::Result<(
     TestFixture,
     MarginfiAccountFixture,
     TokenAccountFixture,
@@ -3201,7 +3199,6 @@ async fn setup_bad_debt_liquidatee(
     )
     .await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
     test_f
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, 9_500_000_000, 0, 0)
         .await;
@@ -3215,6 +3212,17 @@ async fn setup_bad_debt_liquidatee(
             None,
         )
         .await?;
+    Ok((test_f, liquidatee, liquidator_usdc_acc, record_pk))
+}
+
+// A closeout may leave debt in a bankrupt bank, while the collateral left covers it.
+#[tokio::test]
+async fn liquidate_receiver_closeout_leaves_bankrupt_bank_debt() -> anyhow::Result<()> {
+    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_bad_debt_liquidatee().await?;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    // No instruction sets this state except a bankruptcy that wipes out every deposit
     {
         let mut ctx = test_f.context.borrow_mut();
         let mut bank_ai = ctx
@@ -3224,20 +3232,9 @@ async fn setup_bad_debt_liquidatee(
             .unwrap()
             .unwrap();
         let bank = from_bytes_mut::<Bank>(&mut bank_ai.data.as_mut_slice()[8..]);
-        bank.config.operational_state = pyusd_state;
+        bank.config.operational_state = BankOperationalState::KilledByBankruptcy;
         ctx.set_account(&pyusd_bank.key, &bank_ai.into());
     }
-    Ok((test_f, liquidatee, liquidator_usdc_acc, record_pk))
-}
-
-// A closeout may leave debt in a bankrupt bank, while the collateral left covers it.
-#[tokio::test]
-async fn liquidate_receiver_closeout_leaves_bankrupt_bank_debt() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) =
-        setup_bad_debt_liquidatee(BankOperationalState::KilledByBankruptcy).await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
     let payer = test_f.payer().clone();
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
 
@@ -3314,24 +3311,51 @@ async fn liquidate_receiver_closeout_leaves_bankrupt_bank_debt() -> anyhow::Resu
 
     assert_eq!(liquidator_sol_acc.balance().await, native!(1, "SOL"));
     let marginfi_account = liquidatee.load().await;
-    let banks: Vec<Pubkey> = marginfi_account
-        .lending_account
-        .get_active_balances_iter()
-        .map(|b| b.bank_pk)
-        .collect();
-    assert_eq!(banks.len(), 2);
-    assert!(banks.contains(&sol_bank.key) && banks.contains(&pyusd_bank.key));
+    let lending_account = &marginfi_account.lending_account;
+    assert_eq!(lending_account.get_active_balances_iter().count(), 2);
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let pyusd_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == pyusd_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(1000000000)
+    );
+    assert_eq!(
+        pyusd_bank
+            .load()
+            .await
+            .get_liability_amount(pyusd_balance.liability_shares.into())?,
+        I80F48!(9500000)
+    );
     Ok(())
 }
 
 // A closeout must repay debt in a paused bank too.
 #[tokio::test]
 async fn liquidate_receiver_closeout_repays_paused_debt() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) =
-        setup_bad_debt_liquidatee(BankOperationalState::Paused).await?;
+    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_bad_debt_liquidatee().await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    pyusd_bank
+        .update_config(
+            BankConfigOpt {
+                operational_state: Some(BankOperationalState::Paused),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
     let payer = test_f.payer().clone();
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
     let liquidator_pyusd_acc = pyusd_bank.mint.create_token_account_and_mint_to(20).await;
@@ -3570,13 +3594,32 @@ async fn liquidate_receiver_closeout_leaves_zero_priced_debt() -> anyhow::Result
 
     assert_eq!(liquidator_sol_acc.balance().await, native!(1.9, "SOL", f64));
     let marginfi_account = liquidatee.load().await;
-    let banks: Vec<Pubkey> = marginfi_account
-        .lending_account
-        .get_active_balances_iter()
-        .map(|b| b.bank_pk)
-        .collect();
-    assert_eq!(banks.len(), 2);
-    assert!(banks.contains(&sol_bank.key) && banks.contains(&fixed_bank.key));
+    let lending_account = &marginfi_account.lending_account;
+    assert_eq!(lending_account.get_active_balances_iter().count(), 2);
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let fixed_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == fixed_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(100000000)
+    );
+    assert_eq!(
+        fixed_bank
+            .load()
+            .await
+            .get_liability_amount(fixed_balance.liability_shares.into())?,
+        I80F48!(4750000)
+    );
     Ok(())
 }
 
