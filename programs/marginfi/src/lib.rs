@@ -810,6 +810,17 @@ pub mod marginfi {
         marginfi_account::admin_close_account(ctx)
     }
 
+    /// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
+    /// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+    /// pool and seized deposits go to the global fee wallet.
+    /// Remaining accounts: one writable bank per active balance, in balance order, then the
+    /// seizure accounts of each isolated deposit (see the handler).
+    pub fn admin_close_bankrupt_account<'info>(
+        ctx: Context<'info, AdminCloseBankruptAccount<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::admin_close_bankrupt_account(ctx)
+    }
+
     /// (Permissionless) Refresh the internal risk engine health cache. Useful for liquidators and
     /// other consumers that want to see the internal risk state of a user account. This cache is
     /// read-only and serves no purpose except being populated by this ix.

@@ -36,8 +36,8 @@ use marginfi_type_crate::{
     },
     types::{
         is_marginfi_asset_tag, BalanceSide, Bank, BankVaultType, HealthPriceMode, MarginfiAccount,
-        MarginfiGroup, OraclePriceType, PriceBias, RequirementType, ACCOUNT_IN_RECEIVERSHIP,
-        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        MarginfiGroup, OraclePriceType, PriceBias, RequirementType, ACCOUNT_DISABLED,
+        ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
     },
 };
 
@@ -772,6 +772,9 @@ pub struct LendingAccountLiquidate<'info> {
             let a = liquidator_marginfi_account.load()?;
             !a.get_flag(ACCOUNT_IN_RECEIVERSHIP)
         } @ MarginfiError::ForbiddenIx,
+        constraint = {
+            !liquidator_marginfi_account.load()?.get_flag(ACCOUNT_DISABLED)
+        } @ MarginfiError::AccountDisabled,
         constraint = {
             let a = liquidator_marginfi_account.load()?;
             account_not_frozen_for_authority(&a, authority.key())
