@@ -1234,15 +1234,21 @@ export type CloseBankArgs = {
   /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
   forceClose?: boolean;
   admin: PublicKey;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives whatever the vaults hold. */
+  adminTokenAccount: PublicKey;
 };
 
 export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
   const ix = program.methods
-    .lendingPoolCloseBank(args.forceClose ?? null)
+    .closeBank(args.forceClose ?? null)
     .accounts({
       // group: args.marginfiGroup,
       bank: args.bank,
       // admin: args.admin,
+      mint: args.mint,
+      adminTokenAccount: args.adminTokenAccount,
+      tokenProgram: TOKEN_PROGRAM_ID,
     })
     .instruction();
   return ix;

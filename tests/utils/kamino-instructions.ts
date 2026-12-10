@@ -364,3 +364,63 @@ export const makeKaminoWithdrawIx = async (
 
   return ix;
 };
+
+export type CloseBankKaminoArgs = {
+  bank: PublicKey;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives the seed and the vaults' contents. */
+  adminTokenAccount: PublicKey;
+  lendingMarket: PublicKey;
+  reserve: PublicKey;
+  /** Defaults to the bank's obligation. */
+  obligation?: PublicKey;
+  obligationFarmUserState?: PublicKey | null;
+  reserveFarmState?: PublicKey | null;
+};
+
+/** `close_bank_kamino`: withdraws the seed position, then closes the bank. */
+export const closeBankKamino = (
+  program: Program<Marginfi>,
+  args: CloseBankKaminoArgs,
+): Promise<TransactionInstruction> => {
+  const [authority] = deriveLiquidityVaultAuthority(
+    program.programId,
+    args.bank,
+  );
+  return program.methods
+    .closeBankKamino(null)
+    .accounts({
+      close: {
+        // group, admin, vaults and vault authorities: inferred
+        bank: args.bank,
+        mint: args.mint,
+        adminTokenAccount: args.adminTokenAccount,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+      obligation:
+        args.obligation ??
+        deriveBaseObligation(authority, args.lendingMarket)[0],
+      reserve: args.reserve,
+      lendingMarket: args.lendingMarket,
+      lendingMarketAuthority: deriveLendingMarketAuthority(
+        KLEND_PROGRAM_ID,
+        args.lendingMarket,
+      )[0],
+      reserveLiquiditySupply: deriveReserveLiquiditySupply(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      reserveCollateralMint: deriveReserveCollateralMint(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      reserveSourceCollateral: deriveReserveCollateralSupply(
+        KLEND_PROGRAM_ID,
+        args.reserve,
+      )[0],
+      obligationFarmUserState: args.obligationFarmUserState ?? null,
+      reserveFarmState: args.reserveFarmState ?? null,
+      collateralTokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction();
+};

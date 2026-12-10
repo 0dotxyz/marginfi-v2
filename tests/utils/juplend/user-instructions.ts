@@ -259,3 +259,46 @@ export const makeJuplendNativeUpdateRateIx = async (
     })
     .instruction();
 };
+
+export type CloseBankJuplendArgs = {
+  bank: PublicKey;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives the seed and the vaults' contents. */
+  adminTokenAccount: PublicKey;
+  pool: JuplendPoolKeys;
+  fTokenVault: PublicKey;
+  withdrawIntermediaryAta: PublicKey;
+  claimAccount: PublicKey;
+};
+
+/** `close_bank_juplend`: redeems the seed position, then closes the bank. */
+export const closeBankJuplend = (
+  program: Program<Marginfi>,
+  args: CloseBankJuplendArgs,
+): Promise<TransactionInstruction> => {
+  const { pool } = args;
+  return program.methods
+    .closeBankJuplend(null)
+    .accounts({
+      close: {
+        // group, admin, vaults and vault authorities: inferred
+        bank: args.bank,
+        mint: args.mint,
+        adminTokenAccount: args.adminTokenAccount,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+      lending: pool.lending,
+      fTokenMint: pool.fTokenMint,
+      fTokenVault: args.fTokenVault,
+      withdrawIntermediaryAta: args.withdrawIntermediaryAta,
+      lendingAdmin: pool.lendingAdmin,
+      supplyTokenReservesLiquidity: pool.tokenReserve,
+      lendingSupplyPositionOnLiquidity: pool.supplyPositionOnLiquidity,
+      rateModel: pool.rateModel,
+      vault: pool.vault,
+      claimAccount: args.claimAccount,
+      liquidity: pool.liquidity,
+      rewardsRateModel: pool.lendingRewardsRateModel,
+    })
+    .instruction();
+};

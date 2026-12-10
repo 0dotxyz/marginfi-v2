@@ -424,7 +424,8 @@ const SCOUT_TARGET_PROGRAM_ARTIFACT: &str = "programs/marginfi_program.so";
 // LendingPoolCollectBankFees.fee_ata = self.scout_prepare_collect_bank_fees(),
 
 
-// LendingPoolCloseBank.bank = match self.scout_mint_lending_pool_close_bank_guard_bank(true, 0, fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO) { Some(v) => v, None => return false }
+// CloseBank.bank = match self.scout_mint_close_bank_guard_bank(true, 0, fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO) { Some(v) => v, None => return false }
+// CloseBank.admin_token_account = self.signer_token_account
 
 // EditGlobalFeeState.program_fee_rate = marginfi::types::WrappedI80F48::from_i80f48(fixed::types::I80F48::from_num(0.1))
 
@@ -5257,25 +5258,34 @@ impl MarginfiFixture {
         __scout_success
     }
 
-    pub fn action_lending_pool_close_bank(&mut self) -> bool {
+    pub fn action_close_bank(&mut self) -> bool {
         let group = self.marginfi_group;
-        let bank = match self.scout_mint_lending_pool_close_bank_guard_bank(true, 0, fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO) { Some(v) => v, None => return false };
+        let bank = match self.scout_mint_close_bank_guard_bank(true, 0, fixed::types::I80F48::ZERO, fixed::types::I80F48::ZERO) { Some(v) => v, None => return false };
         let admin = self.payer.pubkey();
         let __scout_success = self.ctx
             .program(self.program_id)
-            .call(instruction::LendingPoolCloseBank { force_close: Some(false) })
-            .accounts(accounts::LendingPoolCloseBank {
+            .call(instruction::CloseBank { force_close: Some(false) })
+            .accounts(accounts::CloseBank {
                 group: group,
                 bank: bank,
                 admin: admin,
+                mint: self.bank_mint,
+                admin_token_account: self.signer_token_account,
+                liquidity_vault: Pubkey::find_program_address(&[LIQUIDITY_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                liquidity_vault_authority: Pubkey::find_program_address(&[LIQUIDITY_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                insurance_vault: Pubkey::find_program_address(&[INSURANCE_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                insurance_vault_authority: Pubkey::find_program_address(&[INSURANCE_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                fee_vault: Pubkey::find_program_address(&[FEE_VAULT_SEED, bank.as_ref()], &self.program_id).0,
+                fee_vault_authority: Pubkey::find_program_address(&[FEE_VAULT_AUTHORITY_SEED, bank.as_ref()], &self.program_id).0,
+                token_program: spl_token::id(),
             })
             .signers(&[&*self.payer])
             .send()
             .map(|o| o.is_success())
             .unwrap_or(false);
         if __scout_success {
-            // SCOUT:ACTION-HOOK:lending_pool_close_bank:BEGIN
-            // SCOUT:ACTION-HOOK:lending_pool_close_bank:END
+            // SCOUT:ACTION-HOOK:close_bank:BEGIN
+            // SCOUT:ACTION-HOOK:close_bank:END
         }
         __scout_success
     }
@@ -6746,7 +6756,7 @@ impl MarginfiFixture {
         self.bank
     }
 
-    fn scout_prepare_lending_pool_close_bank_success(&mut self) -> Pubkey {
+    fn scout_prepare_close_bank_success(&mut self) -> Pubkey {
         self.bank
     }
 
@@ -10199,7 +10209,7 @@ impl MarginfiFixture {
             .unwrap_or(false)
     }
 
-    fn scout_mint_lending_pool_close_bank_guard_bank(
+    fn scout_mint_close_bank_guard_bank(
         &mut self,
         close_enabled: bool,
         lending_position_count: i32,
@@ -18127,7 +18137,7 @@ fn invariant_test(_f: &mut MarginfiFixture) {
                 "P-0005: bank {} lending_position_count={} but {} live lending balance(s) \
                  (asset_shares > 2e-4, ASSET_TAG_DEFAULT) are visible right now across the \
                  {} account(s) this iteration touched -- a bank whose count under-reports its \
-                 open positions can be closed by lending_pool_close_bank (close_bank.rs:28) \
+                 open positions can be closed by close_bank \
                  while depositors still hold claims against it",
                 bank_pk,
                 lending_count,
@@ -18141,7 +18151,7 @@ fn invariant_test(_f: &mut MarginfiFixture) {
                 "P-0005: bank {} borrowing_position_count={} but {} live borrowing balance(s) \
                  (liability_shares > 2e-4, ASSET_TAG_DEFAULT) are visible right now across the \
                  {} account(s) this iteration touched -- a bank whose count under-reports its \
-                 open positions can be closed by lending_pool_close_bank (close_bank.rs:28) \
+                 open positions can be closed by close_bank \
                  while borrowers still owe it",
                 bank_pk,
                 borrowing_count,
@@ -18219,7 +18229,7 @@ fn invariant_test(_f: &mut MarginfiFixture) {
                 "P-0006: group {} reports banks={} but {} Bank account(s) created under it by a \
                  real add-bank instruction on this lineage are still live and still name it as \
                  their group (of {} registered, {} distinct) -- group.banks is only ever moved by \
-                 MarginfiGroup::add_bank (+1) and lending_pool_close_bank (-1), so a count below \
+                 MarginfiGroup::add_bank (+1) and close_bank (-1), so a count below \
                  the banks that demonstrably exist means one of those two legs was skipped or ran \
                  twice",
                 group_pk,
