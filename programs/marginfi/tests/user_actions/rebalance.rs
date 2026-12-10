@@ -13,8 +13,9 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -665,6 +666,74 @@ async fn rebalance_order_close_rejects_transient_state() -> anyhow::Result<()> {
     f.user.set_account(&account).await?;
     f.process(&[keeper_ix]).await?;
     assert_eq!(f.user.load().await.active_orders, 0);
+    Ok(())
+}
+
+/// A frozen account's authority cannot update or close its rebalance order or withdraw its fee pool
+/// (#756). Permissionless paths still work: anyone may top up the pool, and a keeper may close a
+/// dead order. Unfreezing restores the authority's access.
+#[tokio::test]
+async fn rebalance_frozen_account_blocks_authority_order_actions() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let payer = f.test_f.payer();
+    f.top_up_pool(1_000_000).await?;
+    let update_ix = |cooldown: u64| {
+        f.user.make_update_rebalance_order_ix(
+            f.order_pda,
+            payer,
+            None,
+            None,
+            Some(cooldown),
+            None,
+            None,
+        )
+    };
+    let close_ix = f
+        .user
+        .make_close_rebalance_order_ix(f.order_pda, payer)
+        .await;
+
+    f.user.try_set_freeze(true).await?;
+    // Each attempt differs from its post-unfreeze retry so the two are distinct transactions.
+    let res = f.process_as_payer(&[update_ix(1).await]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountFrozen);
+    let withdraw_ix = f
+        .user
+        .make_withdraw_rebalance_fee_pool_ix(payer, payer, 1)
+        .await;
+    let res = f.process_as_payer(&[withdraw_ix]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountFrozen);
+    let res = f.process_as_payer(&[close_ix.clone()]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountFrozen);
+    // Top-ups stay permissionless while frozen.
+    f.top_up_pool(1).await?;
+    assert!(f.test_f.try_load(&f.order_pda).await?.is_some());
+
+    f.user.try_set_freeze(false).await?;
+    f.process_as_payer(&[update_ix(2).await]).await?;
+    let withdraw_ix = f
+        .user
+        .make_withdraw_rebalance_fee_pool_ix(payer, payer, u64::MAX)
+        .await;
+    f.process_as_payer(&[withdraw_ix]).await?;
+    assert_eq!(f.lamports_of(f.fee_pool()).await, 0);
+
+    // Once the order is dead, a keeper may still close it on a frozen account.
+    let dest = f.test_f.usdc_mint.create_empty_token_account().await;
+    f.user
+        .try_bank_withdraw(dest.key, &f.src_bank_f, DEPOSIT_USDC, Some(true))
+        .await?;
+    // Set the flag directly: a second identical freeze tx could be deduplicated on the same blockhash.
+    let mut account = f.user.load().await;
+    account.account_flags |= ACCOUNT_FROZEN;
+    f.user.set_account(&account).await?;
+    let keeper_ix = f
+        .user
+        .make_keeper_close_rebalance_order_ix(f.order_pda, f.keeper.pubkey())
+        .await;
+    f.process(&[keeper_ix]).await?;
+    assert_eq!(f.user.load().await.active_orders, 0);
+    assert!(f.test_f.try_load(&f.order_pda).await?.is_none());
     Ok(())
 }
 
