@@ -1018,6 +1018,18 @@ This is an accepted trade-off of the current liquidation and premium accounting 
 credited as collected only when backed by a repayment, and preserving liquidation incentives and
 principal recovery takes priority over guaranteeing collection of every premium receivable.
 
+### Receivership Repays Settle VBR Premium Before Principal, Even in Bad Debt
+
+During a receivership, a repay pays the VBR premium first and principal second, even when the
+account is already in bad debt. Classic liquidation does the opposite and repays principal only.
+For an insolvent account this means the repayment goes to the protocol's premium, and the principal
+left unpaid is socialized to lenders at bankruptcy, where the premium would otherwise have been
+written off instead.
+
+This requires a large premium to build up on an account that stays unliquidated until it is
+insolvent. Accrued premium counts against health and premiums are cranked regularly, so in
+practice the account becomes liquidatable long before that. We accept this inconsistency.
+
 ### Mixed e-mode Collateral Can Receive a Growing Liquidation Premium/Tag
 
 The e-mode exception to the growing liquidation-tag premium applies only when every collateral
