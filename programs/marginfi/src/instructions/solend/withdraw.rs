@@ -284,18 +284,20 @@ pub fn solend_withdraw<'info>(
                 )?;
             }
 
-            let bank_loader = &ctx.accounts.bank;
-            let mut bank = bank_loader.load_mut()?;
-            let clock = Clock::get()?;
-            let price_for_cache = fetch_unbiased_price_for_bank_cache(
-                &bank_loader.key(),
-                &bank,
-                &clock,
-                ctx.remaining_accounts,
-            )
-            .ok();
+            {
+                let bank_loader = &ctx.accounts.bank;
+                let mut bank = bank_loader.load_mut()?;
+                let clock = Clock::get()?;
+                let price_for_cache = fetch_unbiased_price_for_bank_cache(
+                    &bank_loader.key(),
+                    &bank,
+                    &clock,
+                    ctx.remaining_accounts,
+                )
+                .ok();
 
-            bank.update_cache_price(price_for_cache)?;
+                bank.update_cache_price(price_for_cache)?;
+            }
 
             health_cache.set_engine_ok(true);
             marginfi_account.set_health_cache(health_cache);
@@ -365,13 +367,12 @@ pub struct SolendWithdraw<'info> {
         has_one = mint @ MarginfiError::InvalidMint,
         constraint = is_solend_asset_tag(bank.load()?.config.asset_tag)
             @ MarginfiError::WrongBankAssetTagForSolendOperation,
-        // Block withdraw of zero-weight assets during receivership - prevents unfair liquidation
+        // Protect zero-weight assets unless the start-of-receivership health check counted them.
         constraint = {
             let a = marginfi_account.load()?;
             let b = bank.load()?;
-            let weight: I80F48 = b.config.asset_weight_init.into();
-            !(a.get_flag(ACCOUNT_IN_RECEIVERSHIP) && weight == I80F48::ZERO)
-        } @ MarginfiError::LiquidationPremiumTooHigh
+            crate::state::marginfi_account::receivership_withdraw_allowed(&a, &bank.key(), &b)
+        } @ MarginfiError::ZeroWeightCollateralNotSeizable
     )]
     pub bank: AccountLoader<'info, Bank>,
 
