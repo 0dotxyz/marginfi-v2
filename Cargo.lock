@@ -4586,9 +4586,10 @@ dependencies = [
 
 [[package]]
 name = "p0-cli"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anchor-client",
+ "anchor-lang-idl-spec",
  "anchor-spl",
  "anyhow",
  "base64 0.22.1",

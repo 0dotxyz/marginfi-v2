@@ -19,8 +19,10 @@ cargo install --path p0-cli --locked --force
 GitHub release builds are published for tagged versions:
 
 ```bash
-gh release download p0-v0.1.8 --pattern 'p0-*'
+gh release download p0-v0.1.9 --pattern 'p0-*'
 ```
+
+The CLI decodes marginfi instructions with the IDL in `assets/marginfi_idl.json`. After a program change, copy `target/idl/marginfi.json` from `anchor build` over it. CI fails when the two differ.
 
 ## Help
 
@@ -47,7 +49,12 @@ p0 util        # debug and oracle utilities
 
 - Default is send mode: simulate, then sign and broadcast.
 - `--no-send-tx` simulates and prints an unsigned base58 transaction for external signing.
-- `-y` / `--skip-confirmation` skips the interactive prompt for state-changing commands.
+- Before signing or printing a transaction, the CLI prints a review to stderr and asks for the profile name. The review is read from the transaction itself, so it includes instructions that come from `--config` and `--extra-ixs-file`:
+  - the fee payer and every signer;
+  - each instruction with its program, name and arguments, and the accounts it signs with or writes to;
+  - the SOL and token balance changes from the simulation, marking your wallet and your token accounts.
+- Instructions the CLI cannot decode, such as swap routes, show as `undecoded`. Their effect still shows in the balance changes.
+- `-y` / `--skip-confirmation` skips the question. The review still prints.
 - Compute budget ixs are only added when `--compute-unit-price` and/or `--compute-unit-limit` are passed.
 - `--json` emits machine-oriented output where supported.
 
@@ -82,7 +89,7 @@ Profile-derived defaults:
 |------|-------------|
 | `--profile <NAME>` | Use a saved profile for this command only |
 | `--no-send-tx` | Output unsigned base58 instead of signing and broadcasting |
-| `-y`, `--skip-confirmation` | Skip interactive confirmation prompts |
+| `-y`, `--skip-confirmation` | Skip the confirmation question (the review still prints) |
 | `--compute-unit-price <u64>` | Priority fee in micro-lamports |
 | `--compute-unit-limit <u32>` | Compute unit limit override |
 | `-l`, `--lookup-table <PUBKEY>` | Address lookup table (repeatable) |

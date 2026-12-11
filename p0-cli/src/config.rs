@@ -94,6 +94,8 @@ impl Deref for CliSigner {
 pub struct Config {
     #[allow(dead_code)]
     pub cluster: Cluster,
+    pub profile_name: String,
+    pub skip_confirmation: bool,
     pub fee_payer: Keypair,
     pub multisig: Option<Pubkey>,
     pub program_id: Pubkey,

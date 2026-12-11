@@ -1,5 +1,8 @@
 use {
-    crate::config::{Config, TxMode},
+    crate::{
+        config::{Config, TxMode},
+        review,
+    },
     anchor_client::anchor_lang::AccountDeserialize,
     anyhow::{bail, Context, Result},
     fixed::types::I80F48,
@@ -19,7 +22,7 @@ use {
         types::{Bank, MarginfiAccount, OracleSetup},
     },
     solana_address_lookup_table_interface::state::AddressLookupTable,
-    solana_client::rpc_client::RpcClient,
+    solana_client::{rpc_client::RpcClient, rpc_response::RpcSimulateTransactionResult},
     solana_compute_budget_interface::ComputeBudgetInstruction,
     solana_sdk::{
         hash::{hash, hashv},
@@ -33,12 +36,15 @@ use {
     std::collections::HashMap,
 };
 
-/// Simulate a versioned transaction before sending. Logs program output.
-fn simulate_versioned_and_log(rpc_client: &RpcClient, tx: &VersionedTransaction) -> Result<u64> {
-    let sim_result = rpc_client.simulate_transaction(tx)?;
+/// Simulate a versioned transaction before sending. Logs program output on failure.
+fn simulate_versioned_and_log(
+    rpc_client: &RpcClient,
+    tx: &VersionedTransaction,
+) -> Result<RpcSimulateTransactionResult> {
+    let sim_result = rpc_client.simulate_transaction(tx)?.value;
 
-    if let Some(err) = sim_result.value.err {
-        if let Some(logs) = &sim_result.value.logs {
+    if let Some(err) = &sim_result.err {
+        if let Some(logs) = &sim_result.logs {
             println!("------- program logs -------");
             for line in logs {
                 println!("{line}");
@@ -48,7 +54,7 @@ fn simulate_versioned_and_log(rpc_client: &RpcClient, tx: &VersionedTransaction)
         bail!("Simulation failed: {err}");
     }
 
-    Ok(sim_result.value.units_consumed.unwrap_or(200_000))
+    Ok(sim_result)
 }
 
 /// Output an unsigned transaction as base58 for Squads multisig.
@@ -172,12 +178,13 @@ mod tests {
     }
 }
 
-/// Build, simulate, and either sign/send (default) or output unsigned base58 (--no-send-tx).
+/// Build, simulate, review, and either sign/send (default) or output unsigned base58 (--no-send-tx).
 ///
 /// Flow:
 /// 1. Always simulate first — on failure, log program output and abort
-/// 2. By default: sign and broadcast
-/// 3. If `--no-send-tx`: serialize unsigned tx as base58 for external signing
+/// 2. Print the review of the transaction and ask the user to confirm (`-y` skips the question)
+/// 3. By default: sign and broadcast
+/// 4. If `--no-send-tx`: serialize unsigned tx as base58 for external signing
 pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Result<Signature> {
     let rpc_client = config.mfi_program.rpc();
     let payer = config.explicit_fee_payer();
@@ -196,12 +203,8 @@ pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> 
     let tx_mode = config.get_tx_mode();
 
     let lookup_tables = load_lookup_tables(&rpc_client, &config.lookup_tables)?;
-    let versioned_message = VersionedMessage::V0(v0::Message::try_compile(
-        &payer,
-        &final_ixs,
-        &lookup_tables,
-        blockhash,
-    )?);
+    let v0_message = v0::Message::try_compile(&payer, &final_ixs, &lookup_tables, blockhash)?;
+    let versioned_message = VersionedMessage::V0(v0_message.clone());
     let required_signers = usize::from(versioned_message.header().num_required_signatures);
     let required_signer_keys = versioned_message.static_account_keys()[..required_signers].to_vec();
     let unsigned_vtx = VersionedTransaction {
@@ -226,12 +229,14 @@ pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> 
                         .join(", ")
                 );
             }
-            simulate_versioned_and_log(&rpc_client, &unsigned_vtx)?;
+            let sim_result = simulate_versioned_and_log(&rpc_client, &unsigned_vtx)?;
+            review::review_and_confirm(config, &v0_message, &lookup_tables, &sim_result)?;
             output_multisig_tx(&unsigned_vtx)
         }
         TxMode::SendTx => {
             let vtx = VersionedTransaction::try_new(versioned_message, signers)?;
-            simulate_versioned_and_log(&rpc_client, &vtx)?;
+            let sim_result = simulate_versioned_and_log(&rpc_client, &vtx)?;
+            review::review_and_confirm(config, &v0_message, &lookup_tables, &sim_result)?;
             let sig = rpc_client.send_and_confirm_transaction_with_spinner(&vtx)?;
             println!("Transaction confirmed: https://solscan.io/tx/{}", sig);
             Ok(sig)

@@ -207,10 +207,6 @@ pub fn dispatch(subcmd: KaminoCommand, global_options: &GlobalOptions) -> Result
 
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        super::get_consent(&subcmd, &profile)?;
-    }
-
     match subcmd {
         KaminoCommand::InitObligation {
             config: config_path,
