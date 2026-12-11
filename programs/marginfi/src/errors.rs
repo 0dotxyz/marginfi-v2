@@ -297,8 +297,6 @@ pub enum MarginfiError {
     ZeroWeightCollateralNotSeizable, // 6145
     #[msg("Calculated interest rate exceeds the maximum APR")]
     InterestRateTooHigh, // 6146
-    #[msg("Liquidation must repay all repayable debt and cover the rest when equity is no more than the premium on all debt")]
-    LiquidationCloseoutRequired, // 6147
 
     // ************** BEGIN KAMINO ERRORS (starting at 6200)
     #[msg("Wrong asset tag for standard instructions, expected DEFAULT, SOL, or STAKED asset tag")]
@@ -720,7 +718,6 @@ impl From<u32> for MarginfiError {
             6144 => MarginfiError::InvalidGovernanceBankOperationalState,
             6145 => MarginfiError::ZeroWeightCollateralNotSeizable,
             6146 => MarginfiError::InterestRateTooHigh,
-            6147 => MarginfiError::LiquidationCloseoutRequired,
 
             // Kamino-specific errors (starting at 6200)
             6200 => MarginfiError::WrongAssetTagForStandardInstructions,

@@ -693,10 +693,8 @@ describe("d16: Drift same-asset emode", () => {
     const sameAssetRemaining = getSameAssetRemainingGroups();
     const startRemaining =
       composeRemainingAccountsWriteableMeta(sameAssetRemaining);
-    // The liquidation repays all of the debt, leaving only the Drift collateral to price
-    const endRemaining = composeRemainingAccountsMetaBanksOnly([
-      getSameAssetRemainingGroups()[0],
-    ]);
+    const endRemaining =
+      composeRemainingAccountsMetaBanksOnly(sameAssetRemaining);
 
     await mintToTokenAccount(
       ecosystem.tokenAMint.publicKey,
@@ -758,14 +756,11 @@ describe("d16: Drift same-asset emode", () => {
           },
           driftBankrunProgram
         ),
-        // At 98x the equity is under the configured max fee on the debt, so
-        // the liquidator must repay all of it
         await repayIx(liquidator.mrgnBankrunProgram, {
           marginfiAccount: liquidateeAccount,
           bank: regularTokenABank,
           tokenAccount: liquidator.tokenAAccount,
-          amount: new BN(0),
-          repayAll: true,
+          amount: RECEIVERSHIP_DRIFT_WITHDRAW,
           remaining: composeRemainingAccounts(sameAssetRemaining),
         }),
         await endLiquidationIx(liquidator.mrgnBankrunProgram, {

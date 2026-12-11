@@ -1002,10 +1002,10 @@ async fn tag_allowed_while_frozen() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Tag growth raises the allowed premium on all of the account's debt. A partial liquidation goes
-// through while that premium stays under the equity, and must close the account out once it passes.
+// Tag growth raises the allowed premium, but never past the account's equity as a share of its
+// debt.
 #[tokio::test]
-async fn tag_growth_triggers_closeout() -> anyhow::Result<()> {
+async fn tag_growth_is_capped_at_equity_share() -> anyhow::Result<()> {
     // $20 of SOL against $17.85 of USDC debt: $2.15 of equity, 12% of the debt
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
         setup_liquidatee_with(17.85, I80F48!(0.5), I80F48!(0.5)).await?;
@@ -1016,42 +1016,27 @@ async fn tag_growth_triggers_closeout() -> anyhow::Result<()> {
     refresh_oracles(&test_f).await;
     send_tag(&test_f, &liquidatee, 0).await?;
 
-    // Within the delay the cap is the 5% base ($0.89 on all of the debt), so a partial liquidation
-    // of $1.04 seized for $1.00 repaid goes through
-    run_receivership_liquidation(
+    // Within the delay the cap is the 5% base, so seizing $1.10 for $1.00 repaid is refused
+    let res = run_receivership_liquidation(
         &test_f,
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.104,
+        0.11,
         1.0,
     )
-    .await?;
-    assert_eq!(load_tag(&liquidatee).await, T0);
+    .await;
+    assert_custom_error!(
+        res.map(|_| ()).unwrap_err(),
+        MarginfiError::LiquidationPremiumTooHigh
+    );
 
-    // One day into growth the cap is about 7.9%, about $1.33 on the debt left and still under the
-    // $2.10 of equity, so the same partial goes through
-    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_DELAY_SECS + 24 * 60 * 60).await;
+    // Once matured the cap is 25%, but the equity is still about 12% of the debt, so a 14% premium
+    // is refused and the 10% one goes through
+    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
     refresh_oracles(&test_f).await;
     // Accrue the warped interval's interest now so the accrual jump doesn't land between the
     // liquidation's pre/post health snapshots
-    test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
-    test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
-    run_receivership_liquidation(
-        &test_f,
-        &liquidatee,
-        record_pk,
-        &liquidator_usdc_acc,
-        0.104,
-        1.0,
-    )
-    .await?;
-    assert_eq!(load_tag(&liquidatee).await, T0);
-
-    // Once matured the cap is 25%, about $4 on the debt left and over the $2 of equity, so the same
-    // partial must now close the account out
-    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
-    refresh_oracles(&test_f).await;
     test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
     test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
     let res = run_receivership_liquidation(
@@ -1059,21 +1044,30 @@ async fn tag_growth_triggers_closeout() -> anyhow::Result<()> {
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.104,
+        0.114,
         1.0,
     )
     .await;
     assert_custom_error!(
         res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationCloseoutRequired
+        MarginfiError::LiquidationPremiumTooHigh
     );
+    run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.11,
+        1.0,
+    )
+    .await?;
+    assert_eq!(load_tag(&liquidatee).await, T0);
     Ok(())
 }
 
-// The matured premium also applies to equity at the spot price. A partial liquidation goes through
-// while spot equity covers it, and must close the account out once a spot drop puts it under.
+// The cap on a grown premium uses the lower of the EMA and the spot equity share.
 #[tokio::test]
-async fn tag_growth_triggers_closeout_at_spot_price() -> anyhow::Result<()> {
+async fn tag_growth_is_capped_at_spot_equity_share() -> anyhow::Result<()> {
     // $20 of SOL against $15 of USDC debt: the $5 of equity covers even the matured 25% premium
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
         setup_liquidatee_with(15.0, I80F48!(0.5), I80F48!(0.5)).await?;
@@ -1084,10 +1078,12 @@ async fn tag_growth_triggers_closeout_at_spot_price() -> anyhow::Result<()> {
     refresh_oracles(&test_f).await;
     send_tag(&test_f, &liquidatee, 0).await?;
 
-    // Once matured the cap is 25%, about $3.76 on the debt and under the $4.95 of equity, so a
-    // partial liquidation of $1.04 seized for $1.00 repaid goes through
+    // Once matured the cap is 25% and the equity is about 33% of the debt, so seizing $1.20 for
+    // $1.00 repaid goes through
     set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
     refresh_oracles(&test_f).await;
+    // Accrue the warped interval's interest now so the accrual jump doesn't land between the
+    // liquidation's pre/post health snapshots
     test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
     test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
     run_receivership_liquidation(
@@ -1095,31 +1091,40 @@ async fn tag_growth_triggers_closeout_at_spot_price() -> anyhow::Result<()> {
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.104,
+        0.12,
         1.0,
     )
     .await?;
     assert_eq!(load_tag(&liquidatee).await, T0);
 
-    // SOL spot falls to $9 and its EMA stays at $10. Spot equity is about $17.06 - $14.05 = $3.01:
-    // over the 5% base ($0.70) but under the 25% cap ($3.51), so the same partial must close out.
+    // SOL spot falls to $8.50 and its EMA stays at $10. Spot equity is about $15.98 - $14.05, 14%
+    // of the debt, so the same 20% premium is refused and a 10% one goes through.
     let now = current_time(&test_f).await;
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_000_000_000, 10_000_000_000, 0, now)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_500_000_000, 10_000_000_000, 0, now)
         .await;
     let res = run_receivership_liquidation(
         &test_f,
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.104,
+        0.12,
         1.0,
     )
     .await;
     assert_custom_error!(
         res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationCloseoutRequired
+        MarginfiError::LiquidationPremiumTooHigh
     );
+    run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.11,
+        1.0,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1175,8 +1180,7 @@ async fn tag_growth_does_not_apply_to_emode_collateral() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Growth is withheld once the account is in bad debt: past that point the premium is paid by the
-// protocol, not the borrower, and the solvency floor does not apply.
+// An account in bad debt has no equity to pay a premium from, however far the tag has grown.
 #[tokio::test]
 async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
@@ -1202,23 +1206,7 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
         "account should be in bad debt before the liquidation"
     );
 
-    // Seizing $0.96 for $0.80 is a 20% premium, refused against the unchanged 5% base
-    let res = run_receivership_liquidation(
-        &test_f,
-        &liquidatee,
-        record_pk,
-        &liquidator_usdc_acc,
-        0.096,
-        0.8,
-    )
-    .await;
-    assert_custom_error!(
-        res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationPremiumTooHigh
-    );
-
-    // $1.04 seized against $1.00 repaid fits the base 5%, but an account in bad debt must be closed
-    // out
+    // Even the 5% base is refused: $1.04 seized for $1.00 repaid
     let res = run_receivership_liquidation(
         &test_f,
         &liquidatee,
@@ -1230,7 +1218,7 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
     .await;
     assert_custom_error!(
         res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationCloseoutRequired
+        MarginfiError::LiquidationPremiumTooHigh
     );
     Ok(())
 }

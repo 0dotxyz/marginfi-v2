@@ -66,18 +66,17 @@ profitable route between A and B, simply abort the entire tx.
   10%), see `FeeState.liquidation_max_fee` for the current max profit.
 
 - If an account's equity (collateral minus debt, both at equity value) is no more than the max fee
-  on all of its debt, the liquidator must repay all of that debt. A partial liquidation fails with
-  `LiquidationCloseoutRequired`. For example, at a 10% max fee, $108 of collateral against $100 of
-  debt leaves $8 of equity, under the $10 fee on the full $100, so the liquidator must repay all
-  $100. Partial liquidations of such an account would use up its equity before its debt, leaving
-  debt with nothing behind it. The max fee here is the one allowed right now, including any growth
-  from a liquidation tag. The rule is checked at the EMA price and at the spot price, and applies if
-  either one falls short. The fee itself is still measured at the EMA price. Every account in bad
-  debt falls in this group: the liquidator pays the difference, so liquidators that don't want that
-  loss can skip it. Collateral left after the debt is repaid stays with the user. This includes
-  debt in a paused bank: a liquidation may repay a paused bank only in this case. Debt in a
-  bankrupt bank, which can't be repaid, and debt priced at zero may stay, as long as the collateral
-  left covers all the debt left.
+  on all of its debt, the fee is capped at that equity as a share of the debt. For example, $104 of
+  collateral against $100 of debt is 4% equity, so the liquidator may take at most 4% on what they
+  repay, whatever the max fee is. A liquidation that takes more fails with
+  `LiquidationPremiumTooHigh`. At that share the equity shrinks in step with the debt, so the debt
+  never ends up with nothing behind it. The share is worked out at the EMA price and at the spot
+  price, and the lower one applies. Collateral with no maintenance weight at Start cannot be
+  seized, so it does not count towards this equity. The max fee here is the one allowed right now,
+  including any growth from a liquidation tag. A liquidation that repays all of the debt is held to
+  the max fee alone. An account in bad debt has a negative share, so a liquidator must repay more
+  than they take, and liquidators that don't want that loss can skip it. The liquidator may leave
+  any debt behind, such as debt in a paused or bankrupt bank.
 
 - The liquidator pays a nominal fee in lamports to use this service. This is automatically billed to
   the global fee wallet at End. See `FeeState.liquidation_flat_sol_fee` to see the fee in lamps.

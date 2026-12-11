@@ -8,7 +8,7 @@ use crate::{
         BalancePremiumImpl, PremiumScratch, PremiumScratchEntry, SCRATCH_ASSET, SCRATCH_LIABILITY,
         SCRATCH_PREMIUM_ACTIVE, SCRATCH_UNPRICEABLE,
     },
-    utils::{is_integration_asset_tag, validate_repay_bank_state, NumTraitsWithTolerance},
+    utils::{is_integration_asset_tag, NumTraitsWithTolerance},
 };
 use anchor_lang::{
     prelude::*,
@@ -725,38 +725,42 @@ fn calc_weighted_value_cached_for_balance(
     }
 }
 
-/// Adds a balance's equity to the totals in `liq_cache`, valued at the real-time price the
-/// maintenance pass recorded for it. A balance with no recorded price adds nothing.
+/// Adds a balance to the collateral equity totals in `liq_cache`: `asset_val`, its Equity asset
+/// value, and its value at the real-time price the maintenance pass recorded for it.
 #[inline(always)]
-fn collect_equity_rt_value(
+fn collect_collateral_equity_value(
     liq_cache: &mut LiquidationPriceCache,
     balance: &Balance,
     bank: &Bank,
     reconciled_emode_config: &ReconciledEmodeConfig,
     position_index: usize,
+    asset_val: I80F48,
     now: u64,
 ) -> MarginfiResult {
     let Some(price_rt) = liq_cache.get_price(OraclePriceType::RealTime, position_index) else {
         return Ok(());
     };
-    let (asset_val, liab_val, price, _) = calc_weighted_value_cached_for_balance(
+    let (asset_val_rt, liab_val_rt, price, _) = calc_weighted_value_cached_for_balance(
         balance,
         bank,
         RequirementType::Equity,
         price_rt,
         reconciled_emode_config,
     )?;
-    let liab_premium_val =
+    let liab_premium_val_rt =
         calc_premium_liab_value(balance, bank, RequirementType::Equity, price, now)?;
-    let (total_assets, total_liabilities) = liq_cache.get_equity_rt();
-    liq_cache.record_equity_rt(
-        total_assets
+    let (collateral, collateral_rt, liabilities_rt) = liq_cache.get_collateral_equity();
+    liq_cache.record_collateral_equity(
+        collateral
             .checked_add(asset_val)
             .ok_or_else(math_error!())?,
-        total_liabilities
-            .checked_add(liab_val)
+        collateral_rt
+            .checked_add(asset_val_rt)
+            .ok_or_else(math_error!())?,
+        liabilities_rt
+            .checked_add(liab_val_rt)
             .ok_or_else(math_error!())?
-            .checked_add(liab_premium_val)
+            .checked_add(liab_premium_val_rt)
             .ok_or_else(math_error!())?,
     );
     Ok(())
@@ -1362,15 +1366,20 @@ pub fn get_health_components<'info>(
             )?;
         }
 
-        // Receivership start: the Equity pass also totals equity at real-time prices.
+        // Receivership start: the Equity pass also totals the equity that caps the premium. It
+        // counts every liability, and the collateral the maintenance pass marked.
         if let Some(cache) = liq_cache.as_mut() {
-            if matches!(requirement_type, RequirementType::Equity) {
-                collect_equity_rt_value(
+            if matches!(requirement_type, RequirementType::Equity)
+                && (balance.is_empty(BalanceSide::Assets)
+                    || cache.is_receivership_collateral(balance_index))
+            {
+                collect_collateral_equity_value(
                     cache,
                     balance,
                     &bank,
                     &reconciled_emode_config,
                     position_index,
+                    asset_val,
                     now,
                 )?;
             }
@@ -1782,36 +1791,6 @@ pub fn clear_liquidation_price_cache_locks<'info>(
         bank.cache.clear_liquidation_price_cache_locked();
     }
     Ok(())
-}
-
-/// True if the account owes a liability that a liquidator could repay and that is worth more than
-/// zero at the cached liquidation price. A liability in a bankrupt bank is not repayable.
-pub fn has_repayable_liabilities<'info>(
-    marginfi_account: &MarginfiAccount,
-    remaining_ais: &'info [AccountInfo<'info>],
-) -> MarginfiResult<bool> {
-    let bank_accounts_with_cache =
-        BankAccountWithCache::load(&marginfi_account.lending_account, remaining_ais)?;
-
-    for account in bank_accounts_with_cache.iter() {
-        if account.balance.is_empty(BalanceSide::Liabilities) {
-            continue;
-        }
-        let bank = account.bank.load()?;
-        if validate_repay_bank_state(&bank, true).is_err() {
-            continue;
-        }
-        let (value, _) = calc_weighted_liab_value_cached_standalone(
-            account.balance,
-            &bank,
-            RequirementType::Equity,
-            get_cached_price_with_confidence(&bank, RequirementType::Equity),
-        )?;
-        if value > I80F48::ZERO {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Health check using the heap-reuse health calculator, against `requirement_type`.

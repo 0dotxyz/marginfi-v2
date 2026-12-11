@@ -1415,14 +1415,14 @@ async fn liquidate_receiver_low_value_acc_may_end_healthy() -> anyhow::Result<()
     Ok(())
 }
 
-// The $5 threshold lets a low-value account end healthy, but bad debt still requires a closeout:
-// taking the $4 of collateral means repaying all $10 of debt.
+// The $5 threshold lets a low-value account end healthy, but an account in bad debt has no equity
+// to pay a premium from: the liquidator takes collateral only in step with the debt they repay.
 #[tokio::test]
-async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee(2.0, 10.0).await?;
+async fn liquidate_receiver_low_value_bad_debt_acc_pays_no_premium() -> anyhow::Result<()> {
+    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee(2.0, 8.0).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    // SOL falls to $2: $4 of collateral against $10 of debt, below the $5 closeout threshold
+    // SOL falls to $2: $4 of collateral against $8 of debt, below the $5 closeout threshold
     test_f
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, 2_000_000_000, 0, 0)
         .await;
@@ -1436,18 +1436,8 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
             None,
         )
         .await?;
-
     let payer = test_f.payer().clone();
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-    let end_ix = liquidatee
-        .make_end_liquidation_ix(
-            record_pk,
-            payer,
-            test_f.marginfi_group.fee_state,
-            test_f.marginfi_group.fee_wallet,
-            vec![sol_bank.key],
-        )
-        .await;
 
     // Seizing all $4 without repaying anything
     let ixs = vec![
@@ -1460,7 +1450,15 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
                 Some(true),
             )
             .await,
-        end_ix.clone(),
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![sol_bank.key],
+            )
+            .await,
     ];
     {
         let ctx = test_f.context.borrow_mut();
@@ -1477,7 +1475,8 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
         assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying $3.81 funds the $4 seized at the 5% premium, but leaves $6.19 of debt
+    // Repaying $3.81 would fund the $4 seized at a 5% premium, but leaves $4.19 of debt with no
+    // collateral behind it
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
@@ -1491,7 +1490,15 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
         liquidatee
             .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 3.81, None)
             .await,
-        end_ix,
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![sol_bank.key],
+            )
+            .await,
     ];
     {
         let ctx = test_f.context.borrow_mut();
@@ -1505,21 +1512,54 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
+    // Half of the collateral for half of the debt: $2 of SOL for $4 repaid leaves $2 against $4
+    let ixs = vec![
+        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+        liquidatee
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.0, None)
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.0, None)
+            .await,
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![],
+            )
+            .await,
+    ];
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+
+    // Repaying the last $4 for the last $2 of SOL clears the account
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
             .make_bank_withdraw_ix_include_closing_bank(
                 liquidator_sol_acc.key,
                 sol_bank,
-                2.0,
+                1.0,
                 Some(true),
             )
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.0, Some(true))
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -1552,7 +1592,6 @@ async fn liquidate_receiver_low_value_bad_debt_acc_must_close_out() -> anyhow::R
         .get_active_balances_iter()
         .next()
         .is_none());
-
     Ok(())
 }
 
@@ -2627,17 +2666,17 @@ async fn setup_high_leverage_liquidatee() -> anyhow::Result<(
     Ok((test_f, liquidatee, liquidator_usdc_acc, record_pk))
 }
 
-// The $0.50 of equity is under the 5% premium on all $19.50 of debt ($0.975), so the account must
-// be closed out.
+// The $0.50 of equity is 2.56% of the $19.50 of debt, so that is the most a liquidator may take
+// on what they repay. It is under the 1/24 that raises health at this leverage.
 #[tokio::test]
-async fn liquidate_receiver_high_leverage_must_close_out() -> anyhow::Result<()> {
+async fn liquidate_receiver_high_leverage_caps_premium_at_equity_share() -> anyhow::Result<()> {
     let (test_f, liquidatee, liquidator_usdc_acc, record_pk) =
         setup_high_leverage_liquidatee().await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     let payer = test_f.payer().clone();
 
-    // Seizing $10.28 for $9.80 takes $0.48 of the $0.50 equity and leaves $9.72 against $9.70
+    // Seizing $10.28 for $9.80 repaid is a 4.9% premium
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
@@ -2669,17 +2708,17 @@ async fn liquidate_receiver_high_leverage_must_close_out() -> anyhow::Result<()>
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying all $19.50 of debt for $19.90 of SOL closes the account out. The user keeps $0.10.
+    // Seizing $9.999 for $9.75 repaid is just under 2.56%, and leaves $10.001 against $9.75
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.99, None)
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 0.9999, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 19.5, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 9.75, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -2687,7 +2726,7 @@ async fn liquidate_receiver_high_leverage_must_close_out() -> anyhow::Result<()>
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
+                vec![],
             )
             .await,
     ];
@@ -2706,121 +2745,44 @@ async fn liquidate_receiver_high_leverage_must_close_out() -> anyhow::Result<()>
 
     assert_eq!(
         liquidator_sol_acc.balance().await,
-        native!(1.99, "SOL", f64)
+        native!(0.9999, "SOL", f64)
     );
     let marginfi_account = liquidatee.load().await;
-    let mut balances = marginfi_account.lending_account.get_active_balances_iter();
-    assert_eq!(balances.next().map(|b| b.bank_pk), Some(sol_bank.key));
-    assert!(balances.next().is_none());
+    let lending_account = &marginfi_account.lending_account;
+    assert_eq!(lending_account.get_active_balances_iter().count(), 2);
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let usdc_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == usdc_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(1000100000)
+    );
+    assert_eq!(
+        usdc_bank
+            .load()
+            .await
+            .get_liability_amount(usdc_balance.liability_shares.into())?,
+        I80F48!(9750000)
+    );
     Ok(())
 }
 
-// Bad debt does not lift the closeout, so the liquidator absorbs the shortfall.
+// When equity is no more than the premium on all of the debt, the premium is capped at equity
+// divided by debt. Liquidations at that share use up the equity and the debt together.
 #[tokio::test]
-async fn liquidate_receiver_high_leverage_bad_debt_must_close_out() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) =
-        setup_high_leverage_liquidatee().await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    // SOL falls to $9.50: $19 of collateral against $19.50 of debt
-    test_f
-        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 9_500_000_000, 0, 0)
-        .await;
-    let payer = test_f.payer().clone();
-
-    // Seizing all $19 of SOL for $18.10 repaid leaves $1.40 of debt and no collateral
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix_include_closing_bank(
-                liquidator_sol_acc.key,
-                sol_bank,
-                2.0,
-                Some(true),
-            )
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 18.1, None)
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![sol_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        let res = ctx
-            .banks_client
-            .process_transaction_with_preflight(tx)
-            .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
-    }
-
-    // Repaying all $19.50 for the $19 of SOL closes the account out
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix_include_closing_bank(
-                liquidator_sol_acc.key,
-                sol_bank,
-                2.0,
-                Some(true),
-            )
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 19.5, Some(true))
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key, sol_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        ctx.banks_client
-            .process_transaction_with_preflight(tx)
-            .await?;
-    }
-
-    assert_eq!(liquidator_sol_acc.balance().await, native!(2, "SOL"));
-    assert!(liquidatee
-        .load()
-        .await
-        .lending_account
-        .get_active_balances_iter()
-        .next()
-        .is_none());
-    Ok(())
-}
-
-// At a 0.9 weight the 5% premium raises health, but the $0.50 of equity is still under the $0.975
-// premium on all $19.50 of debt, so the account must be closed out.
-#[tokio::test]
-async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee(2.0, 19.5).await?;
+async fn liquidate_receiver_equity_share_caps_premium() -> anyhow::Result<()> {
+    // $33 of SOL against $32 of USDC debt: $1 of equity, 1/32 of the debt and under the 5% premium
+    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee(3.3, 32.0).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     sol_bank
@@ -2834,16 +2796,16 @@ async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Res
         )
         .await?;
     let payer = test_f.payer().clone();
-
-    // Seizing $11.55 for $11.00 repaid takes $0.55 of premium, $0.05 more than the account has
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
+
+    // Seizing $17.60 for $16 repaid takes $1.60, more than the $1 of equity
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.155, None)
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.76, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 11.0, None)
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -2870,15 +2832,14 @@ async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Res
         assert_custom_error!(res.unwrap_err(), MarginfiError::WorseHealthPostLiquidation);
     }
 
-    // $0.45 of premium leaves the account solvent, but only $0.05 of equity on $10.50 of debt
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
+    // Seizing $16.50000001 for $16 repaid is one lamport of SOL over 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 0.945, None)
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.650000001, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 9.0, None)
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -2902,17 +2863,82 @@ async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Res
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying all $19.50 for $19.95 of SOL closes the account out. The user keeps $0.05.
+    // Exactly 1/32 over what is repaid goes through: $16.50 for $16, then $8.25 for $8
+    for (withdraw_sol, repay_usdc) in [(1.65, 16.0), (0.825, 8.0)] {
+        let ixs = vec![
+            liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+            liquidatee
+                .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, withdraw_sol, None)
+                .await,
+            liquidatee
+                .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, repay_usdc, None)
+                .await,
+            liquidatee
+                .make_end_liquidation_ix(
+                    record_pk,
+                    payer,
+                    test_f.marginfi_group.fee_state,
+                    test_f.marginfi_group.fee_wallet,
+                    vec![],
+                )
+                .await,
+        ];
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+
+    // $8.25 of SOL is left against $8 of debt, still 1/32
+    let marginfi_account = liquidatee.load().await;
+    let lending_account = &marginfi_account.lending_account;
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let usdc_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == usdc_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(825000000)
+    );
+    assert_eq!(
+        usdc_bank
+            .load()
+            .await
+            .get_liability_amount(usdc_balance.liability_shares.into())?,
+        I80F48!(8000000)
+    );
+
+    // Repaying the last $8 for the last $8.25 of SOL clears the account
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.995, None)
+            .make_bank_withdraw_ix_include_closing_bank(
+                liquidator_sol_acc.key,
+                sol_bank,
+                0.825,
+                Some(true),
+            )
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 19.5, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 8.0, Some(true))
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -2920,7 +2946,7 @@ async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Res
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
+                vec![usdc_bank.key, sol_bank.key],
             )
             .await,
     ];
@@ -2937,25 +2963,25 @@ async fn liquidate_receiver_equity_below_premium_must_close_out() -> anyhow::Res
             .await?;
     }
 
-    assert_eq!(
-        liquidator_sol_acc.balance().await,
-        native!(1.995, "SOL", f64)
-    );
-    let marginfi_account = liquidatee.load().await;
-    let mut balances = marginfi_account.lending_account.get_active_balances_iter();
-    assert_eq!(balances.next().map(|b| b.bank_pk), Some(sol_bank.key));
-    assert!(balances.next().is_none());
+    assert_eq!(liquidator_sol_acc.balance().await, native!(3.3, "SOL", f64));
+    assert!(liquidatee
+        .load()
+        .await
+        .lending_account
+        .get_active_balances_iter()
+        .next()
+        .is_none());
     Ok(())
 }
 
-// Collateral of mixed weights: the $4 of equity is under the 5% premium on all $96 of debt
-// ($4.80), whichever collateral the liquidator seizes.
+// Collateral of mixed weights: the equity share counts every dollar the same, so a liquidator who
+// seizes only the full-weight collateral still leaves the same share of equity on the debt left.
 #[tokio::test]
-async fn liquidate_receiver_mixed_collateral_must_close_out() -> anyhow::Result<()> {
-    // $90 of SOL at 1.0 and $10 of SOL-equivalent at 0.9, against $96 of USDC debt at 1.05:
-    // maintenance health is $99 - $100.80 = -$1.80
+async fn liquidate_receiver_mixed_collateral_keeps_equity_share() -> anyhow::Result<()> {
+    // $90 of SOL at 1.0 and $9 of SOL-equivalent at 0.9, against $96 of USDC debt at 1.05:
+    // maintenance health is $98.10 - $100.80 = -$2.70, and the $3 of equity is 1/32 of the debt
     let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 9.0), (BankMint::SolEquivalent, 1.0)],
+        &[(BankMint::Sol, 9.0), (BankMint::SolEquivalent, 0.9)],
         &[(BankMint::Usdc, 96.0)],
     )
     .await?;
@@ -2983,14 +3009,13 @@ async fn liquidate_receiver_mixed_collateral_must_close_out() -> anyhow::Result<
         )
         .await?;
     let payer = test_f.payer().clone();
-
-    // Seizing $83.99 of SOL for $80 repaid takes $3.99 of the $4 equity, raises health by a cent
-    // and leaves $16.01 against $16
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
+
+    // Seizing $82.50000001 of SOL for $80 repaid is one lamport of SOL over 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 8.399, None)
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 8.250000001, None)
             .await,
         liquidatee
             .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 80.0, None)
@@ -3017,30 +3042,17 @@ async fn liquidate_receiver_mixed_collateral_must_close_out() -> anyhow::Result<
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying all $96 for the $90 of SOL and $9 of SOL-equivalent closes the account out. The
-    // user keeps $1 of SOL-equivalent.
-    let liquidator_sol_eq_acc = test_f
-        .sol_equivalent_mint
-        .create_empty_token_account()
-        .await;
+    // $82.50 of SOL for $80 leaves $7.50 of SOL and $9 of SOL-equivalent against $16, still 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_eq_acc.key, sol_eq_bank, 0.9, None)
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 8.25, None)
             .await,
         liquidatee
-            .make_bank_withdraw_ix_include_closing_bank(
-                liquidator_sol_acc.key,
-                sol_bank,
-                9.0,
-                Some(true),
-            )
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 96.0, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 80.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3048,7 +3060,7 @@ async fn liquidate_receiver_mixed_collateral_must_close_out() -> anyhow::Result<
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key, sol_bank.key],
+                vec![],
             )
             .await,
     ];
@@ -3065,22 +3077,56 @@ async fn liquidate_receiver_mixed_collateral_must_close_out() -> anyhow::Result<
             .await?;
     }
 
-    assert_eq!(liquidator_sol_acc.balance().await, native!(9, "SOL"));
     assert_eq!(
-        liquidator_sol_eq_acc.balance().await,
-        native!(0.9, "SOL_EQ", f64)
+        liquidator_sol_acc.balance().await,
+        native!(8.25, "SOL", f64)
     );
     let marginfi_account = liquidatee.load().await;
-    let mut balances = marginfi_account.lending_account.get_active_balances_iter();
-    assert_eq!(balances.next().map(|b| b.bank_pk), Some(sol_eq_bank.key));
-    assert!(balances.next().is_none());
+    let lending_account = &marginfi_account.lending_account;
+    assert_eq!(lending_account.get_active_balances_iter().count(), 3);
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let sol_eq_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_eq_bank.key)
+        .unwrap();
+    let usdc_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == usdc_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(750000000)
+    );
+    assert_eq!(
+        sol_eq_bank
+            .load()
+            .await
+            .get_asset_amount(sol_eq_balance.asset_shares.into())?,
+        I80F48!(900000000)
+    );
+    assert_eq!(
+        usdc_bank
+            .load()
+            .await
+            .get_liability_amount(usdc_balance.liability_shares.into())?,
+        I80F48!(16000000)
+    );
     Ok(())
 }
 
-// The EMA price covers the 5% premium but the spot price does not, so seizing the stable
-// collateral at a premium would leave more debt than spot collateral.
+// The equity share is the lower of the EMA and the spot figure. Here EMA equity is 10% of the debt
+// but spot equity is negative, so a liquidator who seizes the stable collateral gets no premium.
 #[tokio::test]
-async fn liquidate_receiver_spot_equity_below_premium_must_close_out() -> anyhow::Result<()> {
+async fn liquidate_receiver_negative_spot_equity_pays_no_premium() -> anyhow::Result<()> {
     // $50 of SOL and $5 of PyUSD against $50 of USDC debt
     let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
         &[(BankMint::Sol, 5.0), (BankMint::PyUSD, 5.0)],
@@ -3100,14 +3146,14 @@ async fn liquidate_receiver_spot_equity_below_premium_must_close_out() -> anyhow
             None,
         )
         .await?;
-    // SOL spot falls to $8.90 and its EMA stays at $10: EMA equity is $5, over the $2.50 premium on
-    // all debt, but spot equity is -$0.50 and maintenance health is $44.50 + $4.50 - $50 = -$1
+    // SOL spot falls to $8.90 and its EMA stays at $10: EMA equity is $5, but spot equity is
+    // $49.50 - $50 = -$0.50 and maintenance health is $44.50 + $4.50 - $50 = -$1
     test_f
         .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_900_000_000, 10_000_000_000, 0, 0)
         .await;
     let payer = test_f.payer().clone();
 
-    // Seizing all $5 of PyUSD for $4.90 repaid raises health by $0.40 but takes spot equity to
+    // Seizing all $5 of PyUSD for $4.90 repaid is a 2% premium, which would take spot equity to
     // $44.50 - $45.10 = -$0.60
     let liquidator_pyusd_acc = test_f.pyusd_mint.create_empty_token_account().await;
     let ixs = vec![
@@ -3145,11 +3191,11 @@ async fn liquidate_receiver_spot_equity_below_premium_must_close_out() -> anyhow
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying all $50 for the $5 of PyUSD and 4.7 SOL ($52 at EMA) closes the account out. The
-    // user keeps 0.3 SOL.
+    // Repaying all $50 leaves no debt, so the usual 5% applies: the $5 of PyUSD and 4.7 SOL are
+    // $52 at EMA. The user keeps 0.3 SOL.
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
@@ -3205,14 +3251,13 @@ async fn liquidate_receiver_spot_equity_below_premium_must_close_out() -> anyhow
     Ok(())
 }
 
-// Spot equity exactly at the 5% premium on all debt must close out. A nano-dollar over it, the same
-// partial liquidation goes through.
+// Collateral below its EMA at spot: the spot equity share is the lower one, and caps the premium.
 #[tokio::test]
-async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<()> {
-    // $50 of SOL and $5 of PyUSD against $50 of USDC debt
+async fn liquidate_receiver_spot_equity_share_caps_premium() -> anyhow::Result<()> {
+    // 4 SOL and $30 of PyUSD against $64 of USDC debt
     let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 5.0), (BankMint::PyUSD, 5.0)],
-        &[(BankMint::Usdc, 50.0)],
+        &[(BankMint::Sol, 4.0), (BankMint::PyUSD, 30.0)],
+        &[(BankMint::Usdc, 64.0)],
     )
     .await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
@@ -3221,8 +3266,8 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
     sol_bank
         .update_config(
             BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.8).into()),
-                asset_weight_maint: Some(I80F48!(0.8).into()),
+                asset_weight_init: Some(I80F48!(0.9).into()),
+                asset_weight_maint: Some(I80F48!(0.9).into()),
                 ..Default::default()
             },
             None,
@@ -3238,26 +3283,22 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
             None,
         )
         .await?;
-    let payer = test_f.payer().clone();
-
-    // At $9.50 spot, spot equity is $47.50 + $5 - $50 = $2.50, no more than the $2.50 premium.
-    // Seizing all $5 of PyUSD for $4.90 repaid must close out.
+    // SOL spot falls to $9 and its EMA stays at $10. EMA equity is $70 - $64 = $6, over the 5%
+    // premium. Spot equity is $66 - $64 = $2, 1/32 of the debt.
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_500_000_000, 10_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_000_000_000, 10_000_000_000, 0, 0)
         .await;
+    let payer = test_f.payer().clone();
     let liquidator_pyusd_acc = test_f.pyusd_mint.create_empty_token_account().await;
+
+    // Seizing $16.500001 of PyUSD for $16 repaid is one unit of PyUSD over 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix_include_closing_bank(
-                liquidator_pyusd_acc.key,
-                pyusd_bank,
-                5.0,
-                Some(true),
-            )
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 16.500001, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.9, None)
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3265,7 +3306,7 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![pyusd_bank.key],
+                vec![],
             )
             .await,
     ];
@@ -3281,26 +3322,17 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // At $9.500000001 spot, spot equity is $2.500000005, just over the premium
-    test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_500_000_001, 10_000_000_000, 0, 0)
-        .await;
-    let liquidator_pyusd_acc = test_f.pyusd_mint.create_empty_token_account().await;
+    // $16.50 of PyUSD for $16 goes through
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix_include_closing_bank(
-                liquidator_pyusd_acc.key,
-                pyusd_bank,
-                5.0,
-                Some(true),
-            )
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 16.5, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.9, None)
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3308,7 +3340,7 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![pyusd_bank.key],
+                vec![],
             )
             .await,
     ];
@@ -3325,14 +3357,22 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
             .await?;
     }
 
-    assert_eq!(liquidator_pyusd_acc.balance().await, native!(5, "PYUSD"));
+    assert_eq!(
+        liquidator_pyusd_acc.balance().await,
+        native!(16.5, "PYUSD", f64)
+    );
     let marginfi_account = liquidatee.load().await;
     let lending_account = &marginfi_account.lending_account;
-    assert_eq!(lending_account.get_active_balances_iter().count(), 2);
+    assert_eq!(lending_account.get_active_balances_iter().count(), 3);
     let sol_balance = lending_account
         .balances
         .iter()
         .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let pyusd_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == pyusd_bank.key)
         .unwrap();
     let usdc_balance = lending_account
         .balances
@@ -3344,25 +3384,31 @@ async fn liquidate_receiver_spot_equity_at_premium_boundary() -> anyhow::Result<
             .load()
             .await
             .get_asset_amount(sol_balance.asset_shares.into())?,
-        I80F48!(5000000000)
+        I80F48!(4000000000)
+    );
+    assert_eq!(
+        pyusd_bank
+            .load()
+            .await
+            .get_asset_amount(pyusd_balance.asset_shares.into())?,
+        I80F48!(13500000)
     );
     assert_eq!(
         usdc_bank
             .load()
             .await
             .get_liability_amount(usdc_balance.liability_shares.into())?,
-        I80F48!(45100000)
+        I80F48!(48000000)
     );
     Ok(())
 }
 
-// The debt is valued at its spot price too. With SOL debt above its EMA, spot equity exactly at the
-// 5% premium on the spot debt must close out. A nano-dollar under that price, a partial goes through.
+// Debt above its EMA at spot: the spot equity share values the debt at spot too.
 #[tokio::test]
-async fn liquidate_receiver_debt_spot_price_at_premium_boundary() -> anyhow::Result<()> {
-    // $52.50 of USDC against 4 SOL of debt, $40 at the $10 EMA
+async fn liquidate_receiver_debt_spot_price_lowers_equity_share() -> anyhow::Result<()> {
+    // $49.50 of USDC against 4 SOL of debt, $40 at the $10 EMA
     let (test_f, liquidatee, _liquidator_usdc_acc, record_pk) =
-        setup_liquidatee_with_balances(&[(BankMint::Usdc, 52.5)], &[(BankMint::Sol, 4.0)]).await?;
+        setup_liquidatee_with_balances(&[(BankMint::Usdc, 49.5)], &[(BankMint::Sol, 4.0)]).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     usdc_bank
@@ -3375,23 +3421,23 @@ async fn liquidate_receiver_debt_spot_price_at_premium_boundary() -> anyhow::Res
             None,
         )
         .await?;
-    let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_token_account_and_mint_to(1).await;
-
-    // SOL spot rises to $12.50 and its EMA stays at $10. The debt is $50 at spot, so spot equity is
-    // $52.50 - $50 = $2.50, no more than the $2.50 premium on it. EMA equity is $12.50, over $2.
+    // SOL spot rises to $12 and its EMA stays at $10. EMA equity is $9.50, over the 5% premium.
+    // The debt is $48 at spot, so spot equity is $1.50, 1/32 of it.
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_500_000_000, 10_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_000_000_000, 10_000_000_000, 0, 0)
         .await;
-    // Seizing $5.20 of USDC for 0.5 SOL repaid ($5 at EMA) must close out
+    let payer = test_f.payer().clone();
+    let liquidator_sol_acc = test_f.sol_mint.create_token_account_and_mint_to(2).await;
     let seized_usdc_acc = test_f.usdc_mint.create_empty_token_account().await;
+
+    // Seizing $16.500001 of USDC for 1.6 SOL repaid ($16 at EMA) is one unit of USDC over 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(seized_usdc_acc.key, usdc_bank, 5.2, None)
+            .make_bank_withdraw_ix(seized_usdc_acc.key, usdc_bank, 16.500001, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_sol_acc.key, sol_bank, 0.5, None)
+            .make_repay_ix(liquidator_sol_acc.key, sol_bank, 1.6, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3415,22 +3461,17 @@ async fn liquidate_receiver_debt_spot_price_at_premium_boundary() -> anyhow::Res
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // At $12.499999999 spot the debt is $49.999999996: spot equity is $2.500000004, just over the
-    // $2.4999999998 premium on it
-    test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_499_999_999, 10_000_000_000, 0, 0)
-        .await;
-    let seized_usdc_acc = test_f.usdc_mint.create_empty_token_account().await;
+    // $16.50 of USDC for 1.6 SOL goes through
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(seized_usdc_acc.key, usdc_bank, 5.2, None)
+            .make_bank_withdraw_ix(seized_usdc_acc.key, usdc_bank, 16.5, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_sol_acc.key, sol_bank, 0.5, None)
+            .make_repay_ix(liquidator_sol_acc.key, sol_bank, 1.6, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3455,7 +3496,7 @@ async fn liquidate_receiver_debt_spot_price_at_premium_boundary() -> anyhow::Res
             .await?;
     }
 
-    assert_eq!(seized_usdc_acc.balance().await, native!(5.2, "USDC", f64));
+    assert_eq!(seized_usdc_acc.balance().await, native!(16.5, "USDC", f64));
     let marginfi_account = liquidatee.load().await;
     let lending_account = &marginfi_account.lending_account;
     assert_eq!(lending_account.get_active_balances_iter().count(), 2);
@@ -3474,53 +3515,82 @@ async fn liquidate_receiver_debt_spot_price_at_premium_boundary() -> anyhow::Res
             .load()
             .await
             .get_asset_amount(usdc_balance.asset_shares.into())?,
-        I80F48!(47300000)
+        I80F48!(33000000)
     );
     assert_eq!(
         sol_bank
             .load()
             .await
             .get_liability_amount(sol_balance.liability_shares.into())?,
-        I80F48!(3500000000)
+        I80F48!(2400000000)
     );
     Ok(())
 }
 
-// Repaying one debt in full does not close the account out: every liability must be repaid.
+// Collateral with no maintenance weight cannot be seized, so the equity share leaves it out, at
+// the EMA and at the spot price.
 #[tokio::test]
-async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
-    // $20 of SOL against $10 of USDC and $9.50 of PyUSD: the $0.50 of equity is under the 5%
-    // premium on all $19.50 of debt ($0.975)
+async fn liquidate_receiver_equity_share_skips_zero_weight_collateral() -> anyhow::Result<()> {
+    // 4 SOL, $30 of PyUSD and $5 of SOL-equivalent against $64 of USDC debt
     let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 2.0)],
-        &[(BankMint::Usdc, 10.0), (BankMint::PyUSD, 9.5)],
+        &[
+            (BankMint::Sol, 4.0),
+            (BankMint::PyUSD, 30.0),
+            (BankMint::SolEquivalent, 0.5),
+        ],
+        &[(BankMint::Usdc, 64.0)],
     )
     .await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    let sol_eq_bank = test_f.get_bank(&BankMint::SolEquivalent);
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     sol_bank
         .update_config(
             BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.8).into()),
+                asset_weight_init: Some(I80F48!(0.9).into()),
                 asset_weight_maint: Some(I80F48!(0.9).into()),
                 ..Default::default()
             },
             None,
         )
         .await?;
+    pyusd_bank
+        .update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(I80F48!(0.9).into()),
+                asset_weight_maint: Some(I80F48!(0.9).into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    sol_eq_bank
+        .update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(I80F48::ZERO.into()),
+                asset_weight_maint: Some(I80F48::ZERO.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    // SOL spot falls to $9 and its EMA stays at $10. Without the SOL-equivalent, EMA equity is
+    // $70 - $64 = $6, over the 5% premium, and spot equity is $66 - $64 = $2, 1/32 of the debt.
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_000_000_000, 10_000_000_000, 0, 0)
+        .await;
     let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-    let liquidator_pyusd_acc = pyusd_bank.mint.create_token_account_and_mint_to(20).await;
+    let liquidator_pyusd_acc = test_f.pyusd_mint.create_empty_token_account().await;
 
-    // Repaying all of the USDC for $10.40 of SOL leaves the $9.50 of PyUSD
+    // Seizing $16.500001 of PyUSD for $16 repaid is one unit of PyUSD over 1/32
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.04, None)
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 16.500001, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3528,7 +3598,7 @@ async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
                 payer,
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
+                vec![],
             )
             .await,
     ];
@@ -3544,20 +3614,218 @@ async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
             .banks_client
             .process_transaction_with_preflight(tx)
             .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
     }
 
-    // Repaying both debts for $19.95 of SOL closes the account out. The user keeps $0.05.
+    // $16.50 of PyUSD for $16 goes through and leaves $13.50 of PyUSD against $48 of debt
     let ixs = vec![
         liquidatee.make_start_liquidation_ix(record_pk, payer).await,
         liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.995, None)
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 16.5, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, None)
             .await,
         liquidatee
-            .make_repay_ix(liquidator_pyusd_acc.key, pyusd_bank, 9.5, Some(true))
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![],
+            )
+            .await,
+    ];
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+
+    // SOL's EMA falls to $9 and its spot recovers to $9.50. Without the SOL-equivalent, EMA equity
+    // is $49.50 - $48 = $1.50, 1/32 of the debt, and spot equity is $3.50, over the 5% premium.
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_500_000_000, 9_000_000_000, 0, 0)
+        .await;
+
+    // Seizing $4.125001 of PyUSD for $4 repaid is one unit of PyUSD over 1/32
+    let ixs = vec![
+        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+        liquidatee
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 4.125001, None)
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.0, None)
+            .await,
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![],
+            )
+            .await,
+    ];
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        let res = ctx
+            .banks_client
+            .process_transaction_with_preflight(tx)
+            .await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationPremiumTooHigh);
+    }
+
+    // $4.125 of PyUSD for $4 goes through
+    let ixs = vec![
+        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+        liquidatee
+            .make_bank_withdraw_ix(liquidator_pyusd_acc.key, pyusd_bank, 4.125, None)
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 4.0, None)
+            .await,
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![],
+            )
+            .await,
+    ];
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        ctx.banks_client
+            .process_transaction_with_preflight(tx)
+            .await?;
+    }
+
+    assert_eq!(
+        liquidator_pyusd_acc.balance().await,
+        native!(20.625, "PYUSD", f64)
+    );
+    let marginfi_account = liquidatee.load().await;
+    let lending_account = &marginfi_account.lending_account;
+    assert_eq!(lending_account.get_active_balances_iter().count(), 4);
+    let sol_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_bank.key)
+        .unwrap();
+    let pyusd_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == pyusd_bank.key)
+        .unwrap();
+    let sol_eq_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == sol_eq_bank.key)
+        .unwrap();
+    let usdc_balance = lending_account
+        .balances
+        .iter()
+        .find(|b| b.bank_pk == usdc_bank.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48!(4000000000)
+    );
+    assert_eq!(
+        pyusd_bank
+            .load()
+            .await
+            .get_asset_amount(pyusd_balance.asset_shares.into())?,
+        I80F48!(9375000)
+    );
+    assert_eq!(
+        sol_eq_bank
+            .load()
+            .await
+            .get_asset_amount(sol_eq_balance.asset_shares.into())?,
+        I80F48!(500000000)
+    );
+    assert_eq!(
+        usdc_bank
+            .load()
+            .await
+            .get_liability_amount(usdc_balance.liability_shares.into())?,
+        I80F48!(44000000)
+    );
+    Ok(())
+}
+
+// Debt the liquidator cannot repay stays behind: here it sits in a paused bank. The rest is
+// liquidated at the equity share, which leaves the same share of equity on the debt left.
+#[tokio::test]
+async fn liquidate_receiver_leaves_paused_debt_behind() -> anyhow::Result<()> {
+    // $33 of SOL against $16 of USDC and $16 of PyUSD: $1 of equity, 1/32 of the debt
+    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
+        &[(BankMint::Sol, 3.3)],
+        &[(BankMint::Usdc, 16.0), (BankMint::PyUSD, 16.0)],
+    )
+    .await?;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    sol_bank
+        .update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(I80F48!(0.8).into()),
+                asset_weight_maint: Some(I80F48!(0.9).into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    pyusd_bank
+        .update_config(
+            BankConfigOpt {
+                operational_state: Some(BankOperationalState::Paused),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    let payer = test_f.payer().clone();
+    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
+    let liquidator_pyusd_acc = pyusd_bank.mint.create_token_account_and_mint_to(20).await;
+
+    // The paused PyUSD cannot be repaid
+    let ixs = vec![
+        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+        liquidatee
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 3.3, None)
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, Some(true))
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_pyusd_acc.key, pyusd_bank, 16.0, Some(true))
             .await,
         liquidatee
             .make_end_liquidation_ix(
@@ -3566,6 +3834,40 @@ async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
                 test_f.marginfi_group.fee_state,
                 test_f.marginfi_group.fee_wallet,
                 vec![usdc_bank.key, pyusd_bank.key],
+            )
+            .await,
+    ];
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &ixs,
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        let res = ctx
+            .banks_client
+            .process_transaction_with_preflight(tx)
+            .await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
+    }
+
+    // Repaying all of the USDC for $16.50 of SOL leaves $16.50 against the paused $16 of PyUSD
+    let ixs = vec![
+        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
+        liquidatee
+            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.65, None)
+            .await,
+        liquidatee
+            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 16.0, Some(true))
+            .await,
+        liquidatee
+            .make_end_liquidation_ix(
+                record_pk,
+                payer,
+                test_f.marginfi_group.fee_state,
+                test_f.marginfi_group.fee_wallet,
+                vec![usdc_bank.key],
             )
             .await,
     ];
@@ -3584,139 +3886,8 @@ async fn liquidate_receiver_closeout_repays_every_debt() -> anyhow::Result<()> {
 
     assert_eq!(
         liquidator_sol_acc.balance().await,
-        native!(1.995, "SOL", f64)
+        native!(1.65, "SOL", f64)
     );
-    let marginfi_account = liquidatee.load().await;
-    let mut balances = marginfi_account.lending_account.get_active_balances_iter();
-    assert_eq!(balances.next().map(|b| b.bank_pk), Some(sol_bank.key));
-    assert!(balances.next().is_none());
-    Ok(())
-}
-
-/// $19 of SOL against $10 of USDC and $9.50 of PyUSD, in bad debt.
-async fn setup_bad_debt_liquidatee() -> anyhow::Result<(
-    TestFixture,
-    MarginfiAccountFixture,
-    TokenAccountFixture,
-    Pubkey,
-)> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 2.0)],
-        &[(BankMint::Usdc, 10.0), (BankMint::PyUSD, 9.5)],
-    )
-    .await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    test_f
-        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 9_500_000_000, 0, 0)
-        .await;
-    sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.8).into()),
-                asset_weight_maint: Some(I80F48!(0.9).into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-    Ok((test_f, liquidatee, liquidator_usdc_acc, record_pk))
-}
-
-// A closeout may leave debt in a bankrupt bank, while the collateral left covers it.
-#[tokio::test]
-async fn liquidate_receiver_closeout_leaves_bankrupt_bank_debt() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_bad_debt_liquidatee().await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
-    // No instruction sets this state except a bankruptcy that wipes out every deposit
-    {
-        let mut ctx = test_f.context.borrow_mut();
-        let mut bank_ai = ctx
-            .banks_client
-            .get_account(pyusd_bank.key)
-            .await
-            .unwrap()
-            .unwrap();
-        let bank = from_bytes_mut::<Bank>(&mut bank_ai.data.as_mut_slice()[8..]);
-        bank.config.operational_state = BankOperationalState::KilledByBankruptcy;
-        ctx.set_account(&pyusd_bank.key, &bank_ai.into());
-    }
-    let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-
-    // Leaving $5 of USDC fails. So does seizing $9.50095 of SOL, which leaves $9.49905 against the
-    // $9.50 of PyUSD.
-    for (withdraw_sol, repay_usdc, repay_all) in [(0.5, 5.0, None), (1.0001, 10.0, Some(true))] {
-        let ixs = vec![
-            liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-            liquidatee
-                .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, withdraw_sol, None)
-                .await,
-            liquidatee
-                .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, repay_usdc, repay_all)
-                .await,
-            liquidatee
-                .make_end_liquidation_ix(
-                    record_pk,
-                    payer,
-                    test_f.marginfi_group.fee_state,
-                    test_f.marginfi_group.fee_wallet,
-                    if repay_all.is_some() {
-                        vec![usdc_bank.key]
-                    } else {
-                        vec![]
-                    },
-                )
-                .await,
-        ];
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        let res = ctx
-            .banks_client
-            .process_transaction_with_preflight(tx)
-            .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
-    }
-
-    // Repaying the USDC for $9.50 of SOL leaves exactly $9.50 against the $9.50 of PyUSD
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.0, None)
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        ctx.banks_client
-            .process_transaction_with_preflight(tx)
-            .await?;
-    }
-
-    assert_eq!(liquidator_sol_acc.balance().await, native!(1, "SOL"));
     let marginfi_account = liquidatee.load().await;
     let lending_account = &marginfi_account.lending_account;
     assert_eq!(lending_account.get_active_balances_iter().count(), 2);
@@ -3735,297 +3906,14 @@ async fn liquidate_receiver_closeout_leaves_bankrupt_bank_debt() -> anyhow::Resu
             .load()
             .await
             .get_asset_amount(sol_balance.asset_shares.into())?,
-        I80F48!(1000000000)
+        I80F48!(1650000000)
     );
     assert_eq!(
         pyusd_bank
             .load()
             .await
             .get_liability_amount(pyusd_balance.liability_shares.into())?,
-        I80F48!(9500000)
-    );
-    Ok(())
-}
-
-// A closeout must repay debt in a paused bank too.
-#[tokio::test]
-async fn liquidate_receiver_closeout_repays_paused_debt() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_bad_debt_liquidatee().await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
-    pyusd_bank
-        .update_config(
-            BankConfigOpt {
-                operational_state: Some(BankOperationalState::Paused),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-    let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-    let liquidator_pyusd_acc = pyusd_bank.mint.create_token_account_and_mint_to(20).await;
-
-    // Repaying only the USDC for $9.50 of SOL leaves the paused $9.50 of PyUSD
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.0, None)
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        let res = ctx
-            .banks_client
-            .process_transaction_with_preflight(tx)
-            .await;
-        assert_custom_error!(res.unwrap_err(), MarginfiError::LiquidationCloseoutRequired);
-    }
-
-    // Repaying both debts for $18.05 of SOL closes the account out
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.9, None)
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_pyusd_acc.key, pyusd_bank, 9.5, Some(true))
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key, pyusd_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        ctx.banks_client
-            .process_transaction_with_preflight(tx)
-            .await?;
-    }
-
-    assert_eq!(liquidator_sol_acc.balance().await, native!(1.9, "SOL", f64));
-    let marginfi_account = liquidatee.load().await;
-    assert_eq!(marginfi_account.account_flags, 0);
-    let mut balances = marginfi_account.lending_account.get_active_balances_iter();
-    assert_eq!(balances.next().map(|b| b.bank_pk), Some(sol_bank.key));
-    assert!(balances.next().is_none());
-    Ok(())
-}
-
-// A liquidation that isn't a closeout can't repay debt in a paused bank.
-#[tokio::test]
-async fn liquidate_receiver_paused_debt_repay_requires_closeout() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 2.0)],
-        &[(BankMint::Usdc, 10.0), (BankMint::PyUSD, 9.5)],
-    )
-    .await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
-    sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.8).into()),
-                asset_weight_maint: Some(I80F48!(0.9).into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-    pyusd_bank
-        .update_config(
-            BankConfigOpt {
-                operational_state: Some(BankOperationalState::Paused),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-    let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-    let liquidator_pyusd_acc = pyusd_bank.mint.create_token_account_and_mint_to(20).await;
-
-    // The closeout line is $20.475 of SOL, 5% over the $19.50 of debt. Repaying both debts fails at
-    // $20.4752 of SOL and passes at $20.4748.
-    for (sol_price, withdraw_sol, closeout) in
-        [(10_237_600_000, 1.95, false), (10_237_400_000, 1.9, true)]
-    {
-        test_f
-            .set_pyth_oracle_price_native(PYTH_SOL_FEED, sol_price, 0, 0)
-            .await;
-        let ixs = vec![
-            liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-            liquidatee
-                .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, withdraw_sol, None)
-                .await,
-            liquidatee
-                .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
-                .await,
-            liquidatee
-                .make_repay_ix(liquidator_pyusd_acc.key, pyusd_bank, 9.5, Some(true))
-                .await,
-            liquidatee
-                .make_end_liquidation_ix(
-                    record_pk,
-                    payer,
-                    test_f.marginfi_group.fee_state,
-                    test_f.marginfi_group.fee_wallet,
-                    vec![usdc_bank.key, pyusd_bank.key],
-                )
-                .await,
-        ];
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        let res = ctx
-            .banks_client
-            .process_transaction_with_preflight(tx)
-            .await;
-        if closeout {
-            res?;
-        } else {
-            assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
-        }
-    }
-
-    assert_eq!(liquidator_sol_acc.balance().await, native!(1.9, "SOL", f64));
-    Ok(())
-}
-
-// A closeout may leave debt priced at zero.
-#[tokio::test]
-async fn liquidate_receiver_closeout_leaves_zero_priced_debt() -> anyhow::Result<()> {
-    let (test_f, liquidatee, liquidator_usdc_acc, record_pk) = setup_liquidatee_with_balances(
-        &[(BankMint::Sol, 2.0)],
-        &[(BankMint::Usdc, 10.0), (BankMint::Fixed, 4.75)],
-    )
-    .await?;
-    let sol_bank = test_f.get_bank(&BankMint::Sol);
-    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
-    let fixed_bank = test_f.get_bank(&BankMint::Fixed);
-    // The fixed-price debt is repriced to zero and SOL falls to $5.20: the $0.40 of equity left on
-    // $10.40 of SOL against $10 of USDC is under the 5% premium on that debt ($0.50)
-    test_f
-        .marginfi_group
-        .try_lending_pool_set_oracle_price_with_signer(
-            &test_f.payer_keypair(),
-            fixed_bank,
-            I80F48::ZERO.into(),
-        )
-        .await?;
-    test_f
-        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 5_200_000_000, 0, 0)
-        .await;
-    sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.8).into()),
-                asset_weight_maint: Some(I80F48!(0.9).into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-    let payer = test_f.payer().clone();
-    let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
-
-    // Repaying the USDC for $9.88 of SOL leaves $0.52 of SOL and the zero-priced debt
-    let ixs = vec![
-        liquidatee.make_start_liquidation_ix(record_pk, payer).await,
-        liquidatee
-            .make_bank_withdraw_ix(liquidator_sol_acc.key, sol_bank, 1.9, None)
-            .await,
-        liquidatee
-            .make_repay_ix(liquidator_usdc_acc.key, usdc_bank, 10.0, Some(true))
-            .await,
-        liquidatee
-            .make_end_liquidation_ix(
-                record_pk,
-                payer,
-                test_f.marginfi_group.fee_state,
-                test_f.marginfi_group.fee_wallet,
-                vec![usdc_bank.key],
-            )
-            .await,
-    ];
-    {
-        let ctx = test_f.context.borrow_mut();
-        let tx = Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&ctx.payer.pubkey()),
-            &[&ctx.payer],
-            ctx.banks_client.get_latest_blockhash().await.unwrap(),
-        );
-        ctx.banks_client
-            .process_transaction_with_preflight(tx)
-            .await?;
-    }
-
-    assert_eq!(liquidator_sol_acc.balance().await, native!(1.9, "SOL", f64));
-    let marginfi_account = liquidatee.load().await;
-    let lending_account = &marginfi_account.lending_account;
-    assert_eq!(lending_account.get_active_balances_iter().count(), 2);
-    let sol_balance = lending_account
-        .balances
-        .iter()
-        .find(|b| b.bank_pk == sol_bank.key)
-        .unwrap();
-    let fixed_balance = lending_account
-        .balances
-        .iter()
-        .find(|b| b.bank_pk == fixed_bank.key)
-        .unwrap();
-    assert_eq!(
-        sol_bank
-            .load()
-            .await
-            .get_asset_amount(sol_balance.asset_shares.into())?,
-        I80F48!(100000000)
-    );
-    assert_eq!(
-        fixed_bank
-            .load()
-            .await
-            .get_liability_amount(fixed_balance.liability_shares.into())?,
-        I80F48!(4750000)
+        I80F48!(16000000)
     );
     Ok(())
 }

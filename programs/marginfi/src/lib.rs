@@ -586,8 +586,7 @@ pub mod marginfi {
     }
 
     /// (account authority, or any signer during receivership) Repay borrowed assets. Accrues
-    /// interest, records repayment, and transfers tokens to the bank's liquidity vault. A
-    /// liquidation that must close the account out may also repay debt in a paused bank.
+    /// interest, records repayment, and transfers tokens to the bank's liquidity vault.
     pub fn lending_account_repay<'info>(
         ctx: Context<'info, LendingAccountRepay<'info>>,
         amount: u64,
@@ -961,9 +960,8 @@ pub mod marginfi {
     }
 
     /// (liquidation_receiver, set in start_liquidation) End receivership liquidation. Validates
-    /// health improved and seized assets are within fee limits, and that all repayable debt is
-    /// repaid when the account's equity, at the EMA or the spot price, is no more than the fee on
-    /// all debt. Only such a closeout may repay debt in a paused bank. Charges a flat SOL fee.
+    /// health improved and seized assets are within fee limits. While any debt is left, the fee is
+    /// also capped at the account's equity as a share of its debt. Charges a flat SOL fee.
     pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> MarginfiResult {
         marginfi_account::end_liquidation(ctx)
     }

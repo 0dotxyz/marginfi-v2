@@ -53,10 +53,27 @@ pub fn tag_after_liquidation(
     tagged_at
 }
 
-/// Whether the account's equity is more than `premium` on all of its debt. Within the premium cap,
-/// such an account keeps some equity for as long as it has debt.
-pub fn premium_fits_equity(assets_equity: I80F48, liabs_equity: I80F48, premium: I80F48) -> bool {
-    assets_equity - liabs_equity > liabs_equity * premium
+/// Whether `premium` is under the account's equity as a share of its debt, `equity / debt`.
+/// Multiplying both sides by the debt removes the division: `equity > debt * premium`.
+pub fn premium_fits_equity(
+    collateral_equity: I80F48,
+    liabs_equity: I80F48,
+    premium: I80F48,
+) -> bool {
+    collateral_equity - liabs_equity > liabs_equity * premium
+}
+
+/// Caps `premium` at the account's equity as a share of its debt. A liquidation within that share
+/// shrinks equity no faster than debt, so the equity lasts for as long as the debt does.
+pub fn equity_capped_premium(
+    premium: I80F48,
+    collateral_equity: I80F48,
+    liabs_equity: I80F48,
+) -> I80F48 {
+    let equity_share = (collateral_equity - liabs_equity)
+        .checked_div(liabs_equity)
+        .unwrap_or(premium);
+    I80F48::min(premium, equity_share)
 }
 
 #[cfg(test)]
@@ -250,5 +267,51 @@ mod tests {
         let liabs = I80F48::MAX / I80F48!(2);
         assert!(premium_fits_equity(I80F48::MAX, liabs, BASE));
         assert!(!premium_fits_equity(liabs * I80F48!(1.04), liabs, BASE));
+    }
+
+    #[test]
+    fn equity_share_caps_the_premium() {
+        // $31.25 of equity is 1/32 of $1,000 of debt, under the 5% premium
+        assert_eq!(
+            equity_capped_premium(BASE, I80F48!(1031.25), LIABS),
+            I80F48!(0.03125)
+        );
+    }
+
+    #[test]
+    fn equity_share_above_the_premium_leaves_it() {
+        // $62.50 of equity is 1/16 of $1,000 of debt
+        assert_eq!(equity_capped_premium(BASE, I80F48!(1062.5), LIABS), BASE);
+    }
+
+    #[test]
+    fn equity_share_is_negative_in_bad_debt() {
+        assert_eq!(
+            equity_capped_premium(BASE, I80F48!(750), LIABS),
+            I80F48!(-0.25)
+        );
+        assert_eq!(
+            equity_capped_premium(BASE, I80F48::ZERO, LIABS),
+            I80F48!(-1)
+        );
+    }
+
+    #[test]
+    fn equity_capped_premium_without_debt_is_the_premium() {
+        assert_eq!(
+            equity_capped_premium(BASE, I80F48!(100), I80F48::ZERO),
+            BASE
+        );
+    }
+
+    #[test]
+    fn equity_capped_premium_does_not_overflow() {
+        // The share of the largest collateral over the smallest debt is past what I80F48 holds
+        assert_eq!(
+            equity_capped_premium(BASE, I80F48::MAX, I80F48::DELTA),
+            BASE
+        );
+        let liabs = I80F48::MAX / I80F48!(2);
+        assert_eq!(equity_capped_premium(BASE, I80F48::MAX, liabs), BASE);
     }
 }
