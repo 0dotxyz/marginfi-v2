@@ -1002,28 +1002,28 @@ async fn tag_allowed_while_frozen() -> anyhow::Result<()> {
     Ok(())
 }
 
-// The health check bounds the loss by the premium taken, so a premium grown past what a 0.96
-// maintenance weight would fund is still reachable.
+// Tag growth raises the allowed premium, but never past the account's equity as a share of its
+// debt.
 #[tokio::test]
-async fn tag_grown_premium_is_reachable_at_high_leverage() -> anyhow::Result<()> {
-    // $20 of SOL against $19.50 of USDC debt, weighted at a 25x maintenance leverage
+async fn tag_growth_is_capped_at_equity_share() -> anyhow::Result<()> {
+    // $20 of SOL against $17.85 of USDC debt: $2.15 of equity, 12% of the debt
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
-        setup_liquidatee_with(19.5, I80F48!(0.95), I80F48!(0.96)).await?;
-
+        setup_liquidatee_with(17.85, I80F48!(0.5), I80F48!(0.5)).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
 
     set_timestamp(&test_f, T0).await;
     refresh_oracles(&test_f).await;
+    send_tag(&test_f, &liquidatee, 0).await?;
 
-    // Untagged the cap is the 5% minimum, so seizing $0.684 for $0.60 is refused
+    // Within the delay the cap is the 5% base, so seizing $1.10 for $1.00 repaid is refused
     let res = run_receivership_liquidation(
         &test_f,
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.0684,
-        0.6,
+        0.11,
+        1.0,
     )
     .await;
     assert_custom_error!(
@@ -1031,38 +1031,110 @@ async fn tag_grown_premium_is_reachable_at_high_leverage() -> anyhow::Result<()>
         MarginfiError::LiquidationPremiumTooHigh
     );
 
-    send_tag(&test_f, &liquidatee, 0).await?;
-    assert_eq!(load_tag(&liquidatee).await, T0);
-
-    // Halfway through the growth window the cap is 15%
-    let growth_window = LIQUIDATION_TAG_FULL_PREMIUM_SECS - LIQUIDATION_TAG_DELAY_SECS;
-    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_DELAY_SECS + growth_window / 2).await;
+    // Once matured the cap is 25%, but the equity is still about 12% of the debt, so a 14% premium
+    // is refused and the 10% one goes through
+    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
     refresh_oracles(&test_f).await;
     // Accrue the warped interval's interest now so the accrual jump doesn't land between the
     // liquidation's pre/post health snapshots
     test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
     test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
-
-    // The same 14% premium now goes through, paid out of the account's remaining equity
+    let res = run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.114,
+        1.0,
+    )
+    .await;
+    assert_custom_error!(
+        res.map(|_| ()).unwrap_err(),
+        MarginfiError::LiquidationPremiumTooHigh
+    );
     run_receivership_liquidation(
         &test_f,
         &liquidatee,
         record_pk,
         &liquidator_usdc_acc,
-        0.0684,
-        0.6,
+        0.11,
+        1.0,
     )
     .await?;
+    assert_eq!(load_tag(&liquidatee).await, T0);
+    Ok(())
+}
 
+// The cap on a grown premium uses the lower of the EMA and the spot equity share.
+#[tokio::test]
+async fn tag_growth_is_capped_at_spot_equity_share() -> anyhow::Result<()> {
+    // $20 of SOL against $15 of USDC debt: the $5 of equity covers even the matured 25% premium
+    let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
+        setup_liquidatee_with(15.0, I80F48!(0.5), I80F48!(0.5)).await?;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+
+    set_timestamp(&test_f, T0).await;
+    refresh_oracles(&test_f).await;
+    send_tag(&test_f, &liquidatee, 0).await?;
+
+    // Once matured the cap is 25% and the equity is about 33% of the debt, so seizing $1.20 for
+    // $1.00 repaid goes through
+    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
+    refresh_oracles(&test_f).await;
+    // Accrue the warped interval's interest now so the accrual jump doesn't land between the
+    // liquidation's pre/post health snapshots
+    test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
+    test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
+    run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.12,
+        1.0,
+    )
+    .await?;
+    assert_eq!(load_tag(&liquidatee).await, T0);
+
+    // SOL spot falls to $8.50 and its EMA stays at $10. Spot equity is about $15.98 - $14.05, 14%
+    // of the debt, so the same 20% premium is refused and a 10% one goes through.
+    let now = current_time(&test_f).await;
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_500_000_000, 10_000_000_000, 0, now)
+        .await;
+    let res = run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.12,
+        1.0,
+    )
+    .await;
+    assert_custom_error!(
+        res.map(|_| ()).unwrap_err(),
+        MarginfiError::LiquidationPremiumTooHigh
+    );
+    run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.11,
+        1.0,
+    )
+    .await?;
     Ok(())
 }
 
 // Emode collateral holds the premium at the configured base no matter how long the tag has run.
 #[tokio::test]
 async fn tag_growth_does_not_apply_to_emode_collateral() -> anyhow::Result<()> {
-    // SOL's own weight is 0.5; the emode entry lifts it to 0.94, still short of the $19.50 debt
+    // SOL's own weight is 0.5; the emode entry lifts it to 0.94, still short of the $18.90 debt.
+    // The $1.10 of equity stays above the 5% base premium on that debt ($0.95).
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
-        setup_liquidatee_with(19.5, I80F48!(0.5), I80F48!(0.5)).await?;
+        setup_liquidatee_with(18.9, I80F48!(0.5), I80F48!(0.5)).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     configure_usdc_emode_for(&test_f, sol_bank).await?;
@@ -1108,8 +1180,7 @@ async fn tag_growth_does_not_apply_to_emode_collateral() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Growth is withheld once the account is in bad debt: past that point the premium is paid by the
-// protocol, not the borrower, and the solvency floor does not apply.
+// An account in bad debt has no equity to pay a premium from, however far the tag has grown.
 #[tokio::test]
 async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
@@ -1135,23 +1206,8 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
         "account should be in bad debt before the liquidation"
     );
 
-    // Seizing $0.96 for $0.80 is a 20% premium, refused against the unchanged 5% base
+    // Even the 5% base is refused: $1.04 seized for $1.00 repaid
     let res = run_receivership_liquidation(
-        &test_f,
-        &liquidatee,
-        record_pk,
-        &liquidator_usdc_acc,
-        0.096,
-        0.8,
-    )
-    .await;
-    assert_custom_error!(
-        res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationPremiumTooHigh
-    );
-
-    // The base 5% still clears: $1.04 seized against $1.00 repaid
-    run_receivership_liquidation(
         &test_f,
         &liquidatee,
         record_pk,
@@ -1159,8 +1215,11 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
         0.104,
         1.0,
     )
-    .await?;
-
+    .await;
+    assert_custom_error!(
+        res.map(|_| ()).unwrap_err(),
+        MarginfiError::LiquidationPremiumTooHigh
+    );
     Ok(())
 }
 
@@ -1257,8 +1316,10 @@ async fn configure_usdc_emode_for(
 /// unboosted collateral leaves the grown cap in force.
 #[tokio::test]
 async fn dust_emode_deposit_does_not_hold_premium() -> anyhow::Result<()> {
+    // $20 of SOL against $15 of debt: the $5 of equity covers even the matured 25% premium on it
+    // ($3.75)
     let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, liquidatee_authority) =
-        setup_liquidatee_with(19.5, I80F48!(0.5), I80F48!(0.5)).await?;
+        setup_liquidatee_with(15.0, I80F48!(0.5), I80F48!(0.5)).await?;
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let sol_eq_bank = test_f.get_bank(&BankMint::SolEquivalent);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);

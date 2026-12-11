@@ -6,10 +6,13 @@ use crate::{
     ix_utils::{get_discrim_hash, validate_not_cpi_by_stack_height, Hashable},
     prelude::*,
     state::{
-        liquidation_record::{tag_adjusted_premium, tag_after_liquidation},
+        liquidation_record::{
+            equity_capped_premium, premium_fits_equity, tag_adjusted_premium, tag_after_liquidation,
+        },
         marginfi_account::{
             check_pre_liquidation_condition_and_get_account_health,
-            clear_liquidation_price_cache_locks, get_health_components, MarginfiAccountImpl,
+            clear_liquidation_price_cache_locks, get_health_components, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
     },
@@ -46,7 +49,10 @@ fn validate_receivership_cache(
 /// * Fails if a solvent account would be left in bad debt
 /// * Fails if liquidator earned too much profit (took more assets in exchange for repayment of
 ///   liabs that they were allowed). A tag grows that allowance over time, except on emode-boosted
-///   collateral or an account already in bad debt, which hold it at the configured base.
+///   collateral, which holds it at the configured base.
+/// * While the account keeps any debt, that allowance is also capped at the account's equity as a
+///   share of its debt, at the EMA or the spot price, whichever is lower. That equity counts only
+///   collateral with maintenance weight at the start.
 pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> MarginfiResult {
     let mut marginfi_account = ctx.accounts.marginfi_account.load_mut()?;
     let mut liq_record = ctx.accounts.liquidation_record.load_mut()?;
@@ -63,27 +69,43 @@ pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> Mar
     // applies.
     let below_closeout_threshold = pre_assets_equity < LIQUIDATION_CLOSEOUT_DOLLAR_THRESHOLD;
     let pre_liabs_equity: I80F48 = liq_record.cache.liability_value_equity.into();
-    let in_bad_debt = pre_assets_equity < pre_liabs_equity;
 
     // Read before `end_receivership` updates them. The cache provenance check above guarantees
     // the e-mode bit still comes from the start; receivership legs suspend the tag clear.
     let tagged_at = marginfi_account.liquidation_tagged_at;
     let emode_boosted = marginfi_account.health_cache.is_emode_boosted();
+
+    let fee_state_max_fee: I80F48 = fee_state.liquidation_max_fee.into();
+    let base_premium = I80F48::max(fee_state_max_fee, LIQUIDATION_BONUS_FEE_MINIMUM);
+    let premium = if emode_boosted {
+        base_premium
+    } else {
+        tag_adjusted_premium(base_premium, tagged_at, Clock::get()?.unix_timestamp)
+    };
+    let pre_collateral_equity: I80F48 = liq_record.cache.collateral_value_equity.into();
+    let pre_collateral_equity_rt: I80F48 = liq_record.cache.collateral_value_equity_rt.into();
+    let pre_liabs_equity_rt: I80F48 = liq_record.cache.liability_value_equity_rt.into();
+    // When the premium does not fit the equity, the account may end healthy as well: a liquidation
+    // that repays all of its debt can leave collateral behind.
+    let premium_fits = premium_fits_equity(pre_collateral_equity, pre_liabs_equity, premium)
+        && premium_fits_equity(pre_collateral_equity_rt, pre_liabs_equity_rt, premium);
+
     let (seized, seized_f64, repaid, repaid_f64) = end_receivership(
         &mut marginfi_account,
         &group,
         &mut liq_record,
         ctx.remaining_accounts,
-        below_closeout_threshold,
+        below_closeout_threshold || !premium_fits,
         true,
     )?;
 
-    let fee_state_max_fee: I80F48 = fee_state.liquidation_max_fee.into();
-    let base_premium = I80F48::max(fee_state_max_fee, LIQUIDATION_BONUS_FEE_MINIMUM);
-    let premium = if emode_boosted || in_bad_debt {
-        base_premium
+    // The equity share caps the premium only while debt is left. A liquidation that repays all of
+    // the debt is held to the premium alone.
+    let premium = if premium_fits || !marginfi_account.lending_account.has_liabilities() {
+        premium
     } else {
-        tag_adjusted_premium(base_premium, tagged_at, Clock::get()?.unix_timestamp)
+        let premium = equity_capped_premium(premium, pre_collateral_equity, pre_liabs_equity);
+        equity_capped_premium(premium, pre_collateral_equity_rt, pre_liabs_equity_rt)
     };
     let max_fee: I80F48 = I80F48!(1) + premium;
 
@@ -147,7 +169,7 @@ pub fn end_deleverage<'info>(ctx: Context<'info, EndDeleverage<'info>>) -> Margi
 }
 
 // Common logic for both liquidation and deleverage.
-// * `below_closeout_threshold`: the account may end healthy. Deleverage always allows it.
+// * `may_end_healthy`: the account may end healthy. Deleverage always allows it.
 // * `premium_capped`: the caller enforces a premium cap on what the receiver seized, so health may
 //   fall by up to that premium. Deleverage takes no premium and must not worsen health at all.
 pub fn end_receivership<'info>(
@@ -155,7 +177,7 @@ pub fn end_receivership<'info>(
     group: &MarginfiGroup,
     liq_record: &mut LiquidationRecord,
     remaining_ais: &'info [AccountInfo<'info>],
-    below_closeout_threshold: bool,
+    may_end_healthy: bool,
     premium_capped: bool,
 ) -> Result<(I80F48, f64, I80F48, f64)> {
     let pre_assets: I80F48 = liq_record.cache.asset_value_maint.into();
@@ -174,7 +196,7 @@ pub fn end_receivership<'info>(
             None,
             &mut Some(&mut post_hc),
             HealthPriceMode::Cached,
-            below_closeout_threshold,
+            may_end_healthy,
         )?;
     let mut premium_scratch = PremiumScratch::default();
     let (post_assets_equity, post_liabilities_equity) = get_health_components(

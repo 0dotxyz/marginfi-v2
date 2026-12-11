@@ -960,7 +960,8 @@ pub mod marginfi {
     }
 
     /// (liquidation_receiver, set in start_liquidation) End receivership liquidation. Validates
-    /// health improved and seized assets are within fee limits. Charges a flat SOL fee.
+    /// health improved and seized assets are within fee limits. While any debt is left, the fee is
+    /// also capped at the account's equity as a share of its debt. Charges a flat SOL fee.
     pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> MarginfiResult {
         marginfi_account::end_liquidation(ctx)
     }
