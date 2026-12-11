@@ -21,10 +21,12 @@
 
 use crate::state::bank::BankImpl;
 use crate::state::interest_rate::LendingCurve;
+use crate::state::marginfi_account::calc_value;
 use crate::state::price::{
     load_drift_spot_market, load_juplend_lending, load_kamino_reserve, load_solend_reserve,
 };
-use crate::{check, math_error, prelude::*, utils::is_integration_asset_tag};
+use crate::utils::{is_integration_asset_tag, validate_bank_state, InstructionKind};
+use crate::{check, math_error, prelude::*};
 use anchor_lang::prelude::*;
 use anchor_spl::token_interface::Mint;
 use drift_mocks::state::MinimalSpotMarket;
@@ -35,7 +37,7 @@ use juplend_mocks::state::{
 use kamino_mocks::state::{MinimalLendingMarket, KLEND_SLOTS_PER_SECOND};
 use marginfi_type_crate::constants::{
     ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
-    ASSET_TAG_SOLEND, ASSET_TAG_STAKED,
+    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, JUPLEND_EMERGENCY,
 };
 use marginfi_type_crate::pdas::JUPLEND_LIQUIDITY_PROGRAM_ID;
 use marginfi_type_crate::types::{Bank, BankConfig};
@@ -225,10 +227,51 @@ pub fn venue_remaining_capacity<'info>(
             check!(!r.is_stale()?, MarginfiError::SolendReserveStale);
             Ok(Some(r.remaining_deposit_capacity()?))
         }
-        // JupLend has no supply cap
-        ASSET_TAG_JUPLEND => Ok(None),
+        // No supply cap. JupLend refuses deposits while locked or paused, which this flag caches.
+        ASSET_TAG_JUPLEND => Ok(bank.get_flag(JUPLEND_EMERGENCY).then_some(0)),
         _ => err!(MarginfiError::InvalidOracleSetup),
     }
+}
+
+/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
+/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
+pub fn deposit_capacity_of<'info>(
+    bank: &Bank,
+    multiplier: I80F48,
+    oracle_ais: &'info [AccountInfo<'info>],
+    is_halt_safe: bool,
+    clock: &Clock,
+) -> MarginfiResult<I80F48> {
+    if validate_bank_state(
+        bank,
+        InstructionKind::FailsIfPausedOrReduceState,
+        is_halt_safe,
+    )
+    .is_err()
+    {
+        return Ok(I80F48::ZERO);
+    }
+    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
+    // converts through the venue multiplier; the venue's is already in native units of the mint.
+    let own = match bank.get_remaining_deposit_capacity()? {
+        u64::MAX => I80F48::MAX,
+        native => calc_value(
+            I80F48::from_num(native),
+            multiplier,
+            bank.get_balance_decimals(),
+            None,
+        )?,
+    };
+    let venue = match venue_remaining_capacity(bank, oracle_ais, clock)? {
+        Some(u64::MAX) | None => I80F48::MAX,
+        Some(native) => calc_value(
+            I80F48::from_num(native),
+            I80F48::ONE,
+            bank.mint_decimals,
+            None,
+        )?,
+    };
+    Ok(own.min(venue))
 }
 
 /// Shortest elapsed slice of an epoch that yields a usable pacing sample.
@@ -691,6 +734,54 @@ mod venue_selection {
             bank.config.asset_tag = tag;
             bank.config.oracle_keys[1] = key;
             assert!(venue_ai(&bank, std::slice::from_ref(&ai)).is_none());
+        }
+    }
+}
+
+/// `deposit_capacity_of` over every bank state, for a bank with no deposit limit and no venue.
+#[cfg(test)]
+mod deposit_capacity {
+    use super::*;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::types::BankOperationalState;
+
+    /// Operational state, the state stashed before a circuit break, the deposit's `is_halt_safe`,
+    /// and whether the bank has room.
+    const CASES: &[(BankOperationalState, BankOperationalState, bool, bool)] = {
+        use BankOperationalState::*;
+        &[
+            (Operational, Paused, true, true),
+            (Paused, Paused, true, false),
+            (ReduceOnly, Paused, true, false),
+            (ReduceOnlyWithBorrowingPower, Paused, true, false),
+            (KilledByBankruptcy, Paused, true, false),
+            (Uninitialized, Paused, true, false),
+            (CircuitBroken, Operational, true, true),
+            (CircuitBroken, Operational, false, false),
+            (CircuitBroken, Paused, true, false),
+            (CircuitBroken, ReduceOnly, true, false),
+            (CircuitBroken, ReduceOnlyWithBorrowingPower, true, false),
+            (CircuitBroken, KilledByBankruptcy, true, false),
+            (CircuitBroken, Uninitialized, true, false),
+        ]
+    };
+
+    #[test]
+    fn only_a_bank_that_takes_the_deposit_has_capacity() {
+        for &(state, pre_break_state, is_halt_safe, has_room) in CASES {
+            let mut bank = Bank::zeroed();
+            bank.config.deposit_limit = u64::MAX;
+            bank.config.operational_state = state;
+            bank.cb_pre_break_state = pre_break_state as u8;
+
+            let capacity =
+                deposit_capacity_of(&bank, I80F48::ONE, &[], is_halt_safe, &Clock::default())
+                    .unwrap();
+            let expected = if has_room { I80F48::MAX } else { I80F48::ZERO };
+            assert_eq!(
+                capacity, expected,
+                "{state:?} (pre-break {pre_break_state:?}), halt-safe {is_halt_safe}"
+            );
         }
     }
 }

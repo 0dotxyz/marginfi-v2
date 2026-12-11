@@ -268,6 +268,50 @@ pub struct TestFixture {
     pub pyusd_mint: MintFixture,
 }
 
+/// Enables the circuit breaker on `bank`, pulses once to seed its reference, then trips it into an
+/// active halt by pulsing a large oracle spike, driving the halt entirely through real instructions.
+/// Afterward `feed` is restored to `base_native` and every standard feed is refreshed to the
+/// post-trip clock, so callers can exercise a halted but otherwise healthy bank.
+pub async fn enable_cb_and_trip_halt(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    feed: Pubkey,
+    base_native: i64,
+) -> anyhow::Result<()> {
+    let warm_time: i64 = 100;
+    let warm_slot: u64 = 1_000;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, warm_time)
+        .await;
+    test_f.set_clock(warm_slot, warm_time).await;
+    bank.update_config(standard_cb_config(), None).await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // A single +100% spike trips a halt on the first breaching pulse.
+    let trip_time = warm_time + 1;
+    test_f.set_clock(warm_slot + 10, trip_time).await;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native.saturating_mul(2), 0, trip_time)
+        .await;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // Restore the feed so callers don't trip the inline price gate, and refresh the standard
+    // feeds so post-trip borrows/withdraws see fresh oracles.
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, trip_time)
+        .await;
+    for refreshed in [PYTH_SOL_FEED, PYTH_USDC_FEED, PYTH_PYUSD_FEED] {
+        test_f.set_pyth_oracle_timestamp(refreshed, trip_time).await;
+    }
+    Ok(())
+}
+
 pub struct KaminoBankSetup {
     pub test_f: TestFixture,
     pub bank_f: BankFixture,

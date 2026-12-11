@@ -7,15 +7,16 @@ use anchor_lang::{system_program, InstructionData, ToAccountMetas};
 use drift_mocks::drift::client as drift;
 use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
+use juplend_mocks::liquidity_instructions::CHANGE_STATUS_DISCRIMINATOR;
 use juplend_mocks::state::{Lending, TokenReserve};
 use kamino_mocks::state::{CurvePoint, MinimalReserve};
 use marginfi_type_crate::pdas::{
     derive_drift_spot_market_vault, derive_drift_state, derive_drift_user, derive_drift_user_stats,
-    DRIFT_PROGRAM_ID,
+    derive_juplend_auth_list, DRIFT_PROGRAM_ID, JUPLEND_LIQUIDITY_PROGRAM_ID,
 };
 use marginfi_type_crate::{
     constants::{REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED},
-    pdas::{derive_juplend_rate_model, derive_juplend_token_reserve},
+    pdas::{derive_juplend_liquidity, derive_juplend_rate_model, derive_juplend_token_reserve},
     types::{OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48},
 };
 use solana_sdk::sysvar;
@@ -276,6 +277,14 @@ impl RebalanceFixture {
         Ok(dst2)
     }
 
+    /// [`Self::add_second_dst`] with more depth at a lower utilization (600 borrowed of 2000), so
+    /// `dst` still pays more after either takes the deposit.
+    pub async fn add_lower_rate_dst(&self) -> anyhow::Result<BankFixture> {
+        let dst2 = self.add_second_dst().await?;
+        drive_utilization(&self.test_f, &dst2, 100.0, 200.0).await?;
+        Ok(dst2)
+    }
+
     /// Add `n` more same-mint destination banks, each driven to the same utilization as `dst` so a
     /// move into any of them clears the best-venue check, and extend the allowlist to cover them all.
     pub async fn add_dst_banks(&self, n: usize) -> anyhow::Result<Vec<BankFixture>> {
@@ -470,6 +479,74 @@ impl RebalanceFixture {
             .make_rebalance_end_ix(
                 ref_banks,
                 vec![src],
+                self.order_pda,
+                record_pda,
+                self.keeper.pubkey(),
+            )
+            .await;
+        vec![start_ix, withdraw_ix, deposit_ix, end_ix]
+    }
+
+    /// The keeper-signed sandwich over the three-bank allowlist `[src, dst, dst2]`: one
+    /// full-position move from `src` into `into`, which is `dst` or `dst2`.
+    pub async fn build_sandwich_into(
+        &self,
+        dst2: &BankFixture,
+        into: &BankFixture,
+    ) -> Vec<Instruction> {
+        let account = self.user.load().await;
+        let execution_seq = account.rebalance_execution_seq;
+        let record_pda = record_pda_at(self.user.key, execution_seq);
+        let ref_banks = vec![
+            self.bank_meta(self.src_bank_f.key),
+            self.bank_meta(self.dst_bank_f.key),
+            self.bank_meta(dst2.key),
+        ];
+        // The drained source and any unfunded destination drop from the health observation set.
+        let mut emptied = vec![self.src_bank_f.key];
+        for bank in [self.dst_bank_f.key, dst2.key] {
+            if bank != into.key && account.lending_account.get_balance(&bank).is_none() {
+                emptied.push(bank);
+            }
+        }
+        let into_index = if into.key == dst2.key { 2 } else { 1 };
+        let start_ix = self
+            .user
+            .make_rebalance_start_ix(
+                ref_banks.clone(),
+                vec![rebalance_move(0, into_index, DEPOSIT_USDC)],
+                execution_seq,
+                self.order_pda,
+                record_pda,
+                self.keeper.pubkey(),
+                self.keeper.pubkey(),
+            )
+            .await;
+        let withdraw_ix = self
+            .user
+            .make_withdraw_ix_with_authority(
+                self.keeper_usdc,
+                &self.src_bank_f,
+                DEPOSIT_USDC,
+                Some(true),
+                self.keeper.pubkey(),
+            )
+            .await;
+        let deposit_ix = self
+            .user
+            .make_deposit_ix_with_authority(
+                self.keeper_usdc,
+                into,
+                DEPOSIT_USDC,
+                None,
+                self.keeper.pubkey(),
+            )
+            .await;
+        let end_ix = self
+            .user
+            .make_rebalance_end_ix(
+                ref_banks,
+                emptied,
                 self.order_pda,
                 record_pda,
                 self.keeper.pubkey(),
@@ -952,11 +1029,44 @@ impl MultiVenueFixture {
             .set_account(&key, &AccountSharedData::from(acct));
     }
 
+    /// Locks JupLend's liquidity layer with its `change_status` instruction, then propagates the
+    /// emergency onto the JupLend bank.
+    pub async fn set_juplend_emergency(&self) -> anyhow::Result<()> {
+        let mut data = CHANGE_STATUS_DISCRIMINATOR.to_vec();
+        data.push(u8::from(true));
+        let lock_ix = Instruction {
+            program_id: JUPLEND_LIQUIDITY_PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(self.test_f.payer(), true),
+                AccountMeta::new(derive_juplend_liquidity().0, false),
+                AccountMeta::new_readonly(derive_juplend_auth_list().0, false),
+            ],
+            data,
+        };
+        self.process_as_payer(&[lock_ix]).await?;
+        self.test_f
+            .marginfi_group
+            .try_propagate_juplend_emergency(&self.juplend_bank)
+            .await?;
+        Ok(())
+    }
+
     /// Places the rebalance order on mint `M`, allowing both venue banks. Returns the order/record PDAs.
     pub async fn place_order(
         &self,
         src_bank: Pubkey,
         dst_bank: Pubkey,
+        min_improvement: I80F48,
+    ) -> anyhow::Result<(Pubkey, Pubkey)> {
+        self.place_order_allowing(vec![src_bank, dst_bank], min_improvement)
+            .await
+    }
+
+    /// Places the rebalance order on mint `M`, allowing `allowed_banks`. Returns the order and
+    /// record PDAs.
+    pub async fn place_order_allowing(
+        &self,
+        allowed_banks: Vec<Pubkey>,
         min_improvement: I80F48,
     ) -> anyhow::Result<(Pubkey, Pubkey)> {
         let order_pda = Pubkey::find_program_address(
@@ -978,24 +1088,14 @@ impl MultiVenueFixture {
                 order_pda,
                 payer,
                 payer,
-                vec![src_bank, dst_bank],
+                allowed_banks,
                 Some(WrappedI80F48::from(min_improvement)),
                 Some(0),
                 None,
                 None,
             )
             .await;
-        let blockhash = self.test_f.get_latest_blockhash().await;
-        {
-            let ctx = self.test_f.context.borrow_mut();
-            let tx = Transaction::new_signed_with_payer(
-                &[place_ix],
-                Some(&ctx.payer.pubkey()),
-                &[&ctx.payer],
-                blockhash,
-            );
-            ctx.banks_client.process_transaction(tx).await?;
-        }
+        self.process_as_payer(&[place_ix]).await?;
         Ok((order_pda, record_pda))
     }
 
@@ -1060,5 +1160,16 @@ impl MultiVenueFixture {
         ixs: &[Instruction],
     ) -> Result<(), solana_program_test::BanksClientError> {
         process_as_keeper(&self.test_f, &self.keeper, ixs).await
+    }
+
+    pub async fn process_as_payer(
+        &self,
+        ixs: &[Instruction],
+    ) -> Result<(), solana_program_test::BanksClientError> {
+        let blockhash = self.test_f.get_latest_blockhash().await;
+        let ctx = self.test_f.context.borrow_mut();
+        let payer = ctx.payer.pubkey();
+        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer), &[&ctx.payer], blockhash);
+        ctx.banks_client.process_transaction(tx).await
     }
 }

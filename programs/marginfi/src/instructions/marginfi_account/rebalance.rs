@@ -15,7 +15,8 @@
 //! conserved per bank up to a small dust tolerance; every withdraw/deposit leg acts on the
 //! rebalanced account and one of the referenced banks; the non-referenced balance set is
 //! unchanged, neither altered nor added to; the account stays healthy at the maintenance
-//! requirement if it borrows; and a per-order cooldown.
+//! requirement if it borrows; and a per-order cooldown. A bank has no deposit capacity while its
+//! state refuses the deposit, or while `rate::venue_remaining_capacity` reads its venue as closed.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
@@ -53,13 +54,13 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
-            get_remaining_accounts_per_bank, run_cb_price_gate, LendingAccountImpl,
-            MarginfiAccountImpl,
+            deposit_is_halt_safe, get_remaining_accounts_per_bank, run_cb_price_gate,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::OraclePriceFeedAdapter,
-        rate::{self, rate_at, rate_of, NativeRateModel, RewardsAccounts},
+        rate::{deposit_capacity_of, rate_at, rate_of, NativeRateModel, RewardsAccounts},
         rebalance::{RebalanceOrderImpl, RebalanceRecordImpl},
     },
     utils::is_integration_asset_tag,
@@ -129,32 +130,6 @@ fn yield_index_of(bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
     Ok(I80F48::from(bank.asset_share_value)
         .checked_mul(multiplier)
         .ok_or_else(math_error!())?)
-}
-
-/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
-/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
-fn deposit_capacity_of<'info>(
-    bank: &Bank,
-    multiplier: I80F48,
-    oracle_ais: &'info [AccountInfo<'info>],
-    clock: &Clock,
-) -> MarginfiResult<I80F48> {
-    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
-    // converts through the venue multiplier; the venue's is already in native units of the mint.
-    let own = match bank.get_remaining_deposit_capacity()? {
-        u64::MAX => I80F48::MAX,
-        native => underlying_of(I80F48::from_num(native), bank, multiplier)?,
-    };
-    let venue = match rate::venue_remaining_capacity(bank, oracle_ais, clock)? {
-        Some(u64::MAX) | None => I80F48::MAX,
-        Some(native) => calc_value(
-            I80F48::from_num(native),
-            I80F48::ONE,
-            bank.mint_decimals,
-            None,
-        )?,
-    };
-    Ok(own.min(venue))
 }
 
 /// A whole-token UI amount as raw native units of the mint, the form venue rate models take. Inverse
@@ -845,6 +820,7 @@ pub fn start_rebalance<'info>(
             &bank,
             multiplier,
             parsed.oracles,
+            deposit_is_halt_safe(&account, &parsed.key),
             &clock,
         )?);
         ref_banks.push(RebalanceRefBank {
