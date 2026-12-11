@@ -120,6 +120,12 @@ jobs:
       run: anchor build --arch v3 -p test_transfer_hook --no-idl
     - name: Build marginfi localnet (target/deploy/)
       run: anchor build --arch v3 -p marginfi -- --no-default-features --features custom-heap
+    - name: Check the p0 CLI's marginfi IDL is current
+      run: |
+        diff -u p0-cli/assets/marginfi_idl.json target/idl/marginfi.json || {
+          echo "::error::p0-cli/assets/marginfi_idl.json differs from the built IDL: copy target/idl/marginfi.json over it"
+          exit 1
+        }
     - name: Upload anchor-build artifact
       uses: actions/upload-artifact@v4
       with:

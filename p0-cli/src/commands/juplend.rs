@@ -28,10 +28,6 @@ pub enum JuplendCommand {
 pub fn dispatch(subcmd: JuplendCommand, global_options: &GlobalOptions) -> Result<()> {
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        super::get_consent(&subcmd, &profile)?;
-    }
-
     match subcmd {
         JuplendCommand::InitPosition { bank_pk, amount } => {
             processor::integrations::juplend_init_position(&profile, &config, bank_pk, amount)

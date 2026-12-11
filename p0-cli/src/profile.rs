@@ -116,19 +116,22 @@ impl Profile {
                 format!("unable to build marginfi program client for {}", program_id)
             })?;
 
-        let (json_output, compute_unit_price, compute_unit_limit, lookup_tables) =
+        let (skip_confirmation, json_output, compute_unit_price, compute_unit_limit, lookup_tables) =
             match global_options {
                 Some(opts) => (
+                    opts.skip_confirmation,
                     opts.json_output,
                     opts.compute_unit_price,
                     opts.compute_unit_limit,
                     opts.lookup_tables.clone(),
                 ),
-                None => (false, None, None, vec![]),
+                None => (false, false, None, None, vec![]),
             };
 
         Ok(Config {
             cluster,
+            profile_name: self.name.clone(),
+            skip_confirmation,
             fee_payer,
             multisig,
             program_id,

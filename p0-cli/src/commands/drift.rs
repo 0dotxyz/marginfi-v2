@@ -161,10 +161,6 @@ pub fn dispatch(subcmd: DriftCommand, global_options: &GlobalOptions) -> Result<
 
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        super::get_consent(&subcmd, &profile)?;
-    }
-
     match subcmd {
         DriftCommand::InitUser {
             config: config_path,
