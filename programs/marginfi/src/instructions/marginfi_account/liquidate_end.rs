@@ -14,6 +14,7 @@ use crate::{
         },
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
     },
+    utils::i80f48_to_f64,
 };
 use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
@@ -119,8 +120,8 @@ pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> Mar
             post_assets_equity >= post_liabs_equity,
             MarginfiError::LiquidationCloseoutRequired,
             "collateral left does not cover the debt left: {} < {}",
-            post_assets_equity,
-            post_liabs_equity
+            i80f48_to_f64(post_assets_equity),
+            i80f48_to_f64(post_liabs_equity)
         );
     }
 
