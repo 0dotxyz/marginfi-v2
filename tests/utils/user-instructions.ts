@@ -398,6 +398,36 @@ export const closeLiquidationRecordIx = (
   );
 };
 
+export type CloseOrphanLiquidationRecordArgs = {
+  marginfiAccount: PublicKey;
+  globalFeeWallet: PublicKey;
+  liquidationRecord?: PublicKey;
+};
+
+/**
+ * Close a liquidation record whose marginfi account no longer links to it (closed or re-created).
+ * * Permissionless, rent goes to the global fee wallet.
+ * @param program
+ * @param args - `liquidationRecord` defaults to the PDA derived from `marginfiAccount`
+ * @returns
+ */
+export const closeOrphanLiquidationRecordIx = (
+  program: Program<Marginfi>,
+  args: CloseOrphanLiquidationRecordArgs,
+) => {
+  const liquidationRecord =
+    args.liquidationRecord ??
+    deriveLiquidationRecord(program.programId, args.marginfiAccount)[0];
+  return program.methods
+    .marginfiAccountCloseOrphanLiqRecord()
+    .accountsPartial({
+      marginfiAccount: args.marginfiAccount,
+      liquidationRecord,
+      globalFeeWallet: args.globalFeeWallet,
+    })
+    .instruction();
+};
+
 /**
  * Converts an array that can be either PublicKey[] or AccountMeta[] into AccountMeta[].
  * If the input is already AccountMeta[], it preserves the existing isWritable flags.
