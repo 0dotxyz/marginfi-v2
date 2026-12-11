@@ -1070,6 +1070,59 @@ async fn tag_growth_triggers_closeout() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The matured premium also applies to equity at the spot price. A partial liquidation goes through
+// while spot equity covers it, and must close the account out once a spot drop puts it under.
+#[tokio::test]
+async fn tag_growth_triggers_closeout_at_spot_price() -> anyhow::Result<()> {
+    // $20 of SOL against $15 of USDC debt: the $5 of equity covers even the matured 25% premium
+    let (test_f, liquidatee, _liquidator, record_pk, liquidator_usdc_acc, _liquidatee_authority) =
+        setup_liquidatee_with(15.0, I80F48!(0.5), I80F48!(0.5)).await?;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+
+    set_timestamp(&test_f, T0).await;
+    refresh_oracles(&test_f).await;
+    send_tag(&test_f, &liquidatee, 0).await?;
+
+    // Once matured the cap is 25%, about $3.76 on the debt and under the $4.95 of equity, so a
+    // partial liquidation of $1.04 seized for $1.00 repaid goes through
+    set_timestamp(&test_f, T0 + LIQUIDATION_TAG_FULL_PREMIUM_SECS).await;
+    refresh_oracles(&test_f).await;
+    test_f.marginfi_group.try_accrue_interest(usdc_bank).await?;
+    test_f.marginfi_group.try_accrue_interest(sol_bank).await?;
+    run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.104,
+        1.0,
+    )
+    .await?;
+    assert_eq!(load_tag(&liquidatee).await, T0);
+
+    // SOL spot falls to $9 and its EMA stays at $10. Spot equity is about $17.06 - $14.05 = $3.01:
+    // over the 5% base ($0.70) but under the 25% cap ($3.51), so the same partial must close out.
+    let now = current_time(&test_f).await;
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 9_000_000_000, 10_000_000_000, 0, now)
+        .await;
+    let res = run_receivership_liquidation(
+        &test_f,
+        &liquidatee,
+        record_pk,
+        &liquidator_usdc_acc,
+        0.104,
+        1.0,
+    )
+    .await;
+    assert_custom_error!(
+        res.map(|_| ()).unwrap_err(),
+        MarginfiError::LiquidationCloseoutRequired
+    );
+    Ok(())
+}
+
 // Emode collateral holds the premium at the configured base no matter how long the tag has run.
 #[tokio::test]
 async fn tag_growth_does_not_apply_to_emode_collateral() -> anyhow::Result<()> {

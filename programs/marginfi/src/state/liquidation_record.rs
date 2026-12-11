@@ -53,8 +53,7 @@ pub fn tag_after_liquidation(
     tagged_at
 }
 
-/// Whether the account's equity is more than `premium` on all of its debt.
-/// A liquidation within the premium cap lowers equity by at most `premium` times what it repays, so
+/// Whether the account's equity is more than `premium` on all of its debt. Within the premium cap,
 /// such an account keeps some equity for as long as it has debt.
 pub fn premium_fits_equity(assets_equity: I80F48, liabs_equity: I80F48, premium: I80F48) -> bool {
     assets_equity - liabs_equity > liabs_equity * premium

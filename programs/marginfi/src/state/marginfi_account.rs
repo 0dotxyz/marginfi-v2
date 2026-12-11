@@ -538,6 +538,7 @@ fn calc_weighted_asset_value_cached_standalone(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
     reconciled_emode_config: &ReconciledEmodeConfig,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48)> {
     match bank.config.risk_tier {
@@ -555,7 +556,6 @@ fn calc_weighted_asset_value_cached_standalone(
 
             let mut asset_weight = bank.get_asset_weight(requirement_type, reconciled_emode_config);
 
-            let price_with_confidence = get_cached_price_with_confidence(bank, requirement_type);
             let lower_price = apply_price_bias(price_with_confidence, PriceBias::Low)?;
 
             // Defense in depth: no current production path uses cached Initial health.
@@ -595,12 +595,12 @@ fn calc_weighted_liab_value_cached_standalone(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
 ) -> MarginfiResult<(I80F48, I80F48)> {
     let liability_weight = bank
         .config
         .get_weight(requirement_type, BalanceSide::Liabilities);
 
-    let price_with_confidence = get_cached_price_with_confidence(bank, requirement_type);
     let higher_price = apply_price_bias(price_with_confidence, PriceBias::High)?;
 
     let value = calc_value(
@@ -696,6 +696,7 @@ fn calc_weighted_value_cached_for_balance(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
     reconciled_emode_config: &ReconciledEmodeConfig,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, I80F48)> {
     match balance.get_side() {
@@ -705,19 +706,62 @@ fn calc_weighted_value_cached_for_balance(
                     balance,
                     bank,
                     requirement_type,
+                    price_with_confidence,
                     reconciled_emode_config,
                 )?;
                 Ok((value, I80F48::ZERO, price, premium_price))
             }
             BalanceSide::Liabilities => {
-                let (value, price) =
-                    calc_weighted_liab_value_cached_standalone(balance, bank, requirement_type)?;
+                let (value, price) = calc_weighted_liab_value_cached_standalone(
+                    balance,
+                    bank,
+                    requirement_type,
+                    price_with_confidence,
+                )?;
                 Ok((I80F48::ZERO, value, price, I80F48::ZERO))
             }
         },
         None => Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO, I80F48::ZERO)),
     }
 }
+
+/// Adds a balance's equity to the totals in `liq_cache`, valued at the real-time price the
+/// maintenance pass recorded for it. A balance with no recorded price adds nothing.
+#[inline(always)]
+fn collect_equity_rt_value(
+    liq_cache: &mut LiquidationPriceCache,
+    balance: &Balance,
+    bank: &Bank,
+    reconciled_emode_config: &ReconciledEmodeConfig,
+    position_index: usize,
+    now: u64,
+) -> MarginfiResult {
+    let Some(price_rt) = liq_cache.get_price(OraclePriceType::RealTime, position_index) else {
+        return Ok(());
+    };
+    let (asset_val, liab_val, price, _) = calc_weighted_value_cached_for_balance(
+        balance,
+        bank,
+        RequirementType::Equity,
+        price_rt,
+        reconciled_emode_config,
+    )?;
+    let liab_premium_val =
+        calc_premium_liab_value(balance, bank, RequirementType::Equity, price, now)?;
+    let (total_assets, total_liabilities) = liq_cache.get_equity_rt();
+    liq_cache.record_equity_rt(
+        total_assets
+            .checked_add(asset_val)
+            .ok_or_else(math_error!())?,
+        total_liabilities
+            .checked_add(liab_val)
+            .ok_or_else(math_error!())?
+            .checked_add(liab_premium_val)
+            .ok_or_else(math_error!())?,
+    );
+    Ok(())
+}
+
 /// Calculate the value of an asset, given its quantity with a decimal exponent, and a price with a decimal exponent, and an optional weight.
 #[inline]
 pub fn calc_value(
@@ -1182,6 +1226,7 @@ pub fn get_health_components<'info>(
                     balance,
                     &bank,
                     requirement_type,
+                    get_cached_price_with_confidence(&bank, requirement_type),
                     &reconciled_emode_config,
                 )?;
             // Premium weights use the unbiased cached price, same as the live branch.
@@ -1315,6 +1360,20 @@ pub fn get_health_components<'info>(
                 balance_index,
                 leg_unpriceable,
             )?;
+        }
+
+        // Receivership start: the Equity pass also totals equity at real-time prices.
+        if let Some(cache) = liq_cache.as_mut() {
+            if matches!(requirement_type, RequirementType::Equity) {
+                collect_equity_rt_value(
+                    cache,
+                    balance,
+                    &bank,
+                    &reconciled_emode_config,
+                    position_index,
+                    now,
+                )?;
+            }
         }
 
         debug!(
@@ -1746,6 +1805,7 @@ pub fn has_repayable_liabilities<'info>(
             account.balance,
             &bank,
             RequirementType::Equity,
+            get_cached_price_with_confidence(&bank, RequirementType::Equity),
         )?;
         if value > I80F48::ZERO {
             return Ok(true);
@@ -3409,6 +3469,7 @@ mod test {
             &balance,
             &bank,
             RequirementType::Maintenance,
+            get_cached_price_with_confidence(&bank, RequirementType::Maintenance),
             &reconciled,
         )
         .unwrap();
@@ -3451,6 +3512,7 @@ mod test {
             &balance,
             &bank,
             RequirementType::Initial,
+            get_cached_price_with_confidence(&bank, RequirementType::Initial),
             &reconciled,
         )
         .unwrap();
@@ -3476,9 +3538,15 @@ mod test {
         balance.asset_shares = I80F48::ONE.into();
         let emode = ReconciledEmodeConfig::default();
         let value = |bank: &Bank, requirement| {
-            calc_weighted_asset_value_cached_standalone(&balance, bank, requirement, &emode)
-                .unwrap()
-                .0
+            calc_weighted_asset_value_cached_standalone(
+                &balance,
+                bank,
+                requirement,
+                get_cached_price_with_confidence(bank, requirement),
+                &emode,
+            )
+            .unwrap()
+            .0
         };
         // Kamino's propagated flag covers the market, not the reserve's own emergency state.
         for (asset_tag, emergency_flag, unrelated_flag) in [
@@ -3497,6 +3565,7 @@ mod test {
                 &balance,
                 &bank,
                 RequirementType::Initial,
+                get_cached_price_with_confidence(&bank, RequirementType::Initial),
                 &emode,
             )
             .unwrap();
@@ -3512,6 +3581,7 @@ mod test {
                 &balance,
                 &bank,
                 RequirementType::Initial,
+                get_cached_price_with_confidence(&bank, RequirementType::Initial),
                 &emode,
             )
             .unwrap();

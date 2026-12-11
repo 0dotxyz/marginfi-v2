@@ -962,8 +962,8 @@ pub mod marginfi {
 
     /// (liquidation_receiver, set in start_liquidation) End receivership liquidation. Validates
     /// health improved and seized assets are within fee limits, and that all repayable debt is
-    /// repaid when the account's equity is no more than the fee on all debt. Only such a closeout
-    /// may repay debt in a paused bank. Charges a flat SOL fee.
+    /// repaid when the account's equity, at the EMA or the spot price, is no more than the fee on
+    /// all debt. Only such a closeout may repay debt in a paused bank. Charges a flat SOL fee.
     pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> MarginfiResult {
         marginfi_account::end_liquidation(ctx)
     }

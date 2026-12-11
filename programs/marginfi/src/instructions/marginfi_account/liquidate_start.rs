@@ -161,6 +161,9 @@ pub fn start_receivership<'info>(
     liq_record.cache.liability_value_maint = liabs.into();
     liq_record.cache.asset_value_equity = assets_equity.into();
     liq_record.cache.liability_value_equity = liabs_equity.into();
+    let (assets_equity_rt, liabs_equity_rt) = liq_price_cache.get_equity_rt();
+    liq_record.cache.asset_value_equity_rt = assets_equity_rt.into();
+    liq_record.cache.liability_value_equity_rt = liabs_equity_rt.into();
 
     Ok(())
 }

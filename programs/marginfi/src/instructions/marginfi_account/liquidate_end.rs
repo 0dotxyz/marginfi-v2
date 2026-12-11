@@ -48,9 +48,9 @@ fn validate_receivership_cache(
 /// * Fails if liquidator earned too much profit (took more assets in exchange for repayment of
 ///   liabs that they were allowed). A tag grows that allowance over time, except on emode-boosted
 ///   collateral or an account already in bad debt, which hold it at the configured base.
-/// * Fails if the account keeps any debt when its equity is no more than that allowance on all of
-///   its debt. This includes every account in bad debt. Debt in a bankrupt bank, or priced at
-///   zero, may stay while the collateral left covers all the debt left.
+/// * Fails if the account keeps any debt when its equity, at the EMA or the spot price, is no more
+///   than that allowance on all of its debt. This includes every account in bad debt. Debt in a
+///   bankrupt bank, or priced at zero, may stay while the collateral left covers all the debt left.
 /// * Fails if debt in a paused bank was repaid outside such a closeout
 pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> MarginfiResult {
     let mut marginfi_account = ctx.accounts.marginfi_account.load_mut()?;
@@ -82,7 +82,10 @@ pub fn end_liquidation<'info>(ctx: Context<'info, EndLiquidation<'info>>) -> Mar
     } else {
         tag_adjusted_premium(base_premium, tagged_at, Clock::get()?.unix_timestamp)
     };
-    let must_close_out = !premium_fits_equity(pre_assets_equity, pre_liabs_equity, premium);
+    let pre_assets_equity_rt: I80F48 = liq_record.cache.asset_value_equity_rt.into();
+    let pre_liabs_equity_rt: I80F48 = liq_record.cache.liability_value_equity_rt.into();
+    let must_close_out = !premium_fits_equity(pre_assets_equity, pre_liabs_equity, premium)
+        || !premium_fits_equity(pre_assets_equity_rt, pre_liabs_equity_rt, premium);
     check!(
         must_close_out || !marginfi_account.get_flag(ACCOUNT_REPAID_PAUSED_BANK),
         MarginfiError::BankPaused,

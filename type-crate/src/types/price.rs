@@ -31,6 +31,9 @@ pub struct LiquidationPriceCache {
     time_weighted: [Option<OraclePriceWithConfidence>; MAX_LENDING_ACCOUNT_BALANCES],
     /// Raw balance slots with positive effective maintenance collateral weight at start.
     receivership_collateral: u16,
+    /// Equity at the `real_time` prices, summed by the Equity pass at start.
+    asset_value_equity_rt: I80F48,
+    liability_value_equity_rt: I80F48,
 }
 
 impl LiquidationPriceCache {
@@ -40,6 +43,15 @@ impl LiquidationPriceCache {
 
     pub fn is_receivership_collateral(&self, balance_index: usize) -> bool {
         self.receivership_collateral & (1u16 << balance_index) != 0
+    }
+
+    pub fn record_equity_rt(&mut self, asset_value: I80F48, liability_value: I80F48) {
+        self.asset_value_equity_rt = asset_value;
+        self.liability_value_equity_rt = liability_value;
+    }
+
+    pub fn get_equity_rt(&self) -> (I80F48, I80F48) {
+        (self.asset_value_equity_rt, self.liability_value_equity_rt)
     }
 
     pub fn record(

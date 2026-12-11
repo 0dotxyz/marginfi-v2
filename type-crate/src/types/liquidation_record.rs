@@ -99,8 +99,11 @@ pub struct LiquidationCache {
     /// * Uses EMA price
     /// * In dollars
     pub liability_value_equity: WrappedI80F48,
-    pub _placeholder: u64,
-    _reserved0: [u8; 32],
+    /// As `asset_value_equity`, but at the SPOT price
+    pub asset_value_equity_rt: WrappedI80F48,
+    /// As `liability_value_equity`, but at the SPOT price
+    pub liability_value_equity_rt: WrappedI80F48,
+    _reserved0: [u8; 8],
 }
 
 impl LiquidationRecord {
