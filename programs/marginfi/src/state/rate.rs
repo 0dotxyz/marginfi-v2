@@ -34,7 +34,7 @@ use fixed::types::I80F48;
 use juplend_mocks::state::{
     LendingRewardsRateModel, RateModel, TokenReserve, EXCHANGE_PRICES_PRECISION,
 };
-use kamino_mocks::state::{MinimalLendingMarket, KLEND_SLOTS_PER_SECOND};
+use kamino_mocks::state::{MinimalLendingMarket, MinimalReserve, KLEND_SLOTS_PER_SECOND};
 use marginfi_type_crate::constants::{
     ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
     ASSET_TAG_SOLEND, ASSET_TAG_STAKED, JUPLEND_EMERGENCY,
@@ -227,9 +227,31 @@ pub fn venue_remaining_capacity<'info>(
             check!(!r.is_stale()?, MarginfiError::SolendReserveStale);
             Ok(Some(r.remaining_deposit_capacity()?))
         }
-        // No supply cap. JupLend refuses deposits while locked or paused, which this flag caches.
-        ASSET_TAG_JUPLEND => Ok(bank.get_flag(JUPLEND_EMERGENCY).then_some(0)),
+        // JupLend has no supply cap
+        ASSET_TAG_JUPLEND => Ok(None),
         _ => err!(MarginfiError::InvalidOracleSetup),
+    }
+}
+
+/// Whether the venue behind `bank` is in an emergency, where it takes no deposits or withdrawals.
+/// A Kamino market in emergency mode also rejects `refresh_reserve`. JupLend reads its cached flag.
+pub fn venue_in_emergency<'info>(
+    bank: &Bank,
+    oracle_ais: &'info [AccountInfo<'info>],
+    rewards: RewardsAccounts<'info>,
+) -> MarginfiResult<bool> {
+    match bank.config.asset_tag {
+        ASSET_TAG_KAMINO => {
+            let venue =
+                venue_ai(bank, oracle_ais).ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+            let loader = load_kamino_reserve(&bank.config, venue)?;
+            let reserve = loader.load()?;
+            let market = load_kamino_lending_market(&reserve, rewards)?;
+            let emergency = reserve.is_emergency_mode() || market.load()?.is_emergency_mode();
+            Ok(emergency)
+        }
+        ASSET_TAG_JUPLEND => Ok(bank.get_flag(JUPLEND_EMERGENCY)),
+        _ => Ok(false),
     }
 }
 
@@ -251,8 +273,8 @@ pub fn deposit_capacity_of<'info>(
     {
         return Ok(I80F48::ZERO);
     }
-    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
-    // converts through the venue multiplier; the venue's is already in native units of the mint.
+    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so
+    // it converts through the venue multiplier; the venue's is already in native units of the mint.
     let own = match bank.get_remaining_deposit_capacity()? {
         u64::MAX => I80F48::MAX,
         native => calc_value(
@@ -314,6 +336,23 @@ fn measured_slots_per_second(clock: &Clock) -> I80F48 {
     .unwrap_or(nominal)
 }
 
+/// The reserve's `LendingMarket` from `rewards`, bound to the key the reserve stores.
+fn load_kamino_lending_market<'info>(
+    reserve: &MinimalReserve,
+    rewards: RewardsAccounts<'info>,
+) -> MarginfiResult<AccountLoader<'info, MinimalLendingMarket>> {
+    let market_ai = rewards
+        .lending_market
+        .ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    require_keys_eq!(
+        *market_ai.key,
+        reserve.lending_market,
+        MarginfiError::InvalidBankAccount
+    );
+    AccountLoader::<MinimalLendingMarket>::try_from(market_ai)
+        .map_err(|_| error!(MarginfiError::InvalidBankAccount))
+}
+
 // The venue account is supplied by a permissionless keeper, so it must be tied to the bank: these
 // loaders `require_keys_eq!(venue.key, bank_config.oracle_keys[1])` (and check owner+discriminator),
 // exactly as the pricing path does. Without this a keeper could pass a fabricated-rate account.
@@ -335,16 +374,7 @@ fn kamino_supply_apr<'info>(
 
     // Reward emissions land in the reserve's available liquidity, raising the cToken exchange rate,
     // so they add to the interest rate on the same base.
-    let market_ai = rewards
-        .lending_market
-        .ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
-    require_keys_eq!(
-        *market_ai.key,
-        r.lending_market,
-        MarginfiError::InvalidBankAccount
-    );
-    let market = AccountLoader::<MinimalLendingMarket>::try_from(market_ai)
-        .map_err(|_| error!(MarginfiError::InvalidBankAccount))?;
+    let market = load_kamino_lending_market(&r, rewards)?;
     let max_apr_bps = market.load()?.reserve_rewards_max_apr_bps;
     let rewards_apr = r
         .rewards_apr_at(max_apr_bps, extra, slots_per_second)

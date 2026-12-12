@@ -19,6 +19,7 @@ use marginfi_type_crate::{
     pdas::{derive_juplend_liquidity, derive_juplend_rate_model, derive_juplend_token_reserve},
     types::{OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48},
 };
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::sysvar;
 use solana_sdk::{
     account::{Account, AccountSharedData},
@@ -780,6 +781,9 @@ impl RebalanceFixture {
 /// The user's src-venue deposit (native units, 6-decimal USDC). The keeper redeposits this full amount
 /// into the dst venue; value is strictly conserved and the keeper is paid a separate SOL tip.
 pub const VENUE_DEPOSIT_NATIVE: u64 = 100_000_000; // 100 USDC
+/// The per-venue deposit (`VENUE_DEPOSIT_NATIVE`, 100 USDC of 6-decimal native) as USD value, at
+/// the $1 test oracle.
+pub const VENUE_DEPOSIT_VALUE: f64 = 100.0;
 /// 50% borrow utilization engineered onto the Drift dst spot market: enough to make its supply rate
 /// clearly beat the 0%-utilization source while staying positive after the dst deposit grows it.
 pub const DRIFT_DST_BORROW_NUM: u128 = 1;
@@ -1152,6 +1156,94 @@ impl MultiVenueFixture {
             lending.rewards_rate_model,
             lending.f_token_mint,
             derive_juplend_rate_model(&self.mint.key).0,
+        ]
+    }
+
+    /// The start/end blocks of the Drift and JupLend banks, in that order.
+    pub async fn drift_juplend_bank_metas(&self) -> Vec<RebalanceBankMeta> {
+        vec![
+            RebalanceBankMeta::new(self.drift_bank.key, self.drift_slice().await),
+            RebalanceBankMeta::with_reserve(
+                self.juplend_bank.key,
+                derive_juplend_token_reserve(&self.mint.key).0,
+                self.juplend_slice().await,
+            )
+            .with_rewards(self.juplend_rewards().await),
+        ]
+    }
+
+    /// The start blocks of the Kamino, Drift and JupLend banks, in that order.
+    pub async fn bank_metas(&self) -> Vec<RebalanceBankMeta> {
+        let kamino = RebalanceBankMeta::new(self.kamino_bank.key, self.kamino_slice().await)
+            .with_rewards(self.kamino_rewards().await);
+        let mut metas = vec![kamino];
+        metas.extend(self.drift_juplend_bank_metas().await);
+        metas
+    }
+
+    /// The keeper-signed sandwich moving the user's whole Drift deposit into JupLend: Drift crank,
+    /// start over `listed`, both legs, then end. The move indexes Drift as 0 and JupLend as 1.
+    pub async fn build_drift_to_juplend_sandwich(
+        &self,
+        listed: Vec<RebalanceBankMeta>,
+        order_pda: Pubkey,
+        record_pda: Pubkey,
+    ) -> Vec<Instruction> {
+        let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(2_000_000);
+        let drift_crank = self
+            .user
+            .make_drift_update_spot_market_cumulative_interest_ix(&self.drift_bank)
+            .await;
+        let start_ix = self
+            .user
+            .make_rebalance_start_ix(
+                listed,
+                vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
+                0,
+                order_pda,
+                record_pda,
+                self.keeper.pubkey(),
+                self.keeper.pubkey(),
+            )
+            .await;
+        let withdraw_ix = self
+            .user
+            .make_drift_withdraw_ix_with_authority(
+                self.keeper_token,
+                &self.drift_bank,
+                VENUE_DEPOSIT_NATIVE,
+                Some(true),
+                self.keeper.pubkey(),
+                None,
+            )
+            .await;
+        let deposit_ix = self
+            .user
+            .make_juplend_deposit_ix_with_authority(
+                self.keeper_token,
+                &self.juplend_bank,
+                // The venue withdraw rounds down, delivering one native unit less than requested.
+                VENUE_DEPOSIT_NATIVE - 1,
+                self.keeper.pubkey(),
+            )
+            .await;
+        let end_ix = self
+            .user
+            .make_rebalance_end_ix(
+                self.drift_juplend_bank_metas().await,
+                vec![self.drift_bank.key],
+                order_pda,
+                record_pda,
+                self.keeper.pubkey(),
+            )
+            .await;
+        vec![
+            cu_ix,
+            drift_crank,
+            start_ix,
+            withdraw_ix,
+            deposit_ix,
+            end_ix,
         ]
     }
 

@@ -268,10 +268,8 @@ pub struct TestFixture {
     pub pyusd_mint: MintFixture,
 }
 
-/// Enables the circuit breaker on `bank`, pulses once to seed its reference, then trips it into an
-/// active halt by pulsing a large oracle spike, driving the halt entirely through real instructions.
-/// Afterward `feed` is restored to `base_native` and every standard feed is refreshed to the
-/// post-trip clock, so callers can exercise a halted but otherwise healthy bank.
+/// Enables the circuit breaker on `bank` and trips it into an active halt with a large oracle
+/// spike. Afterward `feed` is back at `base_native` and every standard feed reads fresh.
 pub async fn enable_cb_and_trip_halt(
     test_f: &TestFixture,
     bank: &BankFixture,
@@ -365,35 +363,16 @@ impl KaminoBankSetup {
             .await
     }
 
-    /// Put the reserve into emergency mode, in the state a later `refresh_reserve` leaves it:
-    /// current slot, not stale, price status cleared.
     pub async fn set_reserve_emergency_mode(&self) {
-        let slot = self.test_f.get_clock().await.slot;
-        let reserve_key = self.bank_f.load().await.integration_acc_1;
-        let mut account = self.test_f.try_load(&reserve_key).await.unwrap().unwrap();
-        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
-        reserve.config.emergency_mode = 1;
-        reserve.slot = slot;
-        reserve.stale = 0;
-        reserve.price_status = 0;
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&reserve_key, &AccountSharedData::from(account));
+            .set_kamino_reserve_emergency_mode(&self.bank_f)
+            .await;
     }
 
-    /// Flip `LendingMarket.emergency_mode` on the market behind this bank, as Kamino's
-    /// `update_lending_market` would. Writes the one byte directly: the rest of the account is
-    /// real klend state the mock must keep.
     pub async fn set_market_emergency_mode(&self, on: bool) {
-        let market_key = self.load_reserve().await.lending_market;
-        let mut account = self.test_f.try_load(&market_key).await.unwrap().unwrap();
-        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
-        account.data[offset] = u8::from(on);
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&market_key, &AccountSharedData::from(account));
+            .set_kamino_market_emergency_mode(&self.bank_f, on)
+            .await;
     }
 
     /// Permissionlessly copy the market's emergency flag onto the bank.
@@ -2547,6 +2526,37 @@ impl TestFixture {
             .await,
             obligation_collateral: obligation.deposits[0].deposited_amount,
         }
+    }
+
+    /// Put the reserve behind `bank` into emergency mode, in the state a later `refresh_reserve`
+    /// leaves it: current slot, not stale, price status cleared.
+    pub async fn set_kamino_reserve_emergency_mode(&self, bank: &BankFixture) {
+        let slot = self.get_clock().await.slot;
+        let reserve_key = bank.load().await.integration_acc_1;
+        let mut account = self.try_load(&reserve_key).await.unwrap().unwrap();
+        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
+        reserve.config.emergency_mode = 1;
+        reserve.slot = slot;
+        reserve.stale = 0;
+        reserve.price_status = 0;
+        self.context
+            .borrow_mut()
+            .set_account(&reserve_key, &AccountSharedData::from(account));
+    }
+
+    /// Flip `LendingMarket.emergency_mode` on the market behind `bank`, as Kamino's
+    /// `update_lending_market` would. Writes the one byte: the rest is real klend state.
+    pub async fn set_kamino_market_emergency_mode(&self, bank: &BankFixture, on: bool) {
+        let reserve: MinimalReserve = self
+            .load_and_deserialize(&bank.load().await.integration_acc_1)
+            .await;
+        let market_key = reserve.lending_market;
+        let mut account = self.try_load(&market_key).await.unwrap().unwrap();
+        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
+        account.data[offset] = u8::from(on);
+        self.context
+            .borrow_mut()
+            .set_account(&market_key, &AccountSharedData::from(account));
     }
 
     pub async fn load_drift_state(

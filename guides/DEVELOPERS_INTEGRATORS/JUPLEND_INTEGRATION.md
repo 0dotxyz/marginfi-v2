@@ -98,7 +98,8 @@ Malformed or incorrectly owned canonical Fluid accounts set the flag rather than
 An emergency flag makes the bank's collateral worth zero for Initial health while preserving its
 oracle price, Maintenance value, and Equity value. It therefore prevents new debt backed by that
 collateral without making positions liquidatable solely because of the flag. It does not guarantee
-that JupLend withdrawals or liquidator redemptions will succeed during an emergency.
+that JupLend withdrawals or liquidator redemptions will succeed during an emergency. A rebalance
+order leaves a flagged bank out, so its moves run between the order's other banks.
 
 The flag reflects the **last successful propagation**, not live Fluid state. Before propagation,
 new borrowing may still use collateral after Fluid has halted it; after recovery the restriction

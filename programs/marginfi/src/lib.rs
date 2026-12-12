@@ -500,7 +500,8 @@ pub mod marginfi {
     /// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
     /// `(src_index, dst_index, amount)` over the banks passed in remaining_accounts; validates
     /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
-    /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden.
+    /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden. The indices skip a
+    /// bank whose venue is in an emergency.
     pub fn marginfi_account_start_rebalance<'info>(
         ctx: Context<'info, StartRebalance<'info>>,
         moves: Vec<RebalanceMove>,
