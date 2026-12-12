@@ -226,7 +226,6 @@ pub trait BankImpl {
     fn is_cb_halted(&self, now: i64) -> bool;
     fn cb_frozen_seconds(&self, from: i64, to: i64) -> u64;
     fn cb_price_gate(&self, oracle: OraclePriceWithConfidence) -> MarginfiResult<()>;
-    fn cb_effective_operational_state(&self) -> BankOperationalState;
     fn update_circuit_breaker(
         &mut self,
         now: i64,
@@ -835,36 +834,6 @@ impl BankImpl for Bank {
         let overlap_start = self.cb_halt_started_at.max(from);
         let overlap_end = self.cb_halt_ended_at.min(to);
         overlap_end.saturating_sub(overlap_start).max(0) as u64
-    }
-
-    /// The operational state whose deposit/repay/withdraw rules currently apply. For a
-    /// `CircuitBroken` bank this is the pre-break state (`cb_pre_break_state`) — so e.g. a bank
-    /// that was `ReduceOnly` before breaking does not silently re-enable deposits. For any
-    /// other bank it is just `operational_state`.
-    fn cb_effective_operational_state(&self) -> BankOperationalState {
-        if self.config.operational_state == BankOperationalState::CircuitBroken {
-            match self.cb_pre_break_state {
-                x if x == BankOperationalState::KilledByBankruptcy as u8 => {
-                    BankOperationalState::KilledByBankruptcy
-                }
-                x if x == BankOperationalState::Paused as u8 => BankOperationalState::Paused,
-                x if x == BankOperationalState::ReduceOnly as u8 => {
-                    BankOperationalState::ReduceOnly
-                }
-                x if x == BankOperationalState::ReduceOnlyWithBorrowingPower as u8 => {
-                    BankOperationalState::ReduceOnlyWithBorrowingPower
-                }
-                x if x == BankOperationalState::Operational as u8 => {
-                    BankOperationalState::Operational
-                }
-                x if x == BankOperationalState::Uninitialized as u8 => {
-                    BankOperationalState::Uninitialized
-                }
-                _ => BankOperationalState::Operational,
-            }
-        } else {
-            self.config.operational_state
-        }
     }
 
     /// Read-only guard that rejects the current instruction when the live oracle price deviates
@@ -2507,45 +2476,6 @@ mod cb_tests {
     }
 
     // ---- Pre-break state restore -------------------------------------------------------------
-
-    #[test]
-    fn cb_effective_operational_state_resolves_pre_break() {
-        // For a non-`CircuitBroken` bank the effective state is just `operational_state`.
-        let mut b = make_cb_bank();
-        b.config.operational_state = BankOperationalState::ReduceOnly;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-
-        // For a `CircuitBroken` bank it resolves to the stashed pre-break state.
-        b.config.operational_state = BankOperationalState::CircuitBroken;
-        b.cb_pre_break_state = BankOperationalState::ReduceOnly as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-        b.cb_pre_break_state = BankOperationalState::ReduceOnlyWithBorrowingPower as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnlyWithBorrowingPower
-        );
-        b.cb_pre_break_state = BankOperationalState::Operational as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Operational
-        );
-        b.cb_pre_break_state = BankOperationalState::Paused as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Paused
-        );
-        b.cb_pre_break_state = BankOperationalState::KilledByBankruptcy as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::KilledByBankruptcy
-        );
-    }
 
     #[test]
     fn reset_cb_runtime_state_restores_pre_break_state() {

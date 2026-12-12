@@ -301,6 +301,34 @@ impl Bank {
         }
     }
 
+    /// The operational state whose rules currently apply. A `CircuitBroken` bank follows the state
+    /// it held before the break (`cb_pre_break_state`); any other bank returns `operational_state`.
+    pub fn cb_effective_operational_state(&self) -> BankOperationalState {
+        if self.config.operational_state == BankOperationalState::CircuitBroken {
+            match self.cb_pre_break_state {
+                x if x == BankOperationalState::KilledByBankruptcy as u8 => {
+                    BankOperationalState::KilledByBankruptcy
+                }
+                x if x == BankOperationalState::Paused as u8 => BankOperationalState::Paused,
+                x if x == BankOperationalState::ReduceOnly as u8 => {
+                    BankOperationalState::ReduceOnly
+                }
+                x if x == BankOperationalState::ReduceOnlyWithBorrowingPower as u8 => {
+                    BankOperationalState::ReduceOnlyWithBorrowingPower
+                }
+                x if x == BankOperationalState::Operational as u8 => {
+                    BankOperationalState::Operational
+                }
+                x if x == BankOperationalState::Uninitialized as u8 => {
+                    BankOperationalState::Uninitialized
+                }
+                _ => BankOperationalState::Operational,
+            }
+        } else {
+            self.config.operational_state
+        }
+    }
+
     /// Taking the most favorable asset weight of:
     /// - the bank's configured weight,
     /// - cross-asset e-mode weight for its tag,
@@ -327,7 +355,7 @@ impl Bank {
             && self.flags & BANK_SAME_ASSET_EMODE_ELIGIBLE != 0
             && matches!(self.config.risk_tier, RiskTier::Collateral)
             && !matches!(
-                (self.config.operational_state, requirement_type),
+                (self.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
@@ -388,7 +416,7 @@ pub enum BankOperationalState {
     ReduceOnlyWithBorrowingPower,
     /// Non-expiring circuit-breaker end state, reached after repeated breaker escalation.
     /// Blocks borrows and risk-carrying withdraws and restricts liquidation to the risk admin;
-    /// deposit/repay/riskless-withdraw follow the pre-break state stashed in
+    /// deposit/repay/riskless-withdraw and the Initial asset weight follow the pre-break state in
     /// `Bank.cb_pre_break_state`. Set only by the breaker, never by an admin. Cleared only by
     /// `clear_circuit_breaker`, which restores the pre-break state.
     CircuitBroken,
@@ -681,6 +709,34 @@ impl BankVaultType {
             BankVaultType::Liquidity => LIQUIDITY_VAULT_AUTHORITY_SEED.as_bytes(),
             BankVaultType::Insurance => INSURANCE_VAULT_AUTHORITY_SEED.as_bytes(),
             BankVaultType::Fee => FEE_VAULT_AUTHORITY_SEED.as_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod operational_state_tests {
+    use super::*;
+
+    #[test]
+    fn cb_effective_operational_state_resolves_pre_break() {
+        let mut b = Bank::zeroed();
+        b.config.operational_state = BankOperationalState::ReduceOnly;
+        assert_eq!(
+            b.cb_effective_operational_state(),
+            BankOperationalState::ReduceOnly
+        );
+
+        b.config.operational_state = BankOperationalState::CircuitBroken;
+        for pre_break_state in [
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::Operational,
+            BankOperationalState::Paused,
+            BankOperationalState::KilledByBankruptcy,
+            BankOperationalState::Uninitialized,
+        ] {
+            b.cb_pre_break_state = pre_break_state as u8;
+            assert_eq!(b.cb_effective_operational_state(), pre_break_state);
         }
     }
 }

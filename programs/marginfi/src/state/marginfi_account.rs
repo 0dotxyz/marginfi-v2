@@ -543,7 +543,7 @@ fn calc_weighted_asset_value_cached_standalone(
     match bank.config.risk_tier {
         RiskTier::Collateral => {
             if matches!(
-                (bank.config.operational_state, requirement_type),
+                (bank.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
@@ -1980,7 +1980,7 @@ fn calc_weighted_asset_value_standalone(
             // for HEALTH. The premium scratch still counts this collateral, so its unbiased price
             // is derived even on this early exit.
             if matches!(
-                (bank.config.operational_state, requirement_type),
+                (bank.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
@@ -3428,6 +3428,79 @@ mod test {
         assert_eq!(asset_value, I80F48::ZERO);
         assert_eq!(price, I80F48::ZERO);
         assert_eq!(premium_price, I80F48::ZERO);
+    }
+
+    #[test]
+    fn circuit_broken_bank_assets_keep_their_pre_break_weight() {
+        let mint = Pubkey::new_unique();
+        let oracle = Pubkey::new_unique();
+        let mut reconciled = ReconciledEmodeConfig::default();
+        reconciled.same_asset.mint = mint;
+        reconciled.same_asset.oracle_key = oracle;
+        reconciled.same_asset.feed_family = Some(OracleFeedFamily::PythPush);
+        reconciled.same_asset.asset_weight = I80F48!(0.99);
+
+        for pre_break_state in [
+            BankOperationalState::Operational,
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::Paused,
+        ] {
+            let mut same_asset_bank = Bank::zeroed();
+            same_asset_bank.mint = mint;
+            same_asset_bank.config.risk_tier = RiskTier::Collateral;
+            same_asset_bank.config.oracle_setup = OracleSetup::PythPushOracle;
+            same_asset_bank.config.oracle_keys[0] = oracle;
+            same_asset_bank.update_flag(true, BANK_SAME_ASSET_EMODE_ELIGIBLE);
+            same_asset_bank.config.operational_state = pre_break_state;
+            let mut broken_same_asset_bank = same_asset_bank;
+            broken_same_asset_bank.config.operational_state = BankOperationalState::CircuitBroken;
+            broken_same_asset_bank.cb_pre_break_state = pre_break_state as u8;
+
+            let (mut bank, balance, feed) = banded_collateral(pre_break_state);
+            bank.cache.liquidation_price_twap = I80F48!(100).into();
+            bank.cache.liquidation_price_twap_confidence = I80F48!(1).into();
+            let mut broken_bank = bank;
+            broken_bank.config.operational_state = BankOperationalState::CircuitBroken;
+            broken_bank.cb_pre_break_state = pre_break_state as u8;
+            let live = |bank: &Bank, requirement| {
+                calc_weighted_asset_value_standalone(
+                    &balance,
+                    bank,
+                    &feed,
+                    requirement,
+                    &reconciled,
+                    &mut None,
+                    0,
+                    true,
+                )
+                .unwrap()
+            };
+            let cached = |bank: &Bank, requirement| {
+                calc_weighted_asset_value_cached_standalone(
+                    &balance,
+                    bank,
+                    requirement,
+                    &reconciled,
+                )
+                .unwrap()
+            };
+
+            for requirement_type in [RequirementType::Initial, RequirementType::Maintenance] {
+                assert_eq!(
+                    broken_same_asset_bank.get_asset_weight(requirement_type, &reconciled),
+                    same_asset_bank.get_asset_weight(requirement_type, &reconciled)
+                );
+                assert_eq!(
+                    live(&broken_bank, requirement_type),
+                    live(&bank, requirement_type)
+                );
+                assert_eq!(
+                    cached(&broken_bank, requirement_type),
+                    cached(&bank, requirement_type)
+                );
+            }
+        }
     }
 
     #[test]
