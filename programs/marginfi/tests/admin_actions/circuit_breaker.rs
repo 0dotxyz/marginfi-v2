@@ -1,10 +1,11 @@
 use fixed::types::I80F48;
+use fixed_macro::types::I80F48;
 use fixtures::bank::BankFixture;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::test::{PYTH_PYUSD_FEED, PYTH_SOL_FEED, PYTH_USDC_FEED};
-use fixtures::{assert_custom_error, prelude::*};
+use fixtures::{assert_custom_error, native, prelude::*};
 use marginfi::instructions::marginfi_group::StakedSettingsEditConfigFast;
-use marginfi::prelude::*;
+use marginfi::{prelude::*, state::bank::BankImpl};
 use marginfi_type_crate::constants::CIRCUIT_BREAKER_ENABLED;
 use marginfi_type_crate::types::{BankConfigOpt, BankOperationalState};
 use solana_program_test::*;
@@ -929,6 +930,115 @@ async fn cb_tier3_storm_forces_paused_bank_to_circuit_broken_and_restores_paused
     );
     assert_eq!(cleared.cb_tier, 0);
     assert_eq!(cleared.cb_tier3_consecutive_trips, 0);
+    Ok(())
+}
+
+/// An admin liquidator who seizes collateral from a `CircuitBroken` bank that was `ReduceOnly`
+/// before the break gains no Initial asset value from it.
+#[tokio::test]
+async fn cb_admin_liquidation_of_reduce_only_collateral_adds_no_initial_value() -> anyhow::Result<()>
+{
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    pyusd_bank
+        .update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(I80F48!(0.8).into()),
+                asset_weight_maint: Some(I80F48!(0.9).into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    let lp = test_f.create_marginfi_account().await;
+    let lp_sol_acc = test_f.sol_mint.create_token_account_and_mint_to(200).await;
+    lp.try_bank_deposit(lp_sol_acc.key, sol_bank, 100, None)
+        .await?;
+
+    let liquidatee = test_f.create_marginfi_account().await;
+    let liquidatee_usdc_acc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(2_000)
+        .await;
+    liquidatee
+        .try_bank_deposit(liquidatee_usdc_acc.key, usdc_bank, 1_000, None)
+        .await?;
+    let liquidatee_pyusd_acc = test_f
+        .pyusd_mint
+        .create_token_account_and_mint_to(500)
+        .await;
+    liquidatee
+        .try_bank_deposit(liquidatee_pyusd_acc.key, pyusd_bank, 100, None)
+        .await?;
+    let liquidatee_sol_acc = test_f.sol_mint.create_empty_token_account().await;
+    liquidatee
+        .try_bank_borrow(liquidatee_sol_acc.key, sol_bank, 50)
+        .await?;
+
+    let liquidator = test_f.create_marginfi_account().await;
+    let liquidator_usdc_acc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(2_000)
+        .await;
+    liquidator
+        .try_bank_deposit(liquidator_usdc_acc.key, usdc_bank, 1_000, None)
+        .await?;
+
+    enable_cb_and_trip_tier3_storm(
+        &test_f,
+        pyusd_bank,
+        PYTH_PYUSD_FEED,
+        1_000_000,
+        Some(BankOperationalState::ReduceOnly),
+    )
+    .await?;
+    let broken = pyusd_bank.load().await;
+    assert_eq!(
+        broken.config.operational_state,
+        BankOperationalState::CircuitBroken
+    );
+    assert_eq!(
+        broken.cb_pre_break_state,
+        BankOperationalState::ReduceOnly as u8
+    );
+
+    // The SOL debt makes the liquidatee unhealthy; the PyUSD feed returns to its base price.
+    let now = broken.cb_halt_ended_at + 1;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_PYUSD_FEED, 1_000_000, 0, now)
+        .await;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 30_000_000_000, 0, now)
+        .await;
+    test_f.set_pyth_oracle_timestamp(PYTH_USDC_FEED, now).await;
+    test_f.set_clock(2_000, now).await;
+
+    liquidator.try_lending_account_pulse_health().await?;
+    let initial_value_before = I80F48::from(liquidator.load().await.health_cache.asset_value);
+
+    liquidator
+        .try_liquidate(&liquidatee, pyusd_bank, 10, sol_bank)
+        .await?;
+
+    liquidator.try_lending_account_pulse_health().await?;
+    let liquidator_after = liquidator.load().await;
+    let seized_balance = liquidator_after
+        .lending_account
+        .get_balance(&pyusd_bank.key)
+        .unwrap();
+    let seized = pyusd_bank
+        .load()
+        .await
+        .get_asset_amount(seized_balance.asset_shares.into())?;
+    assert_eq!(seized, I80F48::from(native!(10, "PYUSD")));
+    assert_eq!(
+        I80F48::from(liquidator_after.health_cache.asset_value),
+        initial_value_before
+    );
     Ok(())
 }
 
