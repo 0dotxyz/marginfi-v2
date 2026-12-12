@@ -268,6 +268,48 @@ pub struct TestFixture {
     pub pyusd_mint: MintFixture,
 }
 
+/// Enables the circuit breaker on `bank` and trips it into an active halt with a large oracle
+/// spike. Afterward `feed` is back at `base_native` and every standard feed reads fresh.
+pub async fn enable_cb_and_trip_halt(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    feed: Pubkey,
+    base_native: i64,
+) -> anyhow::Result<()> {
+    let warm_time: i64 = 100;
+    let warm_slot: u64 = 1_000;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, warm_time)
+        .await;
+    test_f.set_clock(warm_slot, warm_time).await;
+    bank.update_config(standard_cb_config(), None).await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // A single +100% spike trips a halt on the first breaching pulse.
+    let trip_time = warm_time + 1;
+    test_f.set_clock(warm_slot + 10, trip_time).await;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native.saturating_mul(2), 0, trip_time)
+        .await;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // Restore the feed so callers don't trip the inline price gate, and refresh the standard
+    // feeds so post-trip borrows/withdraws see fresh oracles.
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, trip_time)
+        .await;
+    for refreshed in [PYTH_SOL_FEED, PYTH_USDC_FEED, PYTH_PYUSD_FEED] {
+        test_f.set_pyth_oracle_timestamp(refreshed, trip_time).await;
+    }
+    Ok(())
+}
+
 pub struct KaminoBankSetup {
     pub test_f: TestFixture,
     pub bank_f: BankFixture,
@@ -321,35 +363,16 @@ impl KaminoBankSetup {
             .await
     }
 
-    /// Put the reserve into emergency mode, in the state a later `refresh_reserve` leaves it:
-    /// current slot, not stale, price status cleared.
     pub async fn set_reserve_emergency_mode(&self) {
-        let slot = self.test_f.get_clock().await.slot;
-        let reserve_key = self.bank_f.load().await.integration_acc_1;
-        let mut account = self.test_f.try_load(&reserve_key).await.unwrap().unwrap();
-        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
-        reserve.config.emergency_mode = 1;
-        reserve.slot = slot;
-        reserve.stale = 0;
-        reserve.price_status = 0;
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&reserve_key, &AccountSharedData::from(account));
+            .set_kamino_reserve_emergency_mode(&self.bank_f)
+            .await;
     }
 
-    /// Flip `LendingMarket.emergency_mode` on the market behind this bank, as Kamino's
-    /// `update_lending_market` would. Writes the one byte directly: the rest of the account is
-    /// real klend state the mock must keep.
     pub async fn set_market_emergency_mode(&self, on: bool) {
-        let market_key = self.load_reserve().await.lending_market;
-        let mut account = self.test_f.try_load(&market_key).await.unwrap().unwrap();
-        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
-        account.data[offset] = u8::from(on);
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&market_key, &AccountSharedData::from(account));
+            .set_kamino_market_emergency_mode(&self.bank_f, on)
+            .await;
     }
 
     /// Permissionlessly copy the market's emergency flag onto the bank.
@@ -2503,6 +2526,37 @@ impl TestFixture {
             .await,
             obligation_collateral: obligation.deposits[0].deposited_amount,
         }
+    }
+
+    /// Put the reserve behind `bank` into emergency mode, in the state a later `refresh_reserve`
+    /// leaves it: current slot, not stale, price status cleared.
+    pub async fn set_kamino_reserve_emergency_mode(&self, bank: &BankFixture) {
+        let slot = self.get_clock().await.slot;
+        let reserve_key = bank.load().await.integration_acc_1;
+        let mut account = self.try_load(&reserve_key).await.unwrap().unwrap();
+        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
+        reserve.config.emergency_mode = 1;
+        reserve.slot = slot;
+        reserve.stale = 0;
+        reserve.price_status = 0;
+        self.context
+            .borrow_mut()
+            .set_account(&reserve_key, &AccountSharedData::from(account));
+    }
+
+    /// Flip `LendingMarket.emergency_mode` on the market behind `bank`, as Kamino's
+    /// `update_lending_market` would. Writes the one byte: the rest is real klend state.
+    pub async fn set_kamino_market_emergency_mode(&self, bank: &BankFixture, on: bool) {
+        let reserve: MinimalReserve = self
+            .load_and_deserialize(&bank.load().await.integration_acc_1)
+            .await;
+        let market_key = reserve.lending_market;
+        let mut account = self.try_load(&market_key).await.unwrap().unwrap();
+        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
+        account.data[offset] = u8::from(on);
+        self.context
+            .borrow_mut()
+            .set_account(&market_key, &AccountSharedData::from(account));
     }
 
     pub async fn load_drift_state(

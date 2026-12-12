@@ -15,7 +15,8 @@
 //! conserved per bank up to a small dust tolerance; every withdraw/deposit leg acts on the
 //! rebalanced account and one of the referenced banks; the non-referenced balance set is
 //! unchanged, neither altered nor added to; the account stays healthy at the maintenance
-//! requirement if it borrows; and a per-order cooldown.
+//! requirement if it borrows; and a per-order cooldown. A bank whose state refuses the deposit has
+//! no deposit capacity. A listed bank whose venue is in an emergency takes no part.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
@@ -53,13 +54,16 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
-            get_remaining_accounts_per_bank, run_cb_price_gate, LendingAccountImpl,
-            MarginfiAccountImpl,
+            deposit_is_halt_safe, get_remaining_accounts_per_bank, run_cb_price_gate,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::OraclePriceFeedAdapter,
-        rate::{self, rate_at, rate_of, NativeRateModel, RewardsAccounts},
+        rate::{
+            deposit_capacity_of, rate_at, rate_of, venue_in_emergency, NativeRateModel,
+            RewardsAccounts,
+        },
         rebalance::{RebalanceOrderImpl, RebalanceRecordImpl},
     },
     utils::is_integration_asset_tag,
@@ -129,32 +133,6 @@ fn yield_index_of(bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
     Ok(I80F48::from(bank.asset_share_value)
         .checked_mul(multiplier)
         .ok_or_else(math_error!())?)
-}
-
-/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
-/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
-fn deposit_capacity_of<'info>(
-    bank: &Bank,
-    multiplier: I80F48,
-    oracle_ais: &'info [AccountInfo<'info>],
-    clock: &Clock,
-) -> MarginfiResult<I80F48> {
-    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
-    // converts through the venue multiplier; the venue's is already in native units of the mint.
-    let own = match bank.get_remaining_deposit_capacity()? {
-        u64::MAX => I80F48::MAX,
-        native => underlying_of(I80F48::from_num(native), bank, multiplier)?,
-    };
-    let venue = match rate::venue_remaining_capacity(bank, oracle_ais, clock)? {
-        Some(u64::MAX) | None => I80F48::MAX,
-        Some(native) => calc_value(
-            I80F48::from_num(native),
-            I80F48::ONE,
-            bank.mint_decimals,
-            None,
-        )?,
-    };
-    Ok(own.min(venue))
 }
 
 /// A whole-token UI amount as raw native units of the mint, the form venue rate models take. Inverse
@@ -782,15 +760,34 @@ pub fn start_rebalance<'info>(
     // The parsed set is the order's whole allowlist, not only the banks the moves touch.
     let bank_count = order.allowed_bank_count as usize;
     check!(
-        (2..=MAX_REBALANCE_BANKS).contains(&bank_count)
-            && referenced_bank_count(&moves) <= bank_count,
+        (2..=MAX_REBALANCE_BANKS).contains(&bank_count),
         MarginfiError::RebalanceBankNotAllowed
     );
     let allowed = &order.allowed_banks[..bank_count];
     let min_imp = I80F48::from(order.min_improvement);
 
-    let (banks, tail) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
+    let (listed, tail) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
     check!(tail.is_empty(), MarginfiError::WrongNumberOfOracleAccounts);
+
+    // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
+    // membership here makes the parsed set the allowlist exactly.
+    let mut banks: Vec<ParsedBank> = Vec::with_capacity(listed.len());
+    for parsed in listed {
+        check!(
+            allowed.contains(&parsed.key),
+            MarginfiError::RebalanceBankNotAllowed
+        );
+        let in_emergency =
+            venue_in_emergency(&*parsed.loader.load()?, parsed.oracles, parsed.rewards)?;
+        if !in_emergency {
+            banks.push(parsed);
+        }
+    }
+    // The moves index the banks that take part.
+    check!(
+        referenced_bank_count(&moves) <= banks.len(),
+        MarginfiError::RebalanceBankNotAllowed
+    );
 
     // Freshen native banks before reading their rates (integration banks were refreshed by the
     // keeper's venue crank, enforced by the staleness check inside `rate_of`).
@@ -808,12 +805,6 @@ pub fn start_rebalance<'info>(
     // Native banks price from their own curve and totals, captured once here and reused below.
     let mut models: Vec<Option<NativeRateModel>> = Vec::with_capacity(banks.len());
     for parsed in banks.iter() {
-        // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
-        // membership here makes the parsed set the allowlist exactly.
-        check!(
-            allowed.contains(&parsed.key),
-            MarginfiError::RebalanceBankNotAllowed
-        );
         let bank = parsed.loader.load()?;
         check!(
             bank.mint == order.mint,
@@ -845,6 +836,7 @@ pub fn start_rebalance<'info>(
             &bank,
             multiplier,
             parsed.oracles,
+            deposit_is_halt_safe(&account, &parsed.key),
             &clock,
         )?);
         ref_banks.push(RebalanceRefBank {
@@ -1050,8 +1042,8 @@ pub struct StartRebalance<'info> {
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
-    // Referenced banks follow in remaining_accounts, one block each (deduped, indexed by the moves):
-    // [bank, (JupLend reserve), oracles]...
+    // The order's allowed banks follow in remaining_accounts, one block each (deduped). The moves
+    // index those that take part: [bank, (JupLend reserve), oracles]...
 }
 
 impl<'info> Hashable for StartRebalance<'info> {

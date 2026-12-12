@@ -1,11 +1,11 @@
 use fixed::types::I80F48;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::{
-    assert_custom_error,
+    assert_anchor_error, assert_custom_error, native,
     prelude::*,
     rebalance::{
         drive_utilization, rebalance_move, setup, setup_multi_venue_fixture, DEPOSIT_USDC,
-        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, VENUE_DEPOSIT_NATIVE,
+        DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, VENUE_DEPOSIT_NATIVE, VENUE_DEPOSIT_VALUE,
     },
 };
 use marginfi::prelude::MarginfiError;
@@ -13,9 +13,10 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
-        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        BankConfig, BankConfigOpt, BankOperationalState, WrappedI80F48, ACCOUNT_FROZEN,
+        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+        ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS,
+        MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -25,10 +26,6 @@ use solana_sdk::{
     transaction::Transaction,
 };
 use solana_system_interface::instruction as system_instruction;
-
-/// The per-venue deposit (`VENUE_DEPOSIT_NATIVE`, 100 USDC of 6-decimal native) as USD value, at the
-/// $1 test oracle.
-const VENUE_DEPOSIT_VALUE: f64 = 100.0;
 
 #[tokio::test]
 async fn rebalance_native_to_native_moves_the_deposit() -> anyhow::Result<()> {
@@ -1437,71 +1434,10 @@ async fn rebalance_drift_to_juplend_moves_the_deposit() -> anyhow::Result<()> {
 
     let (order_pda, record_pda) = f.place_order(src, dst, I80F48::from_num(0.0001)).await?;
 
-    let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(2_000_000);
-    let drift_crank = f
-        .user
-        .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
+    let sandwich = f
+        .build_drift_to_juplend_sandwich(f.drift_juplend_bank_metas().await, order_pda, record_pda)
         .await;
-    let juplend_reserve = derive_juplend_token_reserve(&f.mint.key).0;
-    let ref_banks = vec![
-        RebalanceBankMeta::new(src, f.drift_slice().await),
-        RebalanceBankMeta::with_reserve(dst, juplend_reserve, f.juplend_slice().await)
-            .with_rewards(f.juplend_rewards().await),
-    ];
-
-    let start_ix = f
-        .user
-        .make_rebalance_start_ix(
-            ref_banks.clone(),
-            vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
-            0,
-            order_pda,
-            record_pda,
-            f.keeper.pubkey(),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let withdraw_ix = f
-        .user
-        .make_drift_withdraw_ix_with_authority(
-            f.keeper_token,
-            &f.drift_bank,
-            VENUE_DEPOSIT_NATIVE,
-            Some(true),
-            f.keeper.pubkey(),
-            None,
-        )
-        .await;
-    let deposit_ix = f
-        .user
-        .make_juplend_deposit_ix_with_authority(
-            f.keeper_token,
-            &f.juplend_bank,
-            // The venue withdraw rounds down, delivering one native unit less than requested.
-            VENUE_DEPOSIT_NATIVE - 1,
-            f.keeper.pubkey(),
-        )
-        .await;
-    let end_ix = f
-        .user
-        .make_rebalance_end_ix(
-            ref_banks,
-            vec![src],
-            order_pda,
-            record_pda,
-            f.keeper.pubkey(),
-        )
-        .await;
-
-    f.process(&[
-        cu_ix,
-        drift_crank,
-        start_ix,
-        withdraw_ix,
-        deposit_ix,
-        end_ix,
-    ])
-    .await?;
+    f.process(&sandwich).await?;
 
     assert_eq!(f.asset_shares(src).await, I80F48::ZERO);
     // JupLend shares track native tokens 1:1.
@@ -1536,21 +1472,65 @@ async fn rebalance_prices_a_juplend_destination_on_its_curve() -> anyhow::Result
 
     let (order_pda, record_pda) = f.place_order(src, dst, I80F48::from_num(0.5)).await?;
 
+    let sandwich = f
+        .build_drift_to_juplend_sandwich(f.drift_juplend_bank_metas().await, order_pda, record_pda)
+        .await;
+    let res = f.process(&sandwich).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_allows_a_move_past_a_juplend_bank_in_emergency() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let src = f.kamino_bank.key;
+    let dst = f.drift_bank.key;
+    let juplend = f.juplend_bank.key;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_kamino_deposit(
+            &f.kamino_bank,
+            &f.user,
+            user_token.key,
+            VENUE_DEPOSIT_NATIVE,
+        )
+        .await?;
+
+    f.set_kamino_rate_zero().await;
+    // Seed depth so the arriving tokens do not collapse the destination's own utilization.
+    f.seed_drift_liquidity(VENUE_DEPOSIT_NATIVE * 100).await?;
+    f.set_drift_borrow_utilization(DRIFT_DST_BORROW_NUM, DRIFT_DST_BORROW_DEN)
+        .await;
+    // Deep and 90% utilized: the deposit lands at 89.9%, where the fixture's curve (10% at the 80%
+    // kink, 150% at 100%) pays 79.4%, a 71.4% supply rate.
+    f.stamp_juplend_reserve(
+        15_000,
+        9_000,
+        1_000 * VENUE_DEPOSIT_NATIVE,
+        900 * VENUE_DEPOSIT_NATIVE,
+    )
+    .await;
+
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![src, dst, juplend], I80F48::from_num(0.0001))
+        .await?;
+
     let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(2_000_000);
+    let refresh_reserve = f.user.make_kamino_refresh_reserve_ix(&f.kamino_bank).await;
+    let refresh_obligation = f
+        .user
+        .make_kamino_refresh_obligation_ix(&f.kamino_bank)
+        .await;
     let drift_crank = f
         .user
         .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
         .await;
-    let juplend_reserve = derive_juplend_token_reserve(&f.mint.key).0;
-    let ref_banks = vec![
-        RebalanceBankMeta::new(src, f.drift_slice().await),
-        RebalanceBankMeta::with_reserve(dst, juplend_reserve, f.juplend_slice().await)
-            .with_rewards(f.juplend_rewards().await),
-    ];
+    let listed_banks = f.bank_metas().await;
     let start_ix = f
         .user
         .make_rebalance_start_ix(
-            ref_banks.clone(),
+            listed_banks.clone(),
             vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
             0,
             order_pda,
@@ -1559,47 +1539,271 @@ async fn rebalance_prices_a_juplend_destination_on_its_curve() -> anyhow::Result
             f.keeper.pubkey(),
         )
         .await;
+
+    // While JupLend takes deposits it is the better bank, and passing over it is rejected.
+    let res = f
+        .process(&[
+            cu_ix.clone(),
+            refresh_reserve.clone(),
+            refresh_obligation.clone(),
+            drift_crank.clone(),
+            start_ix.clone(),
+        ])
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    f.set_juplend_emergency().await?;
+    let err = f
+        .test_f
+        .run_juplend_deposit(
+            &f.juplend_bank,
+            &f.user,
+            user_token.key,
+            VENUE_DEPOSIT_NATIVE,
+        )
+        .await
+        .unwrap_err();
+    // JupLend's `ProtocolLockdown` (6042), not one of ours.
+    assert_anchor_error!(err, 6042);
+
     let withdraw_ix = f
         .user
-        .make_drift_withdraw_ix_with_authority(
+        .make_kamino_withdraw_ix_with_authority(
             f.keeper_token,
-            &f.drift_bank,
+            &f.kamino_bank,
             VENUE_DEPOSIT_NATIVE,
             Some(true),
             f.keeper.pubkey(),
-            None,
         )
         .await;
     let deposit_ix = f
         .user
-        .make_juplend_deposit_ix_with_authority(
+        .make_drift_deposit_ix_with_authority(
             f.keeper_token,
-            &f.juplend_bank,
+            &f.drift_bank,
+            // The venue withdraw rounds down, delivering one native unit less than requested.
             VENUE_DEPOSIT_NATIVE - 1,
             f.keeper.pubkey(),
+            None,
         )
+        .await;
+    // The Kamino withdraw marks the reserve stale, so it is refreshed before end reads its rate.
+    let refresh_reserve_end = f.user.make_kamino_refresh_reserve_ix(&f.kamino_bank).await;
+    let refresh_obligation_end = f
+        .user
+        .make_kamino_refresh_obligation_ix(&f.kamino_bank)
         .await;
     let end_ix = f
         .user
         .make_rebalance_end_ix(
-            ref_banks,
+            // The JupLend bank takes no part, so the record holds the other two banks only.
+            listed_banks[..2].to_vec(),
             vec![src],
             order_pda,
             record_pda,
             f.keeper.pubkey(),
         )
         .await;
+    f.process(&[
+        cu_ix,
+        refresh_reserve,
+        refresh_obligation,
+        drift_crank,
+        start_ix,
+        withdraw_ix,
+        deposit_ix,
+        refresh_reserve_end,
+        refresh_obligation_end,
+        end_ix,
+    ])
+    .await?;
+
+    assert_eq!(f.asset_shares(src).await, I80F48::ZERO);
+    // The Drift mock bank scales shares 1000x (share value 0.001).
+    assert_eq!(
+        f.asset_shares(dst).await,
+        I80F48::from_num((VENUE_DEPOSIT_NATIVE - 1) * 1000)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_allows_a_move_past_a_kamino_bank_in_reserve_emergency() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let kamino = f.kamino_bank.key;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_kamino_deposit(
+            &f.kamino_bank,
+            &f.user,
+            user_token.key,
+            VENUE_DEPOSIT_NATIVE,
+        )
+        .await?;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+    let kamino_shares = f.asset_shares(kamino).await;
+
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
+        .await?;
+
+    f.test_f
+        .set_kamino_reserve_emergency_mode(&f.kamino_bank)
+        .await;
+    let err = f
+        .test_f
+        .run_kamino_withdraw(
+            &f.kamino_bank,
+            &f.user,
+            user_token.key,
+            VENUE_DEPOSIT_NATIVE,
+            Some(true),
+        )
+        .await
+        .unwrap_err();
+    // Kamino's `ReserveEmergencyMode` (6175), not one of ours.
+    assert_anchor_error!(err, 6175);
+
+    // The Kamino bank takes no part, so Drift to JupLend is move 0 to 1.
+    let sandwich = f
+        .build_drift_to_juplend_sandwich(f.bank_metas().await, order_pda, record_pda)
+        .await;
+    f.process(&sandwich).await?;
+
+    assert_eq!(f.asset_shares(kamino).await, kamino_shares);
+    assert_eq!(f.asset_shares(src).await, I80F48::ZERO);
+    // JupLend shares track native tokens 1:1.
+    assert_eq!(
+        f.asset_shares(dst).await,
+        I80F48::from_num(VENUE_DEPOSIT_NATIVE - 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_allows_a_move_past_a_kamino_bank_in_market_emergency() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let kamino = f.kamino_bank.key;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
+        .await?;
+
+    let refresh_reserve = f.user.make_kamino_refresh_reserve_ix(&f.kamino_bank).await;
+    let drift_crank = f
+        .user
+        .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
+        .await;
+    let listed_banks = f.bank_metas().await;
+
+    // Over all three banks, Drift to JupLend is move 1 to 2.
+    let start_ix = f
+        .user
+        .make_rebalance_start_ix(
+            listed_banks.clone(),
+            vec![rebalance_move(1, 2, VENUE_DEPOSIT_VALUE)],
+            0,
+            order_pda,
+            record_pda,
+            f.keeper.pubkey(),
+            f.keeper.pubkey(),
+        )
+        .await;
+    // While Kamino takes deposits it is the better bank, and passing over it is rejected.
     let res = f
         .process(&[
-            cu_ix,
-            drift_crank,
-            start_ix,
-            withdraw_ix,
-            deposit_ix,
-            end_ix,
+            refresh_reserve.clone(),
+            drift_crank.clone(),
+            start_ix.clone(),
         ])
         .await;
-    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotImproving);
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    f.test_f
+        .set_kamino_market_emergency_mode(&f.kamino_bank, true)
+        .await;
+    let err = f.process(&[refresh_reserve]).await.unwrap_err();
+    // Kamino's `GlobalEmergencyMode` (6042), not one of ours.
+    assert_anchor_error!(err, 6042);
+    // A slot later the reserve reads stale, and Kamino refuses to refresh it.
+    let clock = f.test_f.get_clock().await;
+    f.test_f
+        .set_clock(clock.slot + 1, clock.unix_timestamp)
+        .await;
+
+    // The Kamino bank takes no part, so the moves index the other two banks only.
+    let res = f.process(&[drift_crank, start_ix]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceBankNotAllowed);
+
+    let sandwich = f
+        .build_drift_to_juplend_sandwich(listed_banks, order_pda, record_pda)
+        .await;
+    f.process(&sandwich).await?;
+
+    assert_eq!(f.asset_shares(src).await, I80F48::ZERO);
+    // JupLend shares track native tokens 1:1.
+    assert_eq!(
+        f.asset_shares(dst).await,
+        I80F48::from_num(VENUE_DEPOSIT_NATIVE - 1)
+    );
+    Ok(())
+}
+
+/// The keeper lists the Kamino bank in place of an allowlisted bank, which would hide the
+/// allowlisted bank from the best-venue check.
+#[tokio::test]
+async fn rebalance_rejects_a_kamino_bank_in_market_emergency_outside_the_allowlist(
+) -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+    let (omitted, _, _) = f.test_f.add_drift_bank_for_mint(&f.mint, 1, 778).await;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![src, dst, omitted.key], I80F48::from_num(0.0001))
+        .await?;
+    f.test_f
+        .set_kamino_market_emergency_mode(&f.kamino_bank, true)
+        .await;
+
+    let drift_crank = f
+        .user
+        .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
+        .await;
+    let start_ix = f
+        .user
+        .make_rebalance_start_ix(
+            f.bank_metas().await,
+            vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
+            0,
+            order_pda,
+            record_pda,
+            f.keeper.pubkey(),
+            f.keeper.pubkey(),
+        )
+        .await;
+    let res = f.process(&[drift_crank, start_ix]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceBankNotAllowed);
     Ok(())
 }
 
@@ -1626,12 +1830,7 @@ async fn rebalance_dust_tolerance_scales_with_venue_multiplier() -> anyhow::Resu
         .user
         .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
         .await;
-    let juplend_reserve = derive_juplend_token_reserve(&f.mint.key).0;
-    let ref_banks = vec![
-        RebalanceBankMeta::new(src, f.drift_slice().await),
-        RebalanceBankMeta::with_reserve(dst, juplend_reserve, f.juplend_slice().await)
-            .with_rewards(f.juplend_rewards().await),
-    ];
+    let ref_banks = f.drift_juplend_bank_metas().await;
 
     let start_ix = f
         .user
@@ -1800,10 +1999,7 @@ async fn rebalance_rejects_omitting_an_allowlisted_bank() -> anyhow::Result<()> 
 #[tokio::test]
 async fn rebalance_rejects_a_move_to_less_than_the_best_venue() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    // Give the second destination more depth at a lower utilization (600 borrowed of 2000), so the
-    // first still pays more after either deposit.
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
 
     let ref_banks = vec![
         f.bank_meta(f.src_bank_f.key),
@@ -2587,10 +2783,7 @@ async fn rebalance_rejects_clearing_the_tag_of_an_untouched_referenced_bank() ->
 #[tokio::test]
 async fn rebalance_rejects_passing_over_a_higher_rate_bank() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    // Give the second destination more depth at a lower utilization (600 borrowed of 2000), so the
-    // first still pays more after either deposit.
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
 
     let ref_banks = vec![
         f.bank_meta(f.src_bank_f.key),
@@ -2675,49 +2868,8 @@ async fn rebalance_tagged_move_ignores_a_partly_full_better_bank() -> anyhow::Re
     let tag = f.user.load_order(order_pda).await.tags[0];
     let old_src = f.asset_shares(f.src_bank_f.key).await;
 
-    let ref_banks = vec![
-        f.bank_meta(f.src_bank_f.key),
-        f.bank_meta(f.dst_bank_f.key),
-        f.bank_meta(dst2.key),
-    ];
-    let start_ix = f
-        .user
-        .make_rebalance_start_ix(
-            ref_banks.clone(),
-            vec![rebalance_move(0, 2, DEPOSIT_USDC)],
-            0,
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let withdraw_ix = f
-        .user
-        .make_withdraw_ix_with_authority(
-            f.keeper_usdc,
-            &f.src_bank_f,
-            DEPOSIT_USDC,
-            Some(true),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let deposit_ix = f
-        .user
-        .make_deposit_ix_with_authority(f.keeper_usdc, &dst2, DEPOSIT_USDC, None, f.keeper.pubkey())
-        .await;
-    let end_ix = f
-        .user
-        .make_rebalance_end_ix(
-            ref_banks,
-            vec![f.src_bank_f.key, f.dst_bank_f.key],
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-        )
-        .await;
-    f.process(&[start_ix, withdraw_ix, deposit_ix, end_ix])
-        .await?;
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
 
     assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
     assert_eq!(f.asset_shares(dst2.key).await, old_src);
@@ -2729,57 +2881,15 @@ async fn rebalance_tagged_move_ignores_a_partly_full_better_bank() -> anyhow::Re
 #[tokio::test]
 async fn rebalance_tagged_move_ignores_a_held_better_bank() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
     f.deposit_usdc(&f.dst_bank_f, 100.0).await?;
     let order_pda = f.place_stop_loss_on(&f.src_bank_f).await?;
     let tag = f.user.load_order(order_pda).await.tags[0];
     let old_src = f.asset_shares(f.src_bank_f.key).await;
     let old_dst = f.asset_shares(f.dst_bank_f.key).await;
 
-    let ref_banks = vec![
-        f.bank_meta(f.src_bank_f.key),
-        f.bank_meta(f.dst_bank_f.key),
-        f.bank_meta(dst2.key),
-    ];
-    let start_ix = f
-        .user
-        .make_rebalance_start_ix(
-            ref_banks.clone(),
-            vec![rebalance_move(0, 2, DEPOSIT_USDC)],
-            0,
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let withdraw_ix = f
-        .user
-        .make_withdraw_ix_with_authority(
-            f.keeper_usdc,
-            &f.src_bank_f,
-            DEPOSIT_USDC,
-            Some(true),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let deposit_ix = f
-        .user
-        .make_deposit_ix_with_authority(f.keeper_usdc, &dst2, DEPOSIT_USDC, None, f.keeper.pubkey())
-        .await;
-    let end_ix = f
-        .user
-        .make_rebalance_end_ix(
-            ref_banks,
-            vec![f.src_bank_f.key],
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-        )
-        .await;
-    f.process(&[start_ix, withdraw_ix, deposit_ix, end_ix])
-        .await?;
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
 
     assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
     assert_eq!(f.asset_shares(dst2.key).await, old_src);
@@ -2793,8 +2903,7 @@ async fn rebalance_tagged_move_ignores_a_held_better_bank() -> anyhow::Result<()
 async fn rebalance_tagged_move_ignores_a_better_bank_already_getting_inflow() -> anyhow::Result<()>
 {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
     let src2 = f.add_second_src(1.0).await?;
     let payer = f.test_f.context.borrow().payer.pubkey();
     let update_ix = f
@@ -2888,55 +2997,13 @@ async fn rebalance_tagged_move_ignores_a_better_bank_already_getting_inflow() ->
 #[tokio::test]
 async fn rebalance_untagged_move_ignores_a_tagged_better_bank() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
     f.deposit_usdc(&f.dst_bank_f, 100.0).await?;
     f.place_stop_loss_on(&f.dst_bank_f).await?;
     let old_src = f.asset_shares(f.src_bank_f.key).await;
 
-    let ref_banks = vec![
-        f.bank_meta(f.src_bank_f.key),
-        f.bank_meta(f.dst_bank_f.key),
-        f.bank_meta(dst2.key),
-    ];
-    let start_ix = f
-        .user
-        .make_rebalance_start_ix(
-            ref_banks.clone(),
-            vec![rebalance_move(0, 2, DEPOSIT_USDC)],
-            0,
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let withdraw_ix = f
-        .user
-        .make_withdraw_ix_with_authority(
-            f.keeper_usdc,
-            &f.src_bank_f,
-            DEPOSIT_USDC,
-            Some(true),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let deposit_ix = f
-        .user
-        .make_deposit_ix_with_authority(f.keeper_usdc, &dst2, DEPOSIT_USDC, None, f.keeper.pubkey())
-        .await;
-    let end_ix = f
-        .user
-        .make_rebalance_end_ix(
-            ref_banks,
-            vec![f.src_bank_f.key],
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-        )
-        .await;
-    f.process(&[start_ix, withdraw_ix, deposit_ix, end_ix])
-        .await?;
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
 
     assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
     assert_eq!(f.asset_shares(dst2.key).await, old_src);
@@ -2948,10 +3015,9 @@ async fn rebalance_untagged_move_ignores_a_tagged_better_bank() -> anyhow::Resul
 async fn rebalance_untagged_move_ignores_a_better_bank_getting_tagged_inflow() -> anyhow::Result<()>
 {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
+    let dst2 = f.add_lower_rate_dst().await?;
     // The tagged pile's destination still out-earns dst2 with the pile in it (1400/3000 vs 600/2000).
     drive_utilization(&f.test_f, &f.dst_bank_f, 900.0, 200.0).await?;
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
     let src2 = f.add_second_src(1.0).await?;
     let payer = f.test_f.context.borrow().payer.pubkey();
     let update_ix = f
@@ -3143,10 +3209,7 @@ async fn rebalance_judges_a_repeated_destination_against_its_untouched_twin() ->
 #[tokio::test]
 async fn rebalance_allows_overflow_past_a_full_higher_rate_bank() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
-    let dst2 = f.add_second_dst().await?;
-    // Give the second destination more depth at a lower utilization (600 borrowed of 2000), so the
-    // first still pays more after either deposit.
-    drive_utilization(&f.test_f, &dst2, 100.0, 200.0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
     // Cap the dominant destination under its current assets, leaving it zero headroom.
     f.dst_bank_f
         .update_config(
@@ -3159,51 +3222,8 @@ async fn rebalance_allows_overflow_past_a_full_higher_rate_bank() -> anyhow::Res
         .await?;
 
     let old_src = f.asset_shares(f.src_bank_f.key).await;
-    let ref_banks = vec![
-        f.bank_meta(f.src_bank_f.key),
-        f.bank_meta(f.dst_bank_f.key),
-        f.bank_meta(dst2.key),
-    ];
-    let start_ix = f
-        .user
-        .make_rebalance_start_ix(
-            ref_banks.clone(),
-            vec![rebalance_move(0, 2, DEPOSIT_USDC)],
-            0,
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let withdraw_ix = f
-        .user
-        .make_withdraw_ix_with_authority(
-            f.keeper_usdc,
-            &f.src_bank_f,
-            DEPOSIT_USDC,
-            Some(true),
-            f.keeper.pubkey(),
-        )
-        .await;
-    let deposit_ix = f
-        .user
-        .make_deposit_ix_with_authority(f.keeper_usdc, &dst2, DEPOSIT_USDC, None, f.keeper.pubkey())
-        .await;
-    // Only the overflow bank is active afterwards: the source is drained and the capped bank was
-    // never funded, so both drop from the health observation set.
-    let end_ix = f
-        .user
-        .make_rebalance_end_ix(
-            ref_banks,
-            vec![f.src_bank_f.key, f.dst_bank_f.key],
-            f.order_pda,
-            f.record_pda,
-            f.keeper.pubkey(),
-        )
-        .await;
-    f.process(&[start_ix, withdraw_ix, deposit_ix, end_ix])
-        .await?;
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
 
     assert_eq!(
         f.asset_shares(f.src_bank_f.key).await,
@@ -3214,6 +3234,76 @@ async fn rebalance_allows_overflow_past_a_full_higher_rate_bank() -> anyhow::Res
         f.asset_shares(dst2.key).await,
         old_src,
         "the whole position landed in the overflow bank"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_allows_a_move_past_a_reduce_only_higher_rate_bank() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
+    f.dst_bank_f
+        .update_config(
+            BankConfigOpt {
+                operational_state: Some(BankOperationalState::ReduceOnly),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    let old_src = f.asset_shares(f.src_bank_f.key).await;
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
+
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(f.asset_shares(dst2.key).await, old_src);
+    Ok(())
+}
+
+/// The account holds nothing in the halted bank, so that bank refuses its deposit.
+#[tokio::test]
+async fn rebalance_allows_a_move_past_a_halted_higher_rate_bank() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
+    enable_cb_and_trip_halt(&f.test_f, &f.dst_bank_f, PYTH_USDC_FEED, 1_000_000).await?;
+
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    f.process(&ixs).await?;
+
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    // The clock moved while tripping the halt, so the destination's shares are worth more than 1.
+    assert_eq!(
+        f.asset_shares(dst2.key).await,
+        I80F48::from_num(native!(DEPOSIT_USDC, "USDC", f64)) / f.share_value(&dst2).await
+    );
+    Ok(())
+}
+
+/// A halted bank still takes deposits from an account that already holds a balance in it.
+#[tokio::test]
+async fn rebalance_rejects_passing_over_a_halted_higher_rate_bank_the_account_holds(
+) -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let dst2 = f.add_lower_rate_dst().await?;
+    f.deposit_usdc(&f.dst_bank_f, 10.0).await?;
+    enable_cb_and_trip_halt(&f.test_f, &f.dst_bank_f, PYTH_USDC_FEED, 1_000_000).await?;
+
+    let ixs = f.build_sandwich_into(&dst2, &dst2).await;
+    let res = f.process(&ixs).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceNotBestVenue);
+
+    let old_dst = f.asset_shares(f.dst_bank_f.key).await;
+    let ixs = f.build_sandwich_into(&dst2, &f.dst_bank_f).await;
+    f.process(&ixs).await?;
+
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    // The clock moved while tripping the halt, so the destination's shares are worth more than 1.
+    assert_eq!(
+        f.asset_shares(f.dst_bank_f.key).await,
+        old_dst
+            + I80F48::from_num(native!(DEPOSIT_USDC, "USDC", f64))
+                / f.share_value(&f.dst_bank_f).await
     );
     Ok(())
 }
@@ -4896,6 +4986,125 @@ async fn rebalance_rejects_decoy_juplend_rate_model() -> anyhow::Result<()> {
         res.unwrap_err(),
         MarginfiError::JuplendLendingValidationFailed
     );
+    Ok(())
+}
+
+/// A Kamino bank's `LendingMarket` must be the one its reserve points at: a copy in emergency mode
+/// at another address, owned by the Kamino program, cannot take the bank out of the rebalance.
+#[tokio::test]
+async fn rebalance_rejects_decoy_kamino_lending_market() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let kamino = f.kamino_bank.key;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
+        .await?;
+
+    f.test_f
+        .set_kamino_market_emergency_mode(&f.kamino_bank, true)
+        .await;
+    let market = f
+        .test_f
+        .try_load(&f.kamino_rewards().await[0])
+        .await?
+        .unwrap();
+    f.test_f
+        .set_kamino_market_emergency_mode(&f.kamino_bank, false)
+        .await;
+    let decoy = Pubkey::new_unique();
+    f.test_f
+        .context
+        .borrow_mut()
+        .set_account(&decoy, &market.into());
+
+    let drift_crank = f
+        .user
+        .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
+        .await;
+    let mut listed_banks =
+        vec![RebalanceBankMeta::new(kamino, f.kamino_slice().await).with_rewards(vec![decoy])];
+    listed_banks.extend(f.drift_juplend_bank_metas().await);
+    let start_ix = f
+        .user
+        .make_rebalance_start_ix(
+            listed_banks,
+            vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
+            0,
+            order_pda,
+            record_pda,
+            f.keeper.pubkey(),
+            f.keeper.pubkey(),
+        )
+        .await;
+    let res = f.process(&[drift_crank, start_ix]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::InvalidBankAccount);
+    Ok(())
+}
+
+/// A Kamino bank's reserve must be the one the bank stores: a copy in emergency mode at another
+/// address, owned by the Kamino program, cannot take the bank out of the rebalance.
+#[tokio::test]
+async fn rebalance_rejects_decoy_kamino_reserve() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let kamino = f.kamino_bank.key;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
+        .await?;
+
+    let mut kamino_slice = f.kamino_slice().await;
+    let reserve_key = kamino_slice[1].pubkey;
+    let reserve = f.test_f.try_load(&reserve_key).await?.unwrap();
+    f.test_f
+        .set_kamino_reserve_emergency_mode(&f.kamino_bank)
+        .await;
+    let reserve_in_emergency = f.test_f.try_load(&reserve_key).await?.unwrap();
+    let decoy = Pubkey::new_unique();
+    f.test_f
+        .context
+        .borrow_mut()
+        .set_account(&reserve_key, &reserve.into());
+    f.test_f
+        .context
+        .borrow_mut()
+        .set_account(&decoy, &reserve_in_emergency.into());
+    kamino_slice[1].pubkey = decoy;
+
+    let drift_crank = f
+        .user
+        .make_drift_update_spot_market_cumulative_interest_ix(&f.drift_bank)
+        .await;
+    let mut listed_banks =
+        vec![RebalanceBankMeta::new(kamino, kamino_slice).with_rewards(f.kamino_rewards().await)];
+    listed_banks.extend(f.drift_juplend_bank_metas().await);
+    let start_ix = f
+        .user
+        .make_rebalance_start_ix(
+            listed_banks,
+            vec![rebalance_move(0, 1, VENUE_DEPOSIT_VALUE)],
+            0,
+            order_pda,
+            record_pda,
+            f.keeper.pubkey(),
+            f.keeper.pubkey(),
+        )
+        .await;
+    let res = f.process(&[drift_crank, start_ix]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::WrongNumberOfOracleAccounts);
     Ok(())
 }
 
