@@ -7,6 +7,7 @@ use fixtures::{
         drive_utilization, rebalance_move, setup, setup_multi_venue_fixture, DEPOSIT_USDC,
         DRIFT_DST_BORROW_DEN, DRIFT_DST_BORROW_NUM, VENUE_DEPOSIT_NATIVE,
     },
+    test::{PYTH_SOL_FEED, PYTH_USDC_FEED},
 };
 use marginfi::prelude::MarginfiError;
 use marginfi_type_crate::{
@@ -409,6 +410,89 @@ async fn rebalance_borrowing_account_passes_health() -> anyhow::Result<()> {
     let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
     let sol_bank = f.test_f.get_bank(&BankMint::Sol);
     f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+
+    let old_src = f.asset_shares(f.src_bank_f.key).await;
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&ixs).await?;
+
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+    Ok(())
+}
+
+/// `end_rebalance` checks health at spot prices. It fails for a borrowing account while its debt
+/// trades more than 5% below its EMA, and passes at exactly 5%.
+#[tokio::test]
+async fn rebalance_rejects_borrowing_account_with_liability_spot_below_ema() -> anyhow::Result<()> {
+    // SOL spot one native unit more than 5% below its $10 EMA, then exactly 5% below
+    for (sol_spot, passes) in [(9_499_999_999, false), (9_500_000_000, true)] {
+        let f = setup(I80F48::from_num(0.0001), 0).await?;
+        let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+        let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+        f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+        f.test_f
+            .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, sol_spot, 10_000_000_000, 0, 0)
+            .await;
+
+        let old_src = f.asset_shares(f.src_bank_f.key).await;
+        let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+        let res = f.process(&ixs).await;
+
+        if passes {
+            assert!(res.is_ok());
+            assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+            assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+        } else {
+            assert_custom_error!(
+                res.unwrap_err(),
+                MarginfiError::OracleMaxSpotEmaSpreadExceeded
+            );
+            assert_eq!(f.asset_shares(f.src_bank_f.key).await, old_src);
+        }
+    }
+    Ok(())
+}
+
+/// `end_rebalance` fails for a borrowing account while its collateral trades more than 5% above
+/// its EMA, and passes at exactly 5%.
+#[tokio::test]
+async fn rebalance_rejects_borrowing_account_with_asset_spot_above_ema() -> anyhow::Result<()> {
+    // USDC spot one native unit more than 5% above its $1 EMA, then exactly 5% above
+    for (usdc_spot, passes) in [(1_050_001, false), (1_050_000, true)] {
+        let f = setup(I80F48::from_num(0.0001), 0).await?;
+        let user_sol = f.test_f.sol_mint.create_empty_token_account().await;
+        let sol_bank = f.test_f.get_bank(&BankMint::Sol);
+        f.user.try_bank_borrow(user_sol.key, sol_bank, 10.0).await?;
+        f.test_f
+            .set_pyth_oracle_price_and_ema_native(PYTH_USDC_FEED, usdc_spot, 1_000_000, 0, 0)
+            .await;
+
+        let old_src = f.asset_shares(f.src_bank_f.key).await;
+        let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+        let res = f.process(&ixs).await;
+
+        if passes {
+            assert!(res.is_ok());
+            assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+            assert_eq!(f.asset_shares(f.dst_bank_f.key).await, old_src);
+        } else {
+            assert_custom_error!(
+                res.unwrap_err(),
+                MarginfiError::OracleMaxSpotEmaSpreadExceeded
+            );
+            assert_eq!(f.asset_shares(f.src_bank_f.key).await, old_src);
+        }
+    }
+    Ok(())
+}
+
+/// An account with no debt rebalances while its deposit trades 20% above its EMA.
+#[tokio::test]
+async fn rebalance_without_debt_passes_with_asset_spot_above_ema() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    f.test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_USDC_FEED, 1_200_000, 1_000_000, 0, 0)
+        .await;
 
     let old_src = f.asset_shares(f.src_bank_f.key).await;
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;

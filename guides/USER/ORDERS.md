@@ -16,6 +16,11 @@ if you have a \$200 SOL lend and \$100 USDC borrow, and you would like to close
 just half of your net LONG position with an order, you will have to create two accounts with \$100
 SOL and \$50 USDC each!
 
+An Order values both positions at the oracle's EMA price. On a Pyth feed, execution fails with
+`OracleMaxSpotEmaSpreadExceeded` while the lend-side spot price is more than 5% above its EMA, or
+the borrow-side spot price is more than 5% below its EMA. At those prices a Keeper would take more
+than the Order allows. The Order stays open and can execute once the prices are back within 5%.
+
 ### Example
 
 ```

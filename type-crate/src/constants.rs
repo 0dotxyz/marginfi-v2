@@ -65,6 +65,8 @@ pub const ORDER_TAG_PADDING: usize = 32;
 pub const CONF_INTERVAL_MULTIPLE: I80F48 = I80F48!(2.12);
 /// Maximum confidence interval allowed
 pub const MAX_CONF_INTERVAL: I80F48 = I80F48!(0.05);
+/// Largest gap allowed between a Pyth spot price and its EMA, in basis points of the EMA
+pub const MAX_SPOT_EMA_SPREAD_BPS: i128 = 500;
 
 pub const U32_MAX: I80F48 = I80F48!(4_294_967_295);
 pub const U32_MAX_DIV_10: I80F48 = I80F48!(429_496_730);

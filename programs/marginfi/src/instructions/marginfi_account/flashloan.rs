@@ -134,6 +134,7 @@ pub fn lending_account_end_flashloan<'info>(
         ctx.remaining_accounts,
         &mut None,
         &mut Some(&mut premium_scratch),
+        true,
     )?;
 
     // Enforce borrow's deferred gate: revert if new premium debt can't be priced here.

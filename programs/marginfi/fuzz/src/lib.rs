@@ -1298,6 +1298,7 @@ mod tests {
                 &mut None,
                 HealthPriceMode::Live { liq_cache: None },
                 &mut None,
+                false,
             )
             .unwrap();
         }
@@ -1369,6 +1370,7 @@ mod tests {
                 &mut None,
                 HealthPriceMode::Live { liq_cache: None },
                 &mut None,
+                false,
             )
             .unwrap();
         }

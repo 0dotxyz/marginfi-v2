@@ -10,6 +10,7 @@ use crate::state::lst_stake_price::{
     stake_pool_price_multiplier, staked_pool_net_asset_value, validate_exponent_vault_account,
     validate_marinade_state_account, validate_stake_pool_account,
 };
+use crate::utils::i80f48_to_f64;
 use crate::{check, check_eq, debug, math_error, prelude::*};
 use anchor_lang::prelude::*;
 use anchor_spl::token::{Mint, ID as SPL_TOKEN_PROGRAM_ID};
@@ -26,13 +27,14 @@ use marginfi_type_crate::constants::{
 use marginfi_type_crate::types::OnRampTransition;
 use marginfi_type_crate::{
     constants::{
-        CONF_INTERVAL_MULTIPLE, EXP_10_I80F48, MAX_CONF_INTERVAL, MAX_EXP_10_I80F48, U32_MAX,
+        CONF_INTERVAL_MULTIPLE, EXP_10_I80F48, MAX_CONF_INTERVAL, MAX_EXP_10_I80F48,
+        MAX_SPOT_EMA_SPREAD_BPS, U32_MAX,
     },
     pdas::SCOPE_PROGRAM_ID,
     types::{
         mul_div_i128, mul_div_i64, mul_div_u64, mul_i128_by_i80f48, mul_i64_by_i80f48,
-        mul_u64_by_i80f48, Bank, BankConfig, OraclePriceType, OraclePriceWithConfidence,
-        OracleSetup, PriceBias,
+        mul_u64_by_i80f48, BalanceSide, Bank, BankConfig, OraclePriceType,
+        OraclePriceWithConfidence, OracleSetup, PriceBias,
     },
 };
 use marinade_mocks::state::MinimalMarinadeState;
@@ -87,6 +89,14 @@ pub trait PriceAdapter {
     /// False if this collateral can no longer back new borrows, e.g. a Kamino reserve in
     /// emergency mode. Worth zero for Initial margin, unchanged for Maintenance.
     fn has_borrow_power(&self) -> bool;
+
+    /// Fails if `price_type`'s price is too far above the feed's other price for an asset, or too
+    /// far below it for a liability. Feeds with one price always pass.
+    fn check_spot_ema_spread(
+        &self,
+        price_type: OraclePriceType,
+        side: BalanceSide,
+    ) -> MarginfiResult;
 
     fn get_price_and_confidence_of_type(
         &self,
@@ -2219,6 +2229,14 @@ impl PriceAdapter for ScopePriceFeed {
         self.has_borrow_power
     }
 
+    fn check_spot_ema_spread(
+        &self,
+        _price_type: OraclePriceType,
+        _side: BalanceSide,
+    ) -> MarginfiResult {
+        Ok(())
+    }
+
     fn get_price_of_type(
         &self,
         _oracle_price_type: OraclePriceType,
@@ -2263,6 +2281,14 @@ pub struct FixedPriceFeed {
 impl PriceAdapter for FixedPriceFeed {
     fn has_borrow_power(&self) -> bool {
         self.has_borrow_power
+    }
+
+    fn check_spot_ema_spread(
+        &self,
+        _price_type: OraclePriceType,
+        _side: BalanceSide,
+    ) -> MarginfiResult {
+        Ok(())
     }
 
     fn get_price_of_type(
@@ -2351,6 +2377,14 @@ impl SwitchboardPullPriceFeed {
 impl PriceAdapter for SwitchboardPullPriceFeed {
     fn has_borrow_power(&self) -> bool {
         self.has_borrow_power
+    }
+
+    fn check_spot_ema_spread(
+        &self,
+        _price_type: OraclePriceType,
+        _side: BalanceSide,
+    ) -> MarginfiResult {
+        Ok(())
     }
 
     fn get_price_of_type(
@@ -2646,6 +2680,31 @@ impl PythPushOraclePriceFeed {
 impl PriceAdapter for PythPushOraclePriceFeed {
     fn has_borrow_power(&self) -> bool {
         self.has_borrow_power
+    }
+
+    fn check_spot_ema_spread(
+        &self,
+        price_type: OraclePriceType,
+        side: BalanceSide,
+    ) -> MarginfiResult {
+        let spot = self.price.price as i128;
+        let ema = self.ema_price.price as i128;
+        // How far `price_type`'s price is on the better side of the other price
+        let spread = match (price_type, side) {
+            (OraclePriceType::TimeWeighted, BalanceSide::Assets)
+            | (OraclePriceType::RealTime, BalanceSide::Liabilities) => ema - spot,
+            (OraclePriceType::RealTime, BalanceSide::Assets)
+            | (OraclePriceType::TimeWeighted, BalanceSide::Liabilities) => spot - ema,
+        };
+        // `spread / ema > MAX_SPOT_EMA_SPREAD_BPS / 10_000`. Multiplying both sides by `ema` and
+        // by 10,000 removes the divisions.
+        if spread * 10_000 > ema * MAX_SPOT_EMA_SPREAD_BPS {
+            let spot = i80f48_to_f64(self.get_unweighted_price()?);
+            let ema = i80f48_to_f64(self.get_ema_price()?);
+            msg!("oracle spot price: {:?}, ema price: {:?}", spot, ema);
+            return err!(MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+        }
+        Ok(())
     }
 
     fn get_price_of_type(
@@ -2944,6 +3003,110 @@ mod tests {
                 assert_eq!(feed.ema_price.price, 100);
             }
         }
+    }
+
+    fn test_pyth_push_feed(spot: i64, ema: i64) -> PythPushOraclePriceFeed {
+        let price = |price: i64| price_update::Price {
+            price,
+            conf: 0,
+            exponent: 0,
+            publish_time: 42,
+        };
+        PythPushOraclePriceFeed {
+            price: Box::new(price(spot)),
+            ema_price: Box::new(price(ema)),
+            has_borrow_power: true,
+        }
+    }
+
+    #[test]
+    fn pyth_spot_below_ema_past_max_spread_fails_ema_asset_and_spot_liability() {
+        // 5% of a 10_000 EMA is 500
+        assert!(test_pyth_push_feed(9_501, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+            .is_ok());
+        assert!(test_pyth_push_feed(9_500, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+            .is_ok());
+        assert_eq!(
+            test_pyth_push_feed(9_499, 10_000)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+        assert_eq!(
+            test_pyth_push_feed(i64::MIN, i64::MAX)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+        assert_eq!(
+            test_pyth_push_feed(-1, 0)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+
+        assert!(test_pyth_push_feed(i64::MAX, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
+            .is_ok());
+
+        assert!(test_pyth_push_feed(9_500, 10_000)
+            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Liabilities)
+            .is_ok());
+        assert_eq!(
+            test_pyth_push_feed(9_499, 10_000)
+                .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Liabilities)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+    }
+
+    #[test]
+    fn pyth_spot_above_ema_past_max_spread_fails_spot_asset_and_ema_liability() {
+        // 5% of a 10_000 EMA is 500
+        assert!(test_pyth_push_feed(10_499, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+            .is_ok());
+        assert!(test_pyth_push_feed(10_500, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+            .is_ok());
+        assert_eq!(
+            test_pyth_push_feed(10_501, 10_000)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+        assert_eq!(
+            test_pyth_push_feed(i64::MAX, i64::MIN)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+        assert_eq!(
+            test_pyth_push_feed(1, 0)
+                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+
+        assert!(test_pyth_push_feed(1, 10_000)
+            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
+            .is_ok());
+
+        assert!(test_pyth_push_feed(10_500, 10_000)
+            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
+            .is_ok());
+        assert_eq!(
+            test_pyth_push_feed(10_501, 10_000)
+                .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
+                .unwrap_err(),
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+        );
+
+        assert!(test_switchboard_pull_feed(1)
+            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
+            .is_ok());
     }
 
     #[test]
