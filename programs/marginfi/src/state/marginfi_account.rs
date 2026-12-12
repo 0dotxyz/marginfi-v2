@@ -1119,6 +1119,8 @@ fn update_reconciled_same_asset_config(
 /// - `health_cache`: Optional cache to populate with results
 /// - `premium_scratch`: Optional collector for premium snapshot recompute data (see
 ///   `update_premium_snapshots`)
+/// - `check_spread`: Fail an account with debt when the price this pass uses for a position is
+///   too far on the better side of its feed's other price
 ///
 /// ## Returns
 ///
@@ -1132,6 +1134,7 @@ pub fn get_health_components<'info>(
     health_cache: &mut Option<&mut HealthCache>,
     price_mode: HealthPriceMode<'_>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    check_spread: bool,
 ) -> MarginfiResult<(I80F48, I80F48)> {
     check!(
         !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN),
@@ -1174,6 +1177,12 @@ pub fn get_health_components<'info>(
     // With an empty premium matrix every computable rate is 0 regardless of weights, so the
     // per-leg premium handling (incl. the ReduceOnly-leg derivation) is skipped entirely.
     let price_for_premium = group.premium_settings.entry_count > 0;
+
+    let spread_price_type = if check_spread && lending_account.has_liabilities() {
+        Some(requirement_type.get_oracle_price_type())
+    } else {
+        None
+    };
 
     // =========================================================================
     // Phase 2: Calculate health with heap reuse per position
@@ -1301,6 +1310,7 @@ pub fn get_health_components<'info>(
                     &mut liq_cache,
                     position_index,
                     need_premium_price,
+                    spread_price_type,
                 )?;
             (
                 asset_val,
@@ -1467,14 +1477,22 @@ pub fn receivership_withdraw_allowed(
 /// Returns the total assets and liabilities restricted to the provided set of balance tags.
 /// Equivalent to computing the equity health of just the balances with matching tags.
 /// * If tags are empty or not found, returns (0, 0, 0, 0)
+/// * With `check_spread`, fails if a tagged balance's spot price is too far on the better side of
+///   its EMA
 pub fn get_tagged_account_health_components<'info>(
     marginfi_account: &MarginfiAccount,
     remaining_ais: &'info [AccountInfo<'info>],
     balance_tags: &[u16],
+    check_spread: bool,
 ) -> MarginfiResult<(I80F48, I80F48, usize, usize)> {
     if balance_tags.is_empty() {
         return Ok((I80F48::ZERO, I80F48::ZERO, 0, 0));
     }
+    let spread_price_type = if check_spread {
+        Some(OraclePriceType::RealTime)
+    } else {
+        None
+    };
 
     let lending_account = &marginfi_account.lending_account;
     let clock = Clock::get()?;
@@ -1549,6 +1567,7 @@ pub fn get_tagged_account_health_components<'info>(
                     &mut None,
                     position_index,
                     false,
+                    spread_price_type,
                 )?;
             let liab_premium_val = calc_premium_liab_value(
                 balance,
@@ -1633,6 +1652,7 @@ pub fn check_pre_liquidation_condition_and_get_account_health<'info>(
         health_cache,
         price_mode,
         &mut None,
+        false,
     )?;
 
     let account_health = assets.checked_sub(liabs).ok_or_else(math_error!())?;
@@ -1672,6 +1692,7 @@ pub fn check_account_bankrupt<'info>(
         health_cache,
         HealthPriceMode::Live { liq_cache: None },
         &mut None,
+        false,
     )?;
 
     let has_liabilities = equity_liabs > I80F48::ZERO;
@@ -1806,6 +1827,7 @@ fn check_account_health<'info>(
     reject_error: MarginfiError,
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    check_spread: bool,
 ) -> MarginfiResult {
     if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
         // Risk checks are skipped during flashloans
@@ -1820,6 +1842,7 @@ fn check_account_health<'info>(
         health_cache,
         HealthPriceMode::Live { liq_cache: None },
         premium_scratch,
+        check_spread,
     )?;
 
     let healthy = assets >= liabs;
@@ -1844,6 +1867,7 @@ pub fn check_account_init_health_and_clear_tag<'info>(
     remaining_ais: &'info [AccountInfo<'info>],
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    check_spread: bool,
 ) -> MarginfiResult {
     check_account_init_health(
         marginfi_account,
@@ -1851,6 +1875,7 @@ pub fn check_account_init_health_and_clear_tag<'info>(
         remaining_ais,
         health_cache,
         premium_scratch,
+        check_spread,
     )?;
     if marginfi_account.liquidation_tagged_at == 0
         || marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN)
@@ -1865,6 +1890,7 @@ pub fn check_account_init_health_and_clear_tag<'info>(
         &mut None,
         HealthPriceMode::Live { liq_cache: None },
         &mut None,
+        false,
     ) {
         if assets > liabs {
             marginfi_account.liquidation_tagged_at = 0;
@@ -1873,13 +1899,15 @@ pub fn check_account_init_health_and_clear_tag<'info>(
     Ok(())
 }
 
-/// Initial health check: errors if initial health is negative.
+/// Initial health check: errors if initial health is negative. With `check_spread`, an account
+/// with debt also errors when a priced position's spot price is too far from its EMA.
 pub fn check_account_init_health<'info>(
     marginfi_account: &MarginfiAccount,
     group: &MarginfiGroup,
     remaining_ais: &'info [AccountInfo<'info>],
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    check_spread: bool,
 ) -> MarginfiResult {
     check_account_health(
         marginfi_account,
@@ -1889,13 +1917,15 @@ pub fn check_account_init_health<'info>(
         MarginfiError::RiskEngineInitRejected,
         health_cache,
         premium_scratch,
+        check_spread,
     )
 }
 
 /// Maintenance health check: like [`check_account_init_health`] but against the MAINTENANCE
 /// requirement, so the account need only stay non-liquidatable. Used by actions that move existing
 /// positions without opening new risk (e.g. an auto-rebalance between same-mint venues), where the
-/// stricter initial requirement does not apply.
+/// stricter initial requirement does not apply. An account with debt also errors when a priced
+/// position's spot price is too far on the better side of its EMA.
 pub fn check_account_maint_health<'info>(
     marginfi_account: &MarginfiAccount,
     group: &MarginfiGroup,
@@ -1911,6 +1941,7 @@ pub fn check_account_maint_health<'info>(
         MarginfiError::WorseHealthPostExecution,
         health_cache,
         premium_scratch,
+        true,
     )
 }
 
@@ -1957,6 +1988,7 @@ pub fn check_post_liquidation_condition_and_get_account_health<'info>(
         &mut None,
         HealthPriceMode::Live { liq_cache: None },
         premium_scratch,
+        false,
     )?;
 
     let account_health = assets.checked_sub(liabs).ok_or_else(math_error!())?;
@@ -1996,6 +2028,7 @@ fn calc_weighted_value_for_balance(
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
     need_premium_price: bool,
+    spread_price_type: Option<OraclePriceType>,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, u32, I80F48)> {
     match balance.get_side() {
         Some(side) => match side {
@@ -2009,6 +2042,7 @@ fn calc_weighted_value_for_balance(
                     liq_cache,
                     position_index,
                     need_premium_price,
+                    spread_price_type,
                 )?;
                 Ok((value, I80F48::ZERO, price, err_code, premium_price))
             }
@@ -2020,6 +2054,7 @@ fn calc_weighted_value_for_balance(
                     requirement_type,
                     liq_cache,
                     position_index,
+                    spread_price_type,
                 )?;
                 Ok((I80F48::ZERO, value, price, 0, I80F48::ZERO))
             }
@@ -2041,6 +2076,7 @@ fn calc_weighted_asset_value_standalone(
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
     need_premium_price: bool,
+    spread_price_type: Option<OraclePriceType>,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, u32)> {
     match bank.config.risk_tier {
         RiskTier::Collateral => {
@@ -2117,6 +2153,10 @@ fn calc_weighted_asset_value_standalone(
                 return Ok((I80F48::ZERO, I80F48::ZERO, premium_price, 0));
             }
 
+            if let Some(price_type) = spread_price_type {
+                price_feed.check_spot_ema_spread(price_type, BalanceSide::Assets)?;
+            }
+
             // Determine asset weight (bank default, cross-asset e-mode, or same-asset e-mode)
             let mut asset_weight = bank.get_asset_weight(requirement_type, reconciled_emode_config);
 
@@ -2168,6 +2208,7 @@ fn calc_weighted_liab_value_standalone(
     requirement_type: RequirementType,
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
+    spread_price_type: Option<OraclePriceType>,
 ) -> MarginfiResult<(I80F48, I80F48)> {
     // Propagate the original oracle error (e.g., PythPushStalePrice, SwitchboardStalePrice)
     let price_feed = match price_adapter_result {
@@ -2186,6 +2227,10 @@ fn calc_weighted_liab_value_standalone(
             return Err(error!(MarginfiError::from(err_code)));
         }
     };
+
+    if let Some(price_type) = spread_price_type {
+        price_feed.check_spot_ema_spread(price_type, BalanceSide::Liabilities)?;
+    }
 
     let liability_weight = bank
         .config
@@ -3419,6 +3464,7 @@ mod test {
             &mut None,
             0,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(err_code, 0);
@@ -3437,6 +3483,7 @@ mod test {
             &mut None,
             0,
             true,
+            None,
         )
         .unwrap();
         assert_eq!((value, health_price), (I80F48::ZERO, I80F48::ZERO));

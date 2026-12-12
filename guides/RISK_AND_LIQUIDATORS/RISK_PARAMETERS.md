@@ -94,6 +94,35 @@ For health calculations, the protocol applies a price bias:
 
 This ensures health calculations are conservative even when oracle prices are uncertain.
 
+### Spot and EMA Spread
+
+Pyth feeds publish a spot price and an EMA, a slower average of the spot price. Initial Health
+uses the EMA and Maint Health uses the spot price. These actions fail with
+`OracleMaxSpotEmaSpreadExceeded` while the price they rely on is better for the account than the
+feed's other price by more than 5% of the EMA (`MAX_SPOT_EMA_SPREAD_BPS`):
+
+- **Borrow, withdraw and the end of a flashloan** check Initial Health at the EMA. They fail while
+  collateral spot is more than 5% below its EMA, or debt spot is more than 5% above its EMA.
+- **Rebalance** checks Maint Health at spot. It fails while collateral spot is more than 5% above
+  its EMA, or debt spot is more than 5% below its EMA.
+- **Order execution** limits what the keeper takes at EMA values. It fails while the order's
+  collateral spot is more than 5% above its EMA, or the order's debt spot is more than 5% below its
+  EMA. Balances outside the order are not checked.
+
+For example, take a bank whose EMA is $100. An account with debt that holds its collateral cannot
+borrow or withdraw while the spot price is under $95, and cannot be rebalanced while the spot
+price is over $105. Repaying and depositing still work. An account with no debt can still withdraw
+and be rebalanced. Collateral that Initial Health already counts as zero, such as collateral in a
+Paused or ReduceOnly bank, is not checked on a borrow or withdraw. Banks on other oracles have a
+single price and are not affected.
+
+Liquidation is not checked. Receivership liquidation does not run this check, and
+`lending_account_liquidate` skips it for the liquidator's account. A liquidator left with debt is
+still checked on a later borrow or withdraw.
+
+`lending_account_pulse_health` does not run this check either. A health cache can show positive
+Initial Health while a borrow or withdraw fails with `OracleMaxSpotEmaSpreadExceeded`.
+
 ## Risk Tiers
 
 | Tier | Value | Effect |
@@ -175,6 +204,7 @@ protocol enforces that the receiver does not extract more than the max fee as pr
 | `ZERO_AMOUNT_THRESHOLD` | 0.0001 | Amounts below this are treated as zero |
 | `CONF_INTERVAL_MULTIPLE` | 2.12 | Multiplier for oracle confidence intervals |
 | `MAX_CONF_INTERVAL` | 5% | Default maximum confidence interval |
+| `MAX_SPOT_EMA_SPREAD_BPS` | 500 (5%) | Largest gap between a Pyth spot price and its EMA that a borrow, withdraw, rebalance or order execution accepts |
 | `MAX_PYTH_ORACLE_AGE` | 60s | Maximum Pyth oracle age |
 | `ORACLE_MIN_AGE` | 10s | Minimum allowed `oracle_max_age` setting |
 

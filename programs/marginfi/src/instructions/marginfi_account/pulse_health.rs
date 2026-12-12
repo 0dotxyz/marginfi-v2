@@ -53,6 +53,7 @@ pub fn lending_account_pulse_health<'info>(
         ctx.remaining_accounts,
         &mut Some(&mut health_cache),
         &mut Some(&mut premium_scratch),
+        false,
     );
 
     // Claim at old rates + rewrite snapshots. Self-gated: a partial health pass (e.g. an oracle

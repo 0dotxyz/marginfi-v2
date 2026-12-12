@@ -207,6 +207,7 @@ pub fn end_receivership<'info>(
         &mut Some(&mut post_hc),
         HealthPriceMode::Cached,
         &mut Some(&mut premium_scratch),
+        false,
     )?;
 
     clear_liquidation_price_cache_locks(marginfi_account, remaining_ais)?;

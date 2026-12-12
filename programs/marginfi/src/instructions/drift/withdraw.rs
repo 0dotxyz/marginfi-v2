@@ -291,6 +291,7 @@ pub fn drift_withdraw<'info>(
                 ctx.remaining_accounts,
                 &mut Some(&mut health_cache),
                 &mut Some(&mut premium_scratch),
+                true,
             )?;
 
             health_cache.program_version = PROGRAM_VERSION;

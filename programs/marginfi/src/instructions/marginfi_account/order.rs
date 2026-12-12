@@ -284,6 +284,7 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
             &marginfi_account,
             ctx.remaining_accounts,
             &order.tags,
+            true,
         )?;
 
     check!(
@@ -375,6 +376,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
             &mut Some(&mut health_cache),
             HealthPriceMode::Live { liq_cache: None },
             &mut Some(&mut premium_scratch),
+            false,
         )?;
 
         let account_health = assets.checked_sub(liabs).ok_or_else(math_error!())?;
@@ -390,6 +392,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 &marginfi_account,
                 ctx.remaining_accounts,
                 &order.tags,
+                true,
             )?,
             is_healthy,
         )
