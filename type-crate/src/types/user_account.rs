@@ -293,6 +293,10 @@ pub const ORDER_BLOCKING_FLAGS: u64 = ACCOUNT_DISABLED
 
 pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
 
+/// The balance had positive effective maintenance weight at the start of the current receivership.
+/// This is a transaction-scoped snapshot, not a persistent statement about the bank's weight.
+const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
+
 assert_struct_size!(LendingAccount, 1728);
 assert_struct_align!(LendingAccount, 8);
 #[repr(C)]
@@ -381,14 +385,29 @@ pub struct Balance {
     /// Unix timestamp (u64) of the last premium accrual (claim) for this position. Set at
     /// balance creation and bumped on every `claim_premium`.
     pub last_update: u64,
+    /// Balance flags; bit 0 is transient receivership collateral eligibility.
+    pub flags: u8,
     /// The `OrderTagType` of the order holding `tag`. An interest or borrow order sets it, and it
     /// stays until the tag is cleared.
     pub tag_type: u8,
-    /// Reserved for future use
-    pub _padding: [u8; 7],
+    /// Reserved for future use.
+    pub _padding: [u8; 6],
 }
 
 impl Balance {
+    /// Only meaningful while the owning account is in the current receivership.
+    pub fn is_receivership_collateral(&self) -> bool {
+        self.flags & BALANCE_RECEIVERSHIP_COLLATERAL != 0
+    }
+
+    pub fn set_receivership_collateral(&mut self, eligible: bool) {
+        if eligible {
+            self.flags |= BALANCE_RECEIVERSHIP_COLLATERAL;
+        } else {
+            self.flags &= !BALANCE_RECEIVERSHIP_COLLATERAL;
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.active != 0
     }
@@ -443,8 +462,9 @@ impl Balance {
             liability_shares: WrappedI80F48::from(I80F48::ZERO),
             premium_outstanding: WrappedI80F48::from(I80F48::ZERO),
             last_update: 0,
+            flags: 0,
             tag_type: OrderTagType::default() as u8,
-            _padding: [0; 7],
+            _padding: [0; 6],
         }
     }
 }
