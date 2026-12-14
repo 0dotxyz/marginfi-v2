@@ -31,7 +31,9 @@ import {
   setFixedPrice,
 } from "../../utils/group-instructions";
 import {
+  BankConfigOptRaw,
   blankBankConfigOptRaw,
+  CIRCUIT_BREAKER_ENABLED,
   MAX_BALANCES,
   ORACLE_SETUP_JUPLEND_LST,
   ORACLE_SETUP_JUPLEND_MSOL,
@@ -50,6 +52,7 @@ import {
   endLiquidationIx,
   initLiquidationRecordIx,
   liquidateIx,
+  pulseBankPrice,
   repayIx,
   startLiquidationIx,
   withdrawIx,
@@ -100,6 +103,7 @@ import {
   JuplendPoolKeys,
 } from "../../utils/juplend/types";
 import { deriveJuplendGlobalKeys } from "../../utils/juplend/juplend-pdas";
+import { toI80Scaled } from "../../utils/bn-utils";
 import {
   deriveBankWithSeed,
   deriveBaseObligation,
@@ -659,6 +663,54 @@ SCENARIOS.forEach(({ venue, oracle, groupSeed }) => {
       );
     };
 
+    // Seed both references so the measured price gates execute their full comparison paths.
+    const enableBreaker = async (group: PublicKey[], venueBank?: VenueBank) => {
+      const config: BankConfigOptRaw = {
+        ...blankBankConfigOptRaw(),
+        circuitBreakerEnabled: true,
+        cbDeviationBpsTiers: [500, 1000, 2500],
+        cbTierDurationsSeconds: [600, 3600, 14400],
+        cbEscalationWindowMult: 2,
+        cbEmaAlphaBps: 1000,
+      };
+      const refresh = !venueBank
+        ? []
+        : venue === "kamino"
+        ? [
+            await simpleRefreshReserve(
+              klendBankrunProgram,
+              venueBank.reserve!,
+              market,
+              wsolOracle(),
+            ),
+          ]
+        : [
+            await refreshJupSimple(getJuplendPrograms().lending, {
+              pool: venueBank.pool!,
+            }),
+          ];
+      await processBankrunTransaction(
+        bankrunContext,
+        new Transaction().add(
+          ...refresh,
+          await configureBank(liquidator().mrgnBankrunProgram, {
+            bank: group[0],
+            bankConfigOpt: config,
+          }),
+          await pulseBankPrice(liquidator().mrgnBankrunProgram, {
+            bank: group[0],
+            remaining: group.slice(1),
+          }),
+        ),
+        [liquidator().wallet],
+      );
+      const bank = await bankrunProgram.account.bank.fetch(group[0]);
+      assert.isTrue((Number(bank.flags) & CIRCUIT_BREAKER_ENABLED) !== 0);
+      // The gate skips references at or below CB_MIN_REF_PRICE (1 << 20 raw bits).
+      assert.isTrue(toI80Scaled(bank.cbReferencePrice) > (1n << 20n));
+      assert.isTrue(toI80Scaled(bank.cbWindowReferencePrice) > (1n << 20n));
+    };
+
     before(async () => {
       if (venue === "native") return;
       market = await createKaminoMarket(Array(32).fill(0));
@@ -739,6 +791,10 @@ SCENARIOS.forEach(({ venue, oracle, groupSeed }) => {
         );
       }
       padGroups = realPadGroups;
+      await refreshFeeds();
+      for (const group of [debtGroup, nativeGroup, ...realPadGroups])
+        await enableBreaker(group);
+      for (const bank of venueBanks) await enableBreaker(bank.group, bank);
       await sendSplit(
         [
           ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
