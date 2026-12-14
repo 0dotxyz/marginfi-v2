@@ -154,13 +154,35 @@ impl PremiumScratch {
         }
     }
 
-    /// Incomplete pass + premium-active debt: refreshing here would drop the stale leg and skew
-    /// the rate, so debt-changing handlers revert (passive ones just skip).
-    pub fn refresh_unavailable(&self) -> bool {
-        !self.complete
-            && self.entries[..self.count]
-                .iter()
-                .any(|e| e.is_liability() && e.is_premium_active())
+    /// Incomplete pass that could misprice premium-active debt: refreshing here would drop the
+    /// stale leg and skew the rate, so debt-changing handlers revert (passive ones just skip).
+    ///
+    /// Only blocks when some counted collateral leg (priced with a non-zero value, or
+    /// unpriceable) has a non-zero pair rate against a premium-active liability. Otherwise every
+    /// premium rate on the account is exactly 0 whatever the missing prices are, so a stale
+    /// oracle on unrelated collateral must not block the borrow.
+    pub fn refresh_unavailable(&self, group: &MarginfiGroup) -> bool {
+        if self.complete {
+            return false;
+        }
+        let entries = &self.entries[..self.count];
+        for liability in entries {
+            if !liability.is_liability() || !liability.is_premium_active() {
+                continue;
+            }
+            for collateral in entries {
+                if !collateral.is_asset() {
+                    continue;
+                }
+                let counted = collateral.is_unpriceable() || collateral.value > I80F48::ZERO;
+                let pair_rate =
+                    group.find_premium_rate(collateral.premium_tag, liability.premium_tag);
+                if counted && pair_rate > 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -970,7 +992,8 @@ mod tests {
 
     #[test]
     fn refresh_unavailable_only_blocks_incomplete_pass_with_active_liability() {
-        let _pk = Pubkey::new_unique();
+        // Tagged collateral 200 against liability tag 100 at 10%.
+        let group = group_with(&[(200, 100, 10.0)]);
 
         // Incomplete pass + a premium-active liability => refresh needed but untrustworthy.
         let mut s = PremiumScratch::default();
@@ -978,7 +1001,7 @@ mod tests {
         s.push(liab_entry(0, 50.0, 100));
         assert!(!s.complete);
         assert!(
-            s.refresh_unavailable(),
+            s.refresh_unavailable(&group),
             "must block: active debt, incomplete pass"
         );
 
@@ -988,23 +1011,108 @@ mod tests {
         s.push(asset_entry(100.0, 200));
         s.push(inactive_liab_entry(0, 50.0, 100));
         assert!(
-            !s.refresh_unavailable(),
+            !s.refresh_unavailable(&group),
             "inactive-only debt must not block"
         );
 
         // Incomplete pass with no liability at all (pure collateral): nothing to refresh.
         let mut s = PremiumScratch::default();
         s.push(asset_entry(100.0, 200));
-        assert!(!s.refresh_unavailable(), "no debt must not block");
+        assert!(!s.refresh_unavailable(&group), "no debt must not block");
 
         // A COMPLETE pass is always trustworthy, even with active debt.
         let mut s = PremiumScratch::default();
         s.push(asset_entry(100.0, 200));
         s.push(liab_entry(0, 50.0, 100));
         s.complete = true;
-        assert!(!s.refresh_unavailable(), "complete pass must never block");
+        assert!(
+            !s.refresh_unavailable(&group),
+            "complete pass must never block"
+        );
 
         // Default (empty, incomplete) scratch: no entries, no block.
-        assert!(!PremiumScratch::default().refresh_unavailable());
+        assert!(!PremiumScratch::default().refresh_unavailable(&group));
+    }
+
+    #[test]
+    fn refresh_unavailable_ignores_collateral_with_zero_pair_rate() {
+        let group = group_with(&[(200, 100, 10.0)]);
+
+        // No tagged collateral at all: an untagged stale leg next to untagged priced collateral
+        // cannot change a rate that is 0 whatever the prices — must not block.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(1_000.0, PREMIUM_TAG_EMPTY));
+        s.push(unpriceable_entry(PREMIUM_TAG_EMPTY));
+        s.push(liab_entry(0, 50.0, 100));
+        s.unpriceable_leg = true;
+        assert!(
+            !s.refresh_unavailable(&group),
+            "stale leg with no non-zero pair must not block"
+        );
+
+        // Collateral tagged, but with a tag that has no pair against this liability.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(1_000.0, 300));
+        s.push(unpriceable_entry(301));
+        s.push(liab_entry(0, 50.0, 100));
+        assert!(
+            !s.refresh_unavailable(&group),
+            "tags with no pair against the debt must not block"
+        );
+
+        // A pair exists, but the liability carries a different tag.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(1_000.0, 200));
+        s.push(unpriceable_entry(PREMIUM_TAG_EMPTY));
+        s.push(liab_entry(0, 50.0, 101));
+        assert!(
+            !s.refresh_unavailable(&group),
+            "pair targets another liability tag"
+        );
+
+        // Tagged collateral with zero value (isolated / zero-weight legs are recorded at 0)
+        // weighs nothing in the mix — must not block.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(0.0, 200));
+        s.push(unpriceable_entry(PREMIUM_TAG_EMPTY));
+        s.push(liab_entry(0, 50.0, 100));
+        assert!(
+            !s.refresh_unavailable(&group),
+            "zero-value tagged leg cannot affect the rate"
+        );
+    }
+
+    #[test]
+    fn refresh_unavailable_blocks_when_any_counted_collateral_has_a_pair() {
+        let group = group_with(&[(200, 100, 10.0)]);
+
+        // The stale leg itself carries the pair: skipping it would under-charge (the abuse case).
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(9_000.0, PREMIUM_TAG_EMPTY));
+        s.push(unpriceable_entry(200));
+        s.push(liab_entry(0, 50.0, 100));
+        assert!(s.refresh_unavailable(&group), "stale tagged leg must block");
+
+        // Priced tagged collateral + an untagged stale leg: dropping the stale leg from the
+        // denominator would over-charge — must block.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(1_000.0, 200));
+        s.push(unpriceable_entry(PREMIUM_TAG_EMPTY));
+        s.push(liab_entry(0, 50.0, 100));
+        assert!(
+            s.refresh_unavailable(&group),
+            "priced tagged leg + stale untagged leg must block"
+        );
+
+        // One of several liabilities has the pair: still blocks.
+        let mut s = PremiumScratch::default();
+        s.push(asset_entry(1_000.0, 200));
+        s.push(unpriceable_entry(PREMIUM_TAG_EMPTY));
+        s.push(liab_entry(0, 50.0, 101));
+        s.push(liab_entry(1, 50.0, 100));
+        assert!(
+            s.refresh_unavailable(&group),
+            "any premium-active liability with a pair must block"
+        );
     }
 }

@@ -225,9 +225,10 @@ pub fn lending_account_borrow<'info>(
     health_cache.program_version = PROGRAM_VERSION;
 
     // New debt needs a real rate: revert if a stale oracle left the premium pass unpriceable
-    // (in a flashloan the scratch is empty and this passes; flashloan-end re-checks).
+    // and some collateral has a non-zero pair rate against premium-active debt (in a flashloan
+    // the scratch is empty and this passes; flashloan-end re-checks).
     check!(
-        !premium_scratch.refresh_unavailable(),
+        !premium_scratch.refresh_unavailable(&group),
         MarginfiError::PremiumSnapshotUnavailable
     );
 
@@ -235,9 +236,9 @@ pub fn lending_account_borrow<'info>(
     run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
 
     // Claim premium at the old rates and refresh every liability's premium rate snapshot with
-    // the post-borrow collateral mix. Ratchet on incomplete is unreachable today (the gate
-    // above reverts first) — `true` is defense-in-depth so this owner-signed path can never
-    // regress to a rate freeze if that gate is ever relaxed.
+    // the post-borrow collateral mix. An incomplete pass only gets here when no counted
+    // collateral has a non-zero pair rate (the gate above), so the ratchet keeps every rate
+    // where it was or raises it — it can never drop to a stale, cheaper snapshot.
     marginfi_account.update_premium_snapshots(
         &group,
         &premium_scratch,

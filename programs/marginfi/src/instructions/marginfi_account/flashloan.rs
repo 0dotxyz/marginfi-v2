@@ -138,14 +138,14 @@ pub fn lending_account_end_flashloan<'info>(
 
     // Enforce borrow's deferred gate: revert if new premium debt can't be priced here.
     check!(
-        !premium_scratch.refresh_unavailable(),
+        !premium_scratch.refresh_unavailable(&group),
         MarginfiError::PremiumSnapshotUnavailable
     );
 
     // Claim premium at the old rates and refresh every liability's premium rate snapshot with
-    // the post-flashloan balances. Ratchet on incomplete is unreachable today (the gate above
-    // reverts first) — `true` is defense-in-depth so this owner-signed path can never regress
-    // to a rate freeze if that gate is ever relaxed.
+    // the post-flashloan balances. An incomplete pass only gets here when no counted collateral
+    // has a non-zero pair rate (the gate above), so the ratchet keeps every rate where it was
+    // or raises it — it can never drop to a stale, cheaper snapshot.
     marginfi_account.update_premium_snapshots(
         &group,
         &premium_scratch,
