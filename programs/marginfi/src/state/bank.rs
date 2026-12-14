@@ -80,6 +80,10 @@ fn cb_confidence_adjusted_deviation_bps(
 }
 
 fn cb_deviation_bps(delta: I80F48, reference: I80F48) -> u64 {
+    // save CU by skipping the checked div if delta is zero (common case)
+    if delta == I80F48::ZERO {
+        return 0;
+    }
     (delta * I80F48::from_num(10_000u64) / reference).to_num::<u64>()
 }
 
@@ -913,17 +917,9 @@ impl BankImpl for Bank {
             );
             let up_delta = (oracle.price - window_ref_price - confidence).max(I80F48::ZERO);
             let down_delta = (window_ref_price - oracle.price - confidence).max(I80F48::ZERO);
-            // At least one direction has zero deviation; avoid fixed-point division for it.
-            let window_up_bps = if up_delta == I80F48::ZERO {
-                0
-            } else {
-                cb_deviation_bps(up_delta, window_ref_price)
-            };
-            let window_down_bps = if down_delta == I80F48::ZERO {
-                0
-            } else {
-                cb_deviation_bps(down_delta, window_ref_price)
-            };
+            // At least one direction has zero deviation and skips division.
+            let window_up_bps = cb_deviation_bps(up_delta, window_ref_price);
+            let window_down_bps = cb_deviation_bps(down_delta, window_ref_price);
 
             if window_up_bps >= window_max_up_bps || window_down_bps >= window_max_down_bps {
                 msg!(
