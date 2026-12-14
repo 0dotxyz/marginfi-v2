@@ -549,7 +549,7 @@ pub enum MarginfiError {
     ScopeStalePrice, // 6802
     #[msg("Use lending_pool_configure_bank_oracle_scope; Scope requires an entry index")]
     UseConfigureBankOracleScope, // 6803
-    // **************END SCOPE ERRORS
+                                 // **************END SCOPE ERRORS
 }
 
 impl From<MarginfiError> for ProgramError {
