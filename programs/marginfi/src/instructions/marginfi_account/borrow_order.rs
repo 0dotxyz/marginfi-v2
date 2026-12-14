@@ -23,7 +23,10 @@ use crate::{
             settle_fill, validate_collateral_bank, validate_destination_bank, BorrowOrderImpl,
             BorrowOrderRecordImpl, BorrowOrderTerms, DestinationUnits,
         },
-        marginfi_account::{run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl},
+        marginfi_account::{
+            account_not_frozen_for_authority, run_cb_price_gate, LendingAccountImpl,
+            MarginfiAccountImpl,
+        },
         marginfi_group::MarginfiGroupImpl,
         premium::MarginfiAccountPremiumImpl,
         rate::{borrow_rate_at, rate_of},
@@ -925,7 +928,14 @@ impl_placement!(PlaceReverseBorrowOrder);
 
 #[derive(Accounts)]
 pub struct UpdateBorrowOrder<'info> {
-    #[account(mut, has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        mut,
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 
     pub authority: Signer<'info>,
@@ -954,7 +964,14 @@ pub struct UpdateBorrowOrder<'info> {
 /// Shared by `cancel_borrow_order` and `close_borrow_order`.
 #[derive(Accounts)]
 pub struct CloseBorrowOrder<'info> {
-    #[account(mut, has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        mut,
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 
     pub authority: Signer<'info>,

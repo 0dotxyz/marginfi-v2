@@ -445,6 +445,52 @@ async fn a_reverse_orders_rebalance_order_is_edited_and_closed_through_the_order
     Ok(())
 }
 
+/// A frozen account's authority cannot update, cancel or close its order, nor through it the
+/// rebalance order a reverse order holds, and no keeper fills it. Unfreezing restores both.
+#[tokio::test]
+async fn a_frozen_accounts_authority_cannot_update_or_remove_its_order() -> anyhow::Result<()> {
+    let tip = 5_000;
+    let fx = setup(Params {
+        keeper_tip: tip,
+        ..reverse()
+    })
+    .await?;
+    let rebalance_order = Some(fx.rebalance_order());
+    let (first, _) = listed(&fx);
+
+    fx.account_f.try_set_freeze(true).await?;
+    let res = fx
+        .update_with(update_args(Some(2 * tip)), rebalance_order)
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::AccountFrozen);
+    for cancel in [true, false] {
+        let res = fx.remove_with(rebalance_order, cancel).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::AccountFrozen);
+    }
+    let res = fx.fill_into(&first, 100.0).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::UnexpectedOrderExecutionState
+    );
+    assert_eq!(fx.order_state().await.filled, 0);
+    assert_eq!(fx.order_state().await.keeper_tip, tip);
+    assert_eq!(fx.rebalance_order_state().await.keeper_tip, tip);
+    assert_eq!(fx.account_f.load().await.active_orders, 2);
+
+    fx.account_f.try_set_freeze(false).await?;
+    fx.update_with(update_args(Some(2 * tip)), rebalance_order)
+        .await?;
+    assert_eq!(fx.order_state().await.keeper_tip, 2 * tip);
+    assert_eq!(fx.rebalance_order_state().await.keeper_tip, 2 * tip);
+    fx.fill_into(&first, 100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    fx.close_order().await?;
+    assert!(fx.test_f.try_load(&fx.order).await?.is_none());
+    assert!(fx.test_f.try_load(&fx.rebalance_order()).await?.is_none());
+    assert_eq!(fx.account_f.load().await.active_orders, 0);
+    Ok(())
+}
+
 /// An order with one bank is given no rebalance order: not on an update, a cancel, a close, or a
 /// list edit.
 #[tokio::test]
