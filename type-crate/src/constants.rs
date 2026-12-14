@@ -258,6 +258,13 @@ pub const DRIFT_SCALED_BALANCE_DECIMALS: u8 = 9;
 /// Note: it's disabled in local integration tests so that we can measure the performance and
 ///   eventually get rid of this limit altogether.
 pub const MAX_COSTLY_POSITIONS: usize = 4;
+
+/// Estimated compute budget available to all active balances on an account.
+pub const POSITION_COST_BUDGET: u32 = 1_400_000;
+pub const POSITION_BASE_COST: u32 = 80_000;
+pub const POSITION_SOMEWHAT_COSTLY_SURCHARGE: u32 = 120_000;
+pub const POSITION_VERY_COSTLY_SURCHARGE: u32 = 100_000;
+pub const POSITION_CIRCUIT_BREAKER_SURCHARGE: u32 = 20_000;
 // WARN: You can set anything here, including a discrim that's technically "wrong" for the struct
 //   with that name, and prod will use that hash anyways. Don't change these hashes once a struct is
 //   live in prod.

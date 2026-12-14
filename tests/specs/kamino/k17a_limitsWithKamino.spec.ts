@@ -1,4 +1,5 @@
 import { BN } from "@coral-xyz/anchor";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 import {
   ComputeBudgetProgram,
   Keypair,
@@ -208,6 +209,7 @@ ORACLE_MODES.forEach((oracleMode, oracleModeIndex) => {
     it("(admin) Seeds liquidity in 8 Kamino banks - validates limit", async () => {
       const user = groupAdmin;
       const userAccount = user.accounts.get(USER_ACCOUNT_THROWAWAY);
+      const legacyBalances = new GrandfatheredBalances(bankrunContext, userAccount);
       const market = kaminoAccounts.get(MARKET);
       const tokenAReserve = kaminoAccounts.get(TOKEN_A_RESERVE);
       const farmState = farmAccounts.get(A_FARM_STATE);
@@ -265,7 +267,9 @@ ORACLE_MODES.forEach((oracleMode, oracleModeIndex) => {
         await processBankrunTransaction(bankrunContext, depositTx, [
           user.wallet,
         ]);
+        for (const bank of chunk) await legacyBalances.park(bank);
       }
+      await legacyBalances.restore();
     });
 
     it("(admin) Withdraws from one Kamino bank and reopens a new position", async () => {
@@ -465,6 +469,9 @@ ORACLE_MODES.forEach((oracleMode, oracleModeIndex) => {
         )
       );
       await processBankrunTransaction(bankrunContext, depositTx, [user.wallet]);
+      const legacyBalance = new GrandfatheredBalances(bankrunContext, userAccount);
+      await legacyBalance.park(depositBank);
+      await legacyBalance.restore();
 
       for (let i = 1; i < regularBanks.length; i += 1) {
         // The kamino bank we deposited into

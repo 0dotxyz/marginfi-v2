@@ -290,6 +290,16 @@ pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
 /// The balance had positive effective maintenance weight at the start of the current receivership.
 /// This is a transaction-scoped snapshot, not a persistent statement about the bank's weight.
 const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
+/// Position cost flags. Very costly positions set both cost tier flags.
+pub const BALANCE_SOMEWHAT_COSTLY: u8 = 1 << 1;
+pub const BALANCE_VERY_COSTLY: u8 = 1 << 2;
+pub const BALANCE_CIRCUIT_BREAKER: u8 = 1 << 3;
+/// Set once cost flags have been initialized from the balance's bank.
+pub const BALANCE_COST_INITIALIZED: u8 = 1 << 4;
+pub const BALANCE_COST_FLAGS: u8 = BALANCE_SOMEWHAT_COSTLY
+    | BALANCE_VERY_COSTLY
+    | BALANCE_CIRCUIT_BREAKER
+    | BALANCE_COST_INITIALIZED;
 
 assert_struct_size!(LendingAccount, 1728);
 assert_struct_align!(LendingAccount, 8);
@@ -360,7 +370,7 @@ pub struct Balance {
     /// Unix timestamp (u64) of the last premium accrual (claim) for this position. Set at
     /// balance creation and bumped on every `claim_premium`.
     pub last_update: u64,
-    /// Balance flags; bit 0 is transient receivership collateral eligibility.
+    /// Balance flags: transient receivership eligibility and position cost classifications.
     pub flags: u8,
     /// Reserved for future use.
     pub _padding: [u8; 7],
