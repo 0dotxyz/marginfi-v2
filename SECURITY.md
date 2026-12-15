@@ -446,8 +446,8 @@ other stale orders. After 60 days of inactivity, the risk admin can close the ac
   counting toward deposit limits, and `lending_pool_close_bank` ignores them, so a bank can close
   with their tokens still in the vault.
 * Leftover debt of any size is socialized among the bank's depositors without drawing on
-  insurance, which may kill the bank. The risk admin is expected to settle meaningful debt with
-  `lending_pool_handle_bankruptcy` first, so insurance covers it.
+  insurance, which may kill the bank. The risk admin is expected to settle debt worth $0.10 or
+  more with `lending_pool_handle_bankruptcy` first, so insurance covers it.
 
 This is by design: the close only cleans up what bankruptcy leaves behind, so the account's rent
 can be reclaimed. Choosing what to settle before the close is the risk admin's responsibility, and
