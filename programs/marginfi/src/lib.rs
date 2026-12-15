@@ -389,6 +389,14 @@ pub mod marginfi {
         marginfi_account::close_liquidation_record(ctx)
     }
 
+    /// (permissionless) Close a liquidation record whose marginfi account no longer links to it
+    /// (closed, or re-created at the same address). Rent goes to the global fee wallet.
+    pub fn marginfi_account_close_orphan_liq_record(
+        ctx: Context<CloseOrphanLiquidationRecord>,
+    ) -> MarginfiResult {
+        marginfi_account::close_orphan_liquidation_record(ctx)
+    }
+
     /// (permissionless) Tag an unhealthy account, growing the allowed liquidation premium over
     /// time. Calling it on an account that is healthy again clears its existing tag.
     pub fn marginfi_account_tag_liq_record<'info>(
