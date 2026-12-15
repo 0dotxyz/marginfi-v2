@@ -28,7 +28,7 @@ import {
   HEALTH_CACHE_INIT_COMPUTED,
   HEALTH_CACHE_MAINT_COMPUTED,
   HEALTH_CACHE_ORACLE_OK,
-  HEALTH_CACHE_PROGRAM_VERSION_0_1_5,
+  HEALTH_CACHE_PROGRAM_VERSION_0_1_13,
   ORACLE_CONF_INTERVAL,
   splitBankConfig,
 } from "../../utils/types";
@@ -163,7 +163,7 @@ describe("Health pulse", () => {
         HEALTH_CACHE_MAINT_COMPUTED |
         HEALTH_CACHE_EQUITY_COMPUTED
     );
-    assert.equal(cA.programVersion, HEALTH_CACHE_PROGRAM_VERSION_0_1_5);
+    assert.equal(cA.programVersion, HEALTH_CACHE_PROGRAM_VERSION_0_1_13);
     assert.approximately(
       bytesToF64(cA.prices[0]),
       oracles.tokenAPrice * (1.0 - confidence),

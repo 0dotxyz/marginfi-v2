@@ -7,7 +7,7 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, check_account_init_health_and_clear_tag,
-            finalize_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
             LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
@@ -30,7 +30,7 @@ use marginfi_type_crate::{
     },
     types::{
         is_marginfi_asset_tag, Bank, BankVaultType, HealthCache, MarginfiAccount, MarginfiGroup,
-        RiskTier, ACCOUNT_DISABLED, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_RECEIVERSHIP,
+        RiskTier, ACCOUNT_DISABLED, ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 
@@ -269,11 +269,8 @@ pub fn lending_account_borrow<'info>(
     bank.update_bank_cache(&group)?;
     bank.update_cache_price(price_for_cache)?;
 
-    // Flashloan health is checked at the end, so this pass produced no cache.
-    if !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
-        finalize_health_cache(&mut health_cache, clock.unix_timestamp);
-        marginfi_account.set_health_cache(health_cache);
-    }
+    // No-op in a flashloan: end flashloan writes the cache instead.
+    commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
 
     Ok(())
 }

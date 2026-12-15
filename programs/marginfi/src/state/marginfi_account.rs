@@ -40,16 +40,54 @@ use std::{
     collections::BTreeSet,
 };
 
-/// Call only after every health computation the instruction ran into `cache` has succeeded; this
-/// marks the engine as OK. `pulse_health`, which records engine failures instead of reverting, sets
-/// its flags itself. The `*_COMPUTED` flags, set by `get_health_components`, say which components
-/// the cache holds.
-pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) {
+/// Stamps a health cache whose health computations all succeeded: sets `timestamp`,
+/// `program_version` and `ENGINE_OK`, and derives `ORACLE_OK` from `internal_err`. Call only after
+/// every health computation the instruction ran into `cache` has succeeded. `pulse_health`, which
+/// records engine failures instead of reverting, sets its flags itself.
+/// * Errors if no `*_COMPUTED` flag (set by `get_health_components`) is set: a cache that holds no
+///   computed components must never be stamped `ENGINE_OK`.
+///
+/// Use [`commit_health_cache`] to write the result; only the start and end of receivership, which
+/// write while the account is in receivership, call this directly.
+pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) -> MarginfiResult {
+    check!(
+        cache.is_computed(RequirementType::Initial)
+            || cache.is_computed(RequirementType::Maintenance)
+            || cache.is_computed(RequirementType::Equity),
+        MarginfiError::InternalLogicError,
+        "Health cache has no computed components"
+    );
     cache.timestamp = now;
     cache.program_version = PROGRAM_VERSION;
     cache.set_engine_ok(true);
     // A pass that succeeds can still have valued a stale asset oracle at zero; it records why.
     cache.set_oracle_ok(cache.internal_err == 0);
+    Ok(())
+}
+
+/// Finalizes `cache` (see [`finalize_health_cache`]) and writes it to the account, clearing any
+/// receivership-start provenance. Every health cache writer except `pulse_health` and the start and
+/// end of receivership goes through here.
+/// * Inside a flashloan, does nothing: risk checks are skipped there, so the pass computed nothing.
+///   End flashloan clears the flag first and writes the cache for the final balances.
+/// * Errors inside receivership: replacing the start-of-receivership cache would make the end of
+///   the receivership fail, so fail at the write that would cause it instead.
+pub(crate) fn commit_health_cache(
+    marginfi_account: &mut MarginfiAccount,
+    mut cache: HealthCache,
+    now: i64,
+) -> MarginfiResult {
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
+        return Ok(());
+    }
+    check!(
+        !marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
+        MarginfiError::UnexpectedLiquidationState,
+        "Only the start and end of receivership may write the health cache during it"
+    );
+    finalize_health_cache(&mut cache, now)?;
+    marginfi_account.set_health_cache(cache);
+    Ok(())
 }
 
 /// Returns the number of remaining accounts required for a bank (bank account + oracle/venue accounts).
@@ -2977,7 +3015,7 @@ mod test {
         cache.set_computed(RequirementType::Maintenance);
         let flags_before = cache.flags;
 
-        finalize_health_cache(&mut cache, 123);
+        finalize_health_cache(&mut cache, 123).unwrap();
 
         assert_eq!(cache.timestamp, 123);
         assert_eq!(cache.program_version, PROGRAM_VERSION);
@@ -2987,14 +3025,84 @@ mod test {
     #[test]
     fn finalize_health_cache_clears_oracle_ok_after_an_ignored_oracle_error() {
         let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
         cache.set_oracle_ok(true);
         // Any nonzero code: a stale asset oracle the pass valued at zero.
         cache.internal_err = 6007;
 
-        finalize_health_cache(&mut cache, 123);
+        finalize_health_cache(&mut cache, 123).unwrap();
 
         assert!(cache.is_engine_ok());
         assert!(!cache.is_oracle_ok());
+    }
+
+    #[test]
+    fn finalize_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut cache = HealthCache::zeroed();
+
+        assert!(finalize_health_cache(&mut cache, 123).is_err());
+        assert!(!cache.is_engine_ok());
+        assert_eq!(cache.timestamp, 0);
+    }
+
+    fn computed_cache() -> HealthCache {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache
+    }
+
+    #[test]
+    fn commit_health_cache_finalizes_writes_and_clears_receivership_origin() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut cache = computed_cache();
+        cache.set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+
+        commit_health_cache(&mut account, cache, 123).unwrap();
+
+        let written = account.health_cache;
+        assert_eq!(written.timestamp, 123);
+        assert_eq!(written.program_version, PROGRAM_VERSION);
+        assert!(written.is_engine_ok());
+        assert!(written.is_computed(RequirementType::Initial));
+        assert!(!written.has_receivership_origin(ReceivershipCacheOrigin::Liquidation));
+    }
+
+    #[test]
+    fn commit_health_cache_skips_the_write_in_a_flashloan() {
+        let mut account = MarginfiAccount::zeroed();
+        account.account_flags |= ACCOUNT_IN_FLASHLOAN;
+
+        // Even a cache with nothing computed is fine here: nothing is finalized or written.
+        commit_health_cache(&mut account, HealthCache::zeroed(), 123).unwrap();
+        commit_health_cache(&mut account, computed_cache(), 123).unwrap();
+
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_write_during_receivership() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut start_cache = computed_cache();
+        start_cache.timestamp = 7;
+        account
+            .set_receivership_start_health_cache(start_cache, ReceivershipCacheOrigin::Deleverage);
+        account.account_flags |= ACCOUNT_IN_RECEIVERSHIP;
+
+        assert!(commit_health_cache(&mut account, computed_cache(), 123).is_err());
+
+        // The start-of-receivership cache, and its provenance, survive.
+        assert_eq!(account.health_cache.timestamp, 7);
+        assert!(account
+            .health_cache
+            .has_receivership_origin(ReceivershipCacheOrigin::Deleverage));
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut account = MarginfiAccount::zeroed();
+
+        assert!(commit_health_cache(&mut account, HealthCache::zeroed(), 123).is_err());
+        assert_eq!(account.health_cache, HealthCache::zeroed());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     },
     prelude::*,
     state::marginfi_account::{
-        check_account_init_health_and_clear_tag, finalize_health_cache, run_cb_price_gate,
+        check_account_init_health_and_clear_tag, commit_health_cache, run_cb_price_gate,
         LendingAccountImpl, MarginfiAccountImpl,
     },
     state::premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -160,8 +160,12 @@ pub fn lending_account_end_flashloan<'info>(
         run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
     }
 
-    finalize_health_cache(&mut health_cache, Clock::get()?.unix_timestamp);
-    marginfi_account.set_health_cache(health_cache);
+    // The flashloan flag was cleared above, so this writes the cache for the final balances.
+    commit_health_cache(
+        &mut marginfi_account,
+        health_cache,
+        Clock::get()?.unix_timestamp,
+    )?;
 
     Ok(())
 }

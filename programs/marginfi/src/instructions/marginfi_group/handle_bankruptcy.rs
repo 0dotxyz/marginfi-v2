@@ -6,7 +6,7 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            check_account_bankrupt, finalize_health_cache, run_cb_price_gate, BankAccountWrapper,
+            check_account_bankrupt, commit_health_cache, run_cb_price_gate, BankAccountWrapper,
             MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
@@ -105,8 +105,7 @@ pub fn lending_pool_handle_bankruptcy<'info>(
 
     // This equity snapshot predates the write-off below, so its liabilities still include the debt
     // this instruction discharges. Pulse the account for its post-bankruptcy state.
-    finalize_health_cache(&mut health_cache, clock.unix_timestamp);
-    marginfi_account.set_health_cache(health_cache);
+    commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
 
     let mut bank = bank_loader.load_mut()?;
     let group = &marginfi_group_loader.load()?;

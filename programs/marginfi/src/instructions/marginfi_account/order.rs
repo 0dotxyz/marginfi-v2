@@ -9,7 +9,7 @@ use crate::ix_utils::{
 };
 use crate::math_error;
 use crate::state::marginfi_account::{
-    account_not_frozen_for_authority, finalize_health_cache, get_health_components,
+    account_not_frozen_for_authority, commit_health_cache, get_health_components,
     get_tagged_account_health_components, is_signer_authorized, run_cb_price_gate,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
@@ -380,7 +380,6 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         let is_healthy = account_health >= I80F48::ZERO;
 
         health_cache.set_healthy(is_healthy);
-        finalize_health_cache(&mut health_cache, Clock::get()?.unix_timestamp);
 
         (
             get_tagged_account_health_components(
@@ -392,7 +391,11 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         )
     };
 
-    marginfi_account.set_health_cache(health_cache);
+    commit_health_cache(
+        &mut marginfi_account,
+        health_cache,
+        Clock::get()?.unix_timestamp,
+    )?;
 
     // Inline CB gate: order execution moves funds at oracle prices, so revert if any involved
     // bank's live price has jumped past the breach threshold relative to its reference.

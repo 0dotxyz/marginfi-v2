@@ -190,7 +190,8 @@ pub fn end_receivership<'info>(
 
     clear_liquidation_price_cache_locks(marginfi_account, remaining_ais)?;
     // Maintenance and equity only; the `*_COMPUTED` flags tell readers which values are present.
-    finalize_health_cache(&mut post_hc, clock.unix_timestamp);
+    // Written while the account is still in receivership, so it bypasses `commit_health_cache`.
+    finalize_health_cache(&mut post_hc, clock.unix_timestamp)?;
     marginfi_account.set_health_cache(post_hc);
 
     // Claim premium at the old rates and refresh every liability's premium rate snapshot with

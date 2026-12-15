@@ -5,7 +5,7 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            finalize_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
             LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
@@ -35,8 +35,7 @@ use juplend_mocks::state::{
 use marginfi_type_crate::pdas::JUPLEND_LIQUIDITY_PROGRAM_ID;
 use marginfi_type_crate::types::{
     Bank, BankVaultType, HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED,
-    ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-    ACCOUNT_IN_RECEIVERSHIP,
+    ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
 };
 use marginfi_type_crate::{
     constants::LIQUIDITY_VAULT_AUTHORITY_SEED, types::ACCOUNT_IN_DELEVERAGE,
@@ -326,11 +325,8 @@ pub fn juplend_withdraw<'info>(
                 bank.update_cache_price(price_for_cache)?;
             }
 
-            // Flashloan health is checked at the end, so this pass produced no cache.
-            if !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
-                finalize_health_cache(&mut health_cache, clock.unix_timestamp);
-                marginfi_account.set_health_cache(health_cache);
-            }
+            // No-op in a flashloan: end flashloan writes the cache instead.
+            commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
 
             // Inline CB gate: a risk-carrying withdraw reverts if any involved bank's live
             // price has jumped past the breach threshold; a liability-free withdraw skips it.

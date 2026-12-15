@@ -52,7 +52,7 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
-            finalize_health_cache, get_remaining_accounts_per_bank, run_cb_price_gate,
+            commit_health_cache, get_remaining_accounts_per_bank, run_cb_price_gate,
             LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
@@ -1172,7 +1172,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             &mut health_cache,
             clock.unix_timestamp as u64,
         )?;
-        finalize_health_cache(&mut health_cache, clock.unix_timestamp);
 
         // Re-arm the circuit-breaker price gate the per-leg withdraws skipped while deferring: a
         // risk-carrying rebalance reverts if any post-move bank's live price has jumped past the
@@ -1251,7 +1250,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
-        account.set_health_cache(health_cache);
+        commit_health_cache(&mut account, health_cache, clock.unix_timestamp)?;
         account.liquidation_tagged_at = 0;
         account.unset_flag(ACCOUNT_IN_REBALANCE, false);
         account.lending_account.sort_balances();
