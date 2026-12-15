@@ -43,7 +43,9 @@ pub fn lending_pool_close_bank(
     check!(
         I80F48::from(bank.total_asset_shares).is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
             && I80F48::from(bank.total_liability_shares)
-                .is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD),
+                .is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
+            // Open unwind records settle into this bank.
+            && bank.pending_unwind_lamports == 0,
         MarginfiError::BankCannotClose
     );
     check!(

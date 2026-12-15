@@ -17,12 +17,8 @@ use anchor_lang::prelude::*;
 use anchor_lang::solana_program::clock::Clock;
 use anchor_spl::token_interface::{TokenAccount, TokenInterface};
 use fixed::types::I80F48;
-use fixed_macro::types::I80F48;
 use marginfi_type_crate::{
-    constants::{
-        EMPTY_BALANCE_THRESHOLD, TOKENLESS_REPAYMENTS_ALLOWED, TOKENLESS_REPAYMENTS_COMPLETE,
-        ZERO_AMOUNT_THRESHOLD,
-    },
+    constants::{EMPTY_BALANCE_THRESHOLD, TOKENLESS_REPAYMENTS_ALLOWED},
     types::{
         is_marginfi_asset_tag, Bank, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED,
         ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
@@ -176,14 +172,7 @@ pub fn lending_account_repay<'info>(
         )?;
     }
 
-    // During deleverage, once the last repayment is complete, and the bank's debts have been fully
-    // discharged, the risk admin becomes empowered to purge the balances of lenders
-    let liabs: I80F48 = bank.total_liability_shares.into();
-    if bank.get_flag(TOKENLESS_REPAYMENTS_ALLOWED)
-        && liabs.abs() < ZERO_AMOUNT_THRESHOLD * I80F48!(10)
-    {
-        bank.update_flag(true, TOKENLESS_REPAYMENTS_COMPLETE);
-    }
+    bank.complete_tokenless_repayments_if_discharged();
 
     bank.update_bank_cache(&group)?;
     emit!(LendingAccountRepayEvent {

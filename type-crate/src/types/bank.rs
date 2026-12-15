@@ -252,7 +252,12 @@ pub struct Bank {
     /// * 0 on banks that never activated premium.
     pub premium_activated_at: i64,
 
-    pub _padding_1: [[u64; 8]; 32],
+    /// SOL owed to the liquidity vault by unsettled unwind records (LST redeemed into stake that
+    /// is still deactivating), in lamports. Counts as utilization until settled.
+    pub pending_unwind_lamports: u64,
+
+    pub _padding_1: [[u64; 8]; 31],
+    pub _padding_1_tail: [u64; 7],
 }
 
 impl Bank {
