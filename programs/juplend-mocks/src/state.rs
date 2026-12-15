@@ -279,6 +279,21 @@ impl TokenReserve {
         self.supply_rate_at(0, None)
     }
 
+    /// Tokens the reserve can pay out to withdrawals, in native mint units: its supply less its
+    /// borrows, each at its exchange price. JupLend's own withdrawal limits are not read.
+    pub fn available_liquidity(&self) -> Option<u64> {
+        let supply = u128::from(self.total_supply_with_interest)
+            .checked_mul(u128::from(self.supply_exchange_price()))?
+            .checked_div(EXCHANGE_PRICES_PRECISION)?
+            .checked_add(u128::from(self.total_supply_interest_free))?;
+        let borrow = u128::from(self.total_borrow_with_interest)
+            .checked_mul(u128::from(self.borrow_exchange_price()))?
+            .checked_add(EXCHANGE_PRICES_PRECISION - 1)?
+            .checked_div(EXCHANGE_PRICES_PRECISION)?
+            .checked_add(u128::from(self.total_borrow_interest_free))?;
+        Some(supply.saturating_sub(borrow).min(u128::from(u64::MAX)) as u64)
+    }
+
     /// Utilization (1e2 scale, 100% == 10_000) after `extra` native tokens are supplied. Both sides
     /// are scaled by their exchange price, and `extra` is converted to the raw shares it mints.
     fn utilization_at(&self, extra: u64) -> Option<u128> {
@@ -591,6 +606,26 @@ mod rate_tests {
         assert_eq!(r.utilization_at(0).unwrap(), 8356);
         // One native unit mints floor(1 * 1e12 / sep) == 0 shares, so utilization must not move.
         assert_eq!(r.utilization_at(1).unwrap(), 8356);
+    }
+
+    #[test]
+    fn available_liquidity_is_supply_less_borrow_at_their_exchange_prices() {
+        use bytemuck::Zeroable;
+        let mut r = TokenReserve::zeroed();
+        r.supply_exchange_price = 1_250_000_000_000u64.to_le_bytes(); // 1.25e12
+        r.borrow_exchange_price = 1_500_000_000_000u64.to_le_bytes(); // 1.50e12
+        r.total_supply_with_interest = 500_000;
+        r.total_borrow_with_interest = 400_000;
+        // 625_000 supplied against 600_000 borrowed.
+        assert_eq!(r.available_liquidity(), Some(25_000));
+        r.total_supply_interest_free = 10;
+        r.total_borrow_interest_free = 4;
+        assert_eq!(r.available_liquidity(), Some(25_006));
+        // Borrows round up, and a reserve that owes more than it holds pays out nothing.
+        r.total_borrow_with_interest = 400_001;
+        assert_eq!(r.available_liquidity(), Some(25_004));
+        r.total_borrow_with_interest = 500_000;
+        assert_eq!(r.available_liquidity(), Some(0));
     }
 
     /// A real deposit dilutes utilization: `extra` converts to the raw shares it mints at the supply

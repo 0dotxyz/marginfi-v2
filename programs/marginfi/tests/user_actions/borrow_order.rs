@@ -1,0 +1,2021 @@
+use super::borrow_order_common::{
+    add_usdc_bank, apr, level_over, level_under, no_update, round_trip, setup, slippage, usdc,
+    BorrowOrderFixture, Params, FLOAT, SIX_HOURS,
+};
+use anchor_lang::error::ErrorCode;
+use anchor_lang::{InstructionData, ToAccountMetas};
+use fixed::types::I80F48;
+use fixtures::bank::BankFixture;
+use fixtures::marginfi_account::MarginfiAccountFixture;
+use fixtures::test::{DEFAULT_USDC_TEST_BANK_CONFIG, PYTH_SOL_FEED};
+use fixtures::{assert_anchor_error, assert_custom_error, prelude::*};
+use marginfi::{
+    constants::ORDER_INIT_FLAT_FEE_DEFAULT,
+    keeper::{
+        accrued, bank_state, deposit_room, has_room, native_rates_at, open_rates_at,
+        premium_apr_after_one_more, premium_scratch, venue_available_liquidity,
+    },
+    prelude::MarginfiError,
+    state::{
+        bank::BankImpl,
+        rate::{borrow_rate_at, NativeRateModel},
+    },
+};
+use marginfi_type_crate::constants::BORROW_ORDER_FILL_DUST_ATOMS;
+use marginfi_type_crate::keeper::{bank::open_cap, borrow_order::largest_open_by_triggers};
+use marginfi_type_crate::types::{
+    u32_to_milli, BankConfigOpt, BankOperationalState, BorrowOrderRates, OrderTagType,
+    ACCOUNT_IN_BORROW_ORDER, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+    ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+};
+use solana_program_test::tokio;
+use solana_sdk::{
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signer::Signer as _,
+    transaction::Transaction,
+};
+use test_case::test_case;
+
+#[tokio::test]
+async fn a_fill_borrows_to_the_authoritys_wallet() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let before = fx.owner_usdc_balance().await;
+    fx.fill(100.0).await?;
+
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, usdc(100.0));
+    assert_eq!(order.remaining(), 0);
+    assert_eq!(fx.owner_usdc_balance().await - before, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn placement_charges_the_flat_fee_and_refuses_a_bank_the_account_lends_in(
+) -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let fee_wallet = fx.test_f.marginfi_group.fee_wallet;
+    let flat_fee: u64 = fx
+        .test_f
+        .load_and_deserialize::<marginfi_type_crate::types::FeeState>(
+            &fx.test_f.marginfi_group.fee_state,
+        )
+        .await
+        .order_init_flat_sol_fee
+        .into();
+    assert_eq!(flat_fee, u64::from(ORDER_INIT_FLAT_FEE_DEFAULT));
+
+    let before = fx.lamports(fee_wallet).await;
+    let fixed = fx.test_f.get_bank(&BankMint::Fixed);
+    fx.place_on(fixed.key, &Params::default()).await?;
+    assert_eq!(fx.lamports(fee_wallet).await, before + flat_fee);
+
+    let res = fx.place_on(fx.sol().key, &Params::default()).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderInvalidConfig);
+
+    let fx = setup(Params {
+        destinations: 1,
+        ..Default::default()
+    })
+    .await?;
+    let lender_usdc = fx.usdc().mint.create_token_account_and_mint_to(100.0).await;
+    let lender = fx.test_f.create_marginfi_account().await;
+    lender
+        .try_bank_deposit(lender_usdc.key, fx.dst(), 100.0, None)
+        .await?;
+    let own = fx.usdc().mint.create_empty_token_account().await.key;
+    fx.account_f.try_bank_borrow(own, fx.dst(), 10.0).await?;
+    let other_usdc = fx
+        .test_f
+        .marginfi_group
+        .try_lending_pool_add_bank_with_seed(
+            &fx.test_f.usdc_mint,
+            None,
+            *DEFAULT_USDC_TEST_BANK_CONFIG,
+            902,
+        )
+        .await?;
+    let res = fx.place_on(other_usdc.key, &Params::default()).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderInvalidConfig);
+    Ok(())
+}
+
+/// Lenders have filled the destination to within 500 USDC of its deposit limit. The keeper's
+/// reader gives the room it has left, and the bank refuses an atom more.
+#[tokio::test]
+async fn a_keeper_caps_an_open_at_the_room_its_destination_has_left() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        destinations: 1,
+        ..Default::default()
+    })
+    .await?;
+    let lent = (DEFAULT_USDC_TEST_BANK_CONFIG.deposit_limit - usdc(500.0)) as f64 / 1e6;
+    let lender_usdc = fx.usdc().mint.create_token_account_and_mint_to(lent).await;
+    let lender = fx.test_f.create_marginfi_account().await;
+    lender
+        .try_bank_deposit(lender_usdc.key, fx.dst(), lent, None)
+        .await?;
+
+    let clock = fx.test_f.get_clock().await;
+    let destination = fx.fetched(fx.dst().key).await;
+    let room = deposit_room(&destination, &clock)?;
+    // The bank stops one atom short of its limit.
+    assert_eq!(room, usdc(500.0) - 1);
+    assert!(has_room(&destination, room, &clock)?);
+    assert!(!has_room(&destination, room + 1, &clock)?);
+    assert_eq!(venue_available_liquidity(&destination, &clock)?, None);
+    assert_eq!(open_cap(&fx.usdc().load().await, Some(room)), Some(room));
+
+    let res = fx.fill_native(room + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankAssetCapacityExceeded);
+
+    fx.fill_native(room).await?;
+    assert_eq!(fx.order_state().await.filled, room);
+    Ok(())
+}
+
+/// The bank was last accrued a month ago. The keeper's reader accrues it, as the borrow leg does,
+/// sizes the open to the atom, and projects the rates the open leaves.
+#[tokio::test]
+async fn a_keeper_sizes_an_open_on_a_bank_last_accrued_a_month_ago() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        utilize: FLOAT * 0.05,
+        open_below: apr(10.0),
+        amount: FLOAT,
+        ..Default::default()
+    })
+    .await?;
+    fx.advance(30 * 86_400).await;
+    let order = fx.order_state().await;
+    let group = fx.test_f.marginfi_group.load().await;
+    let clock = fx.test_f.get_clock().await;
+    let stored = fx.usdc().load().await;
+    assert_eq!(clock.unix_timestamp - stored.last_update, 30 * 86_400);
+
+    let no_premium = |_| Ok(I80F48::ZERO);
+    let max = largest_open_by_triggers(
+        &order,
+        order.remaining(),
+        |size| open_rates_at(&order, &stored, &group, None, &clock, size),
+        no_premium,
+    )?;
+    // Scenario guard: the rate as stored, a month of interest short, admits a larger open.
+    let as_stored = largest_open_by_triggers(
+        &order,
+        order.remaining(),
+        |size| {
+            let borrow_apr = borrow_rate_at(&stored, &group, size)?;
+            Ok(BorrowOrderRates {
+                borrow_apr,
+                supply_apr: None,
+            })
+        },
+        no_premium,
+    )?;
+    assert!(as_stored > max && max > 0);
+
+    let accrued_bank = bank_state(&accrued(
+        &fx.fetched(fx.usdc().key).await.bank,
+        &group,
+        &clock,
+    )?)?;
+    let projected = native_rates_at(&accrued_bank, &group, 0, max)?;
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    let after = fx.usdc().load().await;
+    let left = (
+        borrow_rate_at(&after, &group, 0)?,
+        NativeRateModel::new(&after)?.rate_at(0)?,
+    );
+    assert_eq!(projected, left);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rate_above_the_level_does_not_open() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        utilize: FLOAT * 0.8,
+        open_below: apr(0.5),
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_takes_no_more_than_fits_under_the_level() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        // The test curve reaches 10% at ~8% utilization, well short of the float.
+        open_below: apr(10.0),
+        amount: FLOAT,
+        ..Default::default()
+    })
+    .await?;
+    let max = fx.max_fill().await;
+    // Scenario guard: the fit sits strictly inside the order; its exact size is asserted below.
+    assert!(max > 0 && max < usdc(FLOAT));
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, max);
+    assert_eq!(order.remaining(), usdc(FLOAT) - max);
+
+    let res = fx.fill_native(1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_takes_what_fits_under_the_level_once_the_premium_counts() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        open_below: apr(10.0),
+        amount: FLOAT,
+        ..Default::default()
+    })
+    .await?;
+    // A hand borrow prices the premium ahead of the fill. A wallet fill leaves the collateral mix,
+    // and so the premium, as it was.
+    fx.user_borrows(1.0).await?;
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let max = fx.max_fill().await;
+    let bank_only_max = fx.max_fill_at(I80F48::ZERO).await;
+    // Scenario guard: the premium shrinks the fit, which still sits strictly inside the order.
+    assert!(bank_only_max > max && max > 0);
+
+    let res = fx.fill_native(bank_only_max).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, max);
+    assert_eq!(order.remaining(), usdc(FLOAT) - max);
+    assert_eq!(fx.premium_apr().await, premium);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_banks_rate_plus_the_premium_must_sit_under_the_level() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.user_borrows(1.0).await?;
+
+    let rate_after = fx.rate_with().await(usdc(100.0));
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let level = level_over(rate_after + premium);
+    // Scenario guard: the bank's rate alone clears the refused level, so only the premium holds it.
+    assert!(rate_after < u32_to_milli(level - 1));
+
+    fx.set_levels(Some(level - 1), None).await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.set_levels(Some(level), None).await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_fill_is_held_to_the_premium_it_will_pay() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let rate_after = fx.rate_with().await(usdc(100.0));
+    // No debt yet, so no premium is on the books. The fill's own collateral prices it at 1%.
+    assert_eq!(fx.premium_apr().await, I80F48::ZERO);
+    fx.set_levels(Some(level_over(rate_after + u32_to_milli(apr(0.5)))), None)
+        .await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.set_levels(Some(level_over(rate_after + u32_to_milli(apr(1.5)))), None)
+        .await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deposit_stops_where_the_rate_plus_its_premium_meets_the_level() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        open_below: apr(3.0),
+        ..Default::default()
+    })
+    .await?;
+    // What is deposited pays 5% against USDC debt, over the 1% on SOL, so the premium climbs
+    // with the fill.
+    fx.price_destination_collateral(apr(5.0)).await?;
+    let premium_after = fx.premium_after_fill().await;
+    let max = fx.max_fill().await;
+    // Scenario guard: the fit ends inside the order, and the premium it pays is over SOL's 1%.
+    assert!(max > 0 && max < usdc(1_000.0));
+    assert!(premium_after(max) > u32_to_milli(apr(1.0)));
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    assert_eq!(fx.premium_apr().await, premium_after(max));
+    Ok(())
+}
+
+/// SOL has halved since an instruction last cached its price. The keeper's reader prices the
+/// collateral mix at the oracle, as the end of the open does, and sizes the fill to the atom.
+#[tokio::test]
+async fn a_keeper_prices_a_fills_premium_at_the_oracle_once_sol_has_moved() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        open_below: apr(3.0),
+        ..Default::default()
+    })
+    .await?;
+    fx.price_destination_collateral(apr(5.0)).await?;
+    let group_f = &fx.test_f.marginfi_group;
+    group_f.try_pulse_bank_price_cache(fx.sol()).await?;
+    fx.set_sol_price(5_000_000_000).await;
+    let cached: I80F48 = fx.sol().load().await.cache.last_oracle_price.into();
+    assert_eq!(cached, I80F48::from_num(10));
+
+    let premium_after = fx.premium_after_open().await;
+    let max = fx.max_fill_at_the_oracles().await;
+    // Scenario guard: the fit ends inside the order. Its exact size is asserted below.
+    assert!(max > 0 && max < usdc(1_000.0));
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    assert_eq!(fx.premium_apr().await, premium_after(max));
+    Ok(())
+}
+
+/// A keeper projects the premium a second fill leaves from the collateral mix the first fill
+/// left. The second fill's premium is the projection.
+#[tokio::test]
+async fn a_keeper_projects_the_premium_a_further_fill_leaves() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        open_below: apr(3.0),
+        ..Default::default()
+    })
+    .await?;
+    fx.price_destination_collateral(apr(5.0)).await?;
+    let max = fx.max_fill().await;
+    let first = max / 2;
+    fx.fill_native(first).await?;
+
+    let account = fx.account_f.load().await;
+    let group = fx.test_f.marginfi_group.load().await;
+    let clock = fx.test_f.get_clock().await;
+    let observed = fx.account_f.fetch_observation_accounts(vec![]).await;
+    let scratch = premium_scratch(&account, &group, &observed, &clock)?;
+    let (bank, destination) = (fx.usdc().load().await, fx.fetched(fx.dst().key).await);
+    let after_one_more = |amount| {
+        premium_apr_after_one_more(
+            &scratch,
+            &group,
+            &account,
+            &bank,
+            &destination,
+            amount,
+            &clock,
+        )
+    };
+    let premium = fx.premium_apr().await;
+    assert_eq!(after_one_more(0)?, premium);
+    let projected = after_one_more(max - first)?;
+    // Scenario guard: the deposit, priced over the collateral, raises the premium.
+    assert!(projected > premium);
+
+    fx.fill_native(max - first).await?;
+    assert_eq!(fx.order_state().await.filled, max);
+    assert_eq!(fx.premium_apr().await, projected);
+    Ok(())
+}
+
+/// A fill whose deposit pays more against a second debt than the collateral behind it
+/// is refused at any size. The order's own debt may pay more for the deposit, up to its level.
+#[test_case(-1, true, 0.0, true)]
+#[test_case(0, true, 200.0, true)]
+#[test_case(1, true, 0.0, false)]
+#[test_case(1, true, 200.0, false)]
+#[test_case(1, false, 0.0, true)]
+#[tokio::test]
+async fn a_fills_deposit_cannot_raise_the_premium_on_a_second_debt(
+    steps_over_the_average: i64,
+    second_debt_pays_premium: bool,
+    own_deposit_in_destination: f64,
+    fills: bool,
+) -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        ..Default::default()
+    })
+    .await?;
+    // What is deposited pays 5% against the order's USDC debt, over the 1% on SOL.
+    fx.price_destination_collateral(apr(5.0)).await?;
+    // $5,000 of SOL at 1% and $1,000 of the fixed-price token at 4% price the second debt at 1.5%.
+    fx.user_posts_fixed_collateral(apr(4.0)).await?;
+    fx.user_owes_a_second_debt(apr(1.0)).await?;
+    let average = fx.second_debt_premium_rate().await;
+    assert_eq!(average, apr(1.5));
+
+    if own_deposit_in_destination > 0.0 {
+        fx.user_tops_up_destination(own_deposit_in_destination)
+            .await?;
+    }
+    let destination_rate = (i64::from(average) + steps_over_the_average) as u32;
+    fx.price_destination_against_second_debt(destination_rate)
+        .await?;
+    fx.set_second_debt_premium(second_debt_pays_premium).await?;
+
+    if !fills {
+        for size in [usdc(10.0), usdc(1_000.0)] {
+            assert!(!fx.open_keeps_other_premiums(size).await);
+            let res = fx.fill_native(size).await;
+            assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRaisesPremium);
+        }
+        assert_eq!(fx.second_debt_premium_rate().await, average);
+        return Ok(());
+    }
+
+    // Three fills in a row, the order raised by its first size before each further one.
+    let fill = usdc(1_000.0);
+    for nth in 1..=3 {
+        fx.update(Some(fill * nth), None).await?;
+        let own_premium_after = fx.premium_after_fill().await;
+        let rate_after = fx.second_debt_premium_rate_after_fill().await;
+        // Scenario guard: the deposit costs the order's own debt more and the second debt no more.
+        // Both exact rates are asserted below.
+        assert!(
+            own_premium_after(fill) > own_premium_after(0) && rate_after(fill) <= rate_after(0)
+        );
+        // The keeper's readers judge the open as its end does.
+        assert!(fx.open_keeps_other_premiums(fill).await);
+        assert_eq!(fx.premium_after_open().await(fill), own_premium_after(fill));
+
+        fx.fill_native(fill).await?;
+        assert_eq!(fx.order_state().await.filled, fill * nth);
+        assert_eq!(fx.premium_apr().await, own_premium_after(fill));
+        assert_eq!(fx.second_debt_premium_rate().await, rate_after(fill));
+    }
+    Ok(())
+}
+
+/// What the borrower holds in the destination bank before the fill.
+enum InDestination {
+    Nothing,
+    Dust,
+    Deposit,
+}
+
+/// With the account's other collateral outside the premium's mix, a fill's first deposit would
+/// price a second debt that paid nothing. Dust under a share in the destination is no deposit.
+#[test_case(InDestination::Nothing, false)]
+#[test_case(InDestination::Dust, false)]
+#[test_case(InDestination::Deposit, true)]
+#[tokio::test]
+async fn a_fills_deposit_cannot_be_the_first_collateral_to_price_a_second_debt(
+    in_destination: InDestination,
+    fills: bool,
+) -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        destinations: 1,
+        ..Default::default()
+    })
+    .await?;
+    match in_destination {
+        InDestination::Nothing => {}
+        InDestination::Dust => {
+            let dust = fx.leave_dust_in_destination().await?;
+            // The balance stays open with shares in it, on neither side of the risk engine.
+            let balance = fx.destination_balance().await.unwrap();
+            assert_eq!(I80F48::from(balance.asset_shares), dust);
+            assert_eq!(balance.get_side(), None);
+        }
+        InDestination::Deposit => fx.user_tops_up_destination(1.0).await?,
+    }
+    fx.take_sol_out_of_the_premium_mix().await?;
+    fx.user_owes_a_second_debt(apr(1.0)).await?;
+    fx.price_destination_against_second_debt(apr(4.0)).await?;
+    fx.account_f.try_lending_account_pulse_health().await?;
+    let rate_after = fx.second_debt_premium_rate_after_fill().await;
+    let rate_before = fx.second_debt_premium_rate().await;
+    assert_eq!(rate_before, rate_after(0));
+    // Only the borrower's own deposit already prices the second debt.
+    assert_eq!(rate_before == 0, !fills);
+
+    let fill = usdc(1_000.0);
+    let res = fx.fill_native(fill).await;
+    if fills {
+        res?;
+        assert_eq!(fx.order_state().await.filled, fill);
+        assert_eq!(fx.second_debt_premium_rate().await, rate_after(fill));
+    } else {
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRaisesPremium);
+    }
+    assert_eq!(fx.second_debt_premium_rate().await, rate_before);
+    Ok(())
+}
+
+#[test_case(false; "the least that fits")]
+#[test_case(true; "the most that fits")]
+#[tokio::test]
+async fn a_fill_whose_deposit_dilutes_the_premium_fits_between_two_sizes(
+    most: bool,
+) -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        // $50 of SOL prices the first USDC of debt at the full 1%. What is deposited pays no
+        // premium, so every USDC of the fill dilutes it.
+        collateral: 5.0,
+        open_below: apr(0.97),
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let premium_after = fx.premium_after_fill().await;
+    let (least, max) = (fx.min_fill().await, fx.max_fill().await);
+    // Scenario guard: nothing under `least` fits, and the fit runs on past it inside the order.
+    assert!(least > 1 && max > least && max < usdc(100.0));
+
+    let res = fx.fill_native(least - 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    let fill = if most { max } else { least };
+    fx.fill_native(fill).await?;
+    assert_eq!(fx.order_state().await.filled, fill);
+    assert_eq!(fx.premium_apr().await, premium_after(fill));
+    Ok(())
+}
+
+/// An order on a bank lent out to 10%, whose destination is lent out to 50%: on the test
+/// curve the borrow costs 12% and the deposit is paid 30%, an 18% spread before the fill.
+async fn spread_setup(p: Params) -> anyhow::Result<BorrowOrderFixture> {
+    let fx = setup(Params {
+        destinations: 1,
+        utilize: 1_000.0,
+        ..p
+    })
+    .await?;
+    let destination = fx.dst().clone();
+    fx.lend_out(&destination, 1_000.0, 500.0).await?;
+    Ok(fx)
+}
+
+#[tokio::test]
+async fn a_fill_takes_no_more_than_keeps_the_spread_over_the_orders() -> anyhow::Result<()> {
+    let fx = spread_setup(Params {
+        open_below: 0,
+        open_spread: Some(apr(15.0)),
+        amount: 500.0,
+        ..Default::default()
+    })
+    .await?;
+    let max = fx.max_fill().await;
+    // Scenario guard: the fit sits strictly inside the order; its exact size is asserted below.
+    assert!(max > 0 && max < usdc(500.0));
+
+    let res = fx.fill_native(max + 1).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+    fx.fill_native(max).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, max);
+    assert_eq!(order.remaining(), usdc(500.0) - max);
+    Ok(())
+}
+
+/// The level and the spread each open the order on their own, and it stays shut with neither.
+#[tokio::test]
+async fn an_order_opens_on_its_level_or_on_its_spread() -> anyhow::Result<()> {
+    // The bank's 12% is over a 10% level, and the 18% spread is under a 25% one.
+    let (shut_level, shut_spread) = (apr(10.0), Some(apr(25.0)));
+    let p = |open_below: u32, open_spread: Option<u32>| Params {
+        open_below,
+        open_spread,
+        amount: 10.0,
+        ..Default::default()
+    };
+
+    let fx = spread_setup(p(shut_level, shut_spread)).await?;
+    let res = fx.fill(10.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    fx.set_spreads(Some(apr(5.0)), None).await?;
+    fx.fill(10.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(10.0));
+
+    let fx = spread_setup(p(shut_level, shut_spread)).await?;
+    fx.set_levels(Some(apr(50.0)), None).await?;
+    fx.fill(10.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(10.0));
+
+    // A spread compares the borrow with a deposit, which a wallet order does not make.
+    let wallet = setup(Params::default()).await?;
+    let res = wallet.set_spreads(Some(apr(5.0)), None).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderInvalidConfig);
+    Ok(())
+}
+
+/// An order that opens on its level and closes on a spread, or the other way round, can meet both
+/// at once. No open is taken while a close trigger is met.
+#[tokio::test]
+async fn an_open_is_refused_while_the_market_meets_a_close_trigger() -> anyhow::Result<()> {
+    let p = |p: Params| Params { amount: 10.0, ..p };
+
+    // The bank's 12% is under a 50% open level, and the 18% spread is under a 25% close spread.
+    let fx = spread_setup(p(Params {
+        open_below: apr(50.0),
+        close_spread: Some(apr(25.0)),
+        ..Default::default()
+    }))
+    .await?;
+    let res = fx.fill(10.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    fx.set_spreads(None, Some(apr(5.0))).await?;
+    fx.fill(10.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(10.0));
+
+    // The 18% spread is over a 5% open spread, and the bank's 12% is over a 10% close level.
+    let fx = spread_setup(p(Params {
+        open_below: 0,
+        open_spread: Some(apr(5.0)),
+        close_above: Some(apr(10.0)),
+        ..Default::default()
+    }))
+    .await?;
+    let res = fx.fill(10.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+    fx.set_levels(None, Some(apr(50.0))).await?;
+    fx.fill(10.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(10.0));
+    Ok(())
+}
+
+/// A fill moves both rates: its borrow raises what the bank charges and its deposit dilutes what
+/// the destination pays. It takes no more than leaves them clear of the order's close triggers.
+#[tokio::test]
+async fn a_fill_takes_no_more_than_keeps_clear_of_the_close_triggers() -> anyhow::Result<()> {
+    for triggers in [
+        // Opens on its level: sized by the spread the fill leaves, against a 15% close spread.
+        Params {
+            open_below: apr(50.0),
+            close_spread: Some(apr(15.0)),
+            ..Default::default()
+        },
+        // Opens on its spread: sized by the rate the fill leaves, against a 15% close level.
+        Params {
+            open_below: 0,
+            open_spread: Some(apr(1.0)),
+            close_above: Some(apr(15.0)),
+            ..Default::default()
+        },
+    ] {
+        let fx = spread_setup(Params {
+            amount: 500.0,
+            ..triggers
+        })
+        .await?;
+        let max = fx.max_fill().await;
+        // Scenario guard: the fit sits strictly inside the order; its exact size is asserted below.
+        assert!(max > 0 && max < usdc(500.0));
+
+        let res = fx.fill_native(max + 1).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderRateNotLowEnough);
+
+        fx.fill_native(max).await?;
+        assert_eq!(fx.order_state().await.filled, max);
+        // The position rests: neither close trigger is met by the rates the fill left.
+        let res = fx.close(1.0, false).await;
+        assert_custom_error!(
+            res.unwrap_err(),
+            MarginfiError::BorrowOrderRateNotHighEnough
+        );
+    }
+    Ok(())
+}
+
+/// With no close level, the position is repaid once the bank's rate has eaten the spread. The
+/// level and the spread each close on their own.
+#[tokio::test]
+async fn a_close_fires_once_the_spread_falls_under_the_orders() -> anyhow::Result<()> {
+    let fx = spread_setup(Params {
+        open_below: apr(50.0),
+        close_above: Some(apr(250.0)),
+        close_spread: Some(apr(5.0)),
+        amount: 10.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.fill(10.0).await?;
+    fx.user_tops_up_destination(10.0).await?;
+
+    // The spread still holds and the rate is far under the close level.
+    let res = fx.close(10.0, false).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderRateNotHighEnough
+    );
+
+    // Half the bank lent out costs about 65%, over what the deposit is paid and under the level.
+    let _driver = fx.spike_utilization(0.4).await?;
+    // Scenario guard: the close level is not what closes here. The close below runs on the spread.
+    assert!(fx.rate_with().await(0) < u32_to_milli(apr(250.0)));
+    let (owed, _) = fx.debt().await;
+    let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
+    fx.close(ui, true).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, 0);
+    assert_eq!(order.deposit_bank, Pubkey::default());
+    Ok(())
+}
+
+/// Only a keeper on the group's whitelist starts an open or a close. One taken off it is refused
+/// until it is added back.
+#[tokio::test]
+async fn only_a_whitelisted_keeper_fills_an_order() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let keeper = fx.keeper.pubkey();
+
+    let group_f = &fx.test_f.marginfi_group;
+    group_f
+        .try_configure_group_keeper(keeper, false, 0, None)
+        .await?;
+    let res = fx.fill(1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::KeeperNotWhitelisted);
+    assert_eq!(fx.order_state().await.filled, 0);
+    group_f
+        .try_configure_group_keeper(keeper, true, 0, None)
+        .await?;
+    fx.fill(1_000.0).await?;
+
+    let _driver = fx.come_due().await?;
+    let group_f = &fx.test_f.marginfi_group;
+    group_f
+        .try_configure_group_keeper(keeper, false, 0, None)
+        .await?;
+    let res = fx.close(1_000.0, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::KeeperNotWhitelisted);
+    assert_eq!(fx.deposited().await, I80F48::from_num(usdc(1_000.0)));
+    group_f
+        .try_configure_group_keeper(keeper, true, 0, None)
+        .await?;
+    fx.close(1_000.0, false).await?;
+    assert_eq!(fx.deposited().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_cannot_exceed_what_the_order_has_left() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let res = fx.fill(101.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderExceedsRemaining);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_deposits_into_the_destination_bank() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        destinations: 1,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    fx.fill(100.0).await?;
+
+    assert_eq!(fx.deposited().await, I80F48::from_num(usdc(100.0)));
+    let (_, shares) = fx.debt().await;
+    assert_eq!(
+        I80F48::from(fx.order_state().await.liability_shares),
+        shares
+    );
+
+    // The order's two balances are tagged as a borrow order's; the collateral is not its own.
+    let borrow = OrderTagType::Borrow as u8;
+    assert_eq!(fx.order_tag(fx.usdc().key).await, (1, borrow));
+    assert_eq!(fx.order_tag(fx.dst().key).await, (2, borrow));
+    assert_eq!(
+        fx.order_tag(fx.sol().key).await,
+        (0, OrderTagType::TpSl as u8)
+    );
+    Ok(())
+}
+
+/// A debt the account already owes in the order's bank is tagged by the first fill.
+#[tokio::test]
+async fn an_order_tags_its_balances_at_the_fill_and_not_when_placed() -> anyhow::Result<()> {
+    let p = || Params {
+        amount: 100.0,
+        ..Default::default()
+    };
+    let fx = setup(p()).await?;
+    fx.cancel().await?;
+    fx.user_borrows(10.0).await?;
+    fx.place_on(fx.usdc().key, &p()).await?;
+    assert_eq!(
+        fx.order_tag(fx.usdc().key).await,
+        (0, OrderTagType::TpSl as u8)
+    );
+
+    fx.fill(100.0).await?;
+    assert_eq!(
+        fx.order_tag(fx.usdc().key).await,
+        (1, OrderTagType::Borrow as u8)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn placement_refuses_a_bank_that_charges_an_origination_fee() -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let fixed = fx.test_f.get_bank(&BankMint::Fixed);
+
+    fx.set_origination_fee(fixed, I80F48::DELTA).await?;
+    let res = fx.place_on(fixed.key, &Params::default()).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+
+    fx.set_origination_fee(fixed, I80F48::ZERO).await?;
+    fx.place_on(fixed.key, &Params::default()).await?;
+    Ok(())
+}
+
+/// The smallest fee a bank can carry, and a typical 0.5%.
+#[test_case(I80F48::DELTA)]
+#[test_case(I80F48::from_num(0.005))]
+#[tokio::test]
+async fn an_open_is_refused_while_the_bank_charges_an_origination_fee(
+    fee: I80F48,
+) -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    fx.set_origination_fee(fx.usdc(), fee).await?;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+    assert_eq!(fx.order_state().await.filled, 0);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+
+    fx.set_origination_fee(fx.usdc(), I80F48::ZERO).await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    let (debt, _) = fx.debt().await;
+    assert_eq!(debt, I80F48::from_num(usdc(100.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_origination_fee_on_the_destination_bank_does_not_stop_an_open() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        destinations: 1,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    fx.set_origination_fee(fx.dst(), I80F48::from_num(0.005))
+        .await?;
+    fx.fill(100.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    assert_eq!(fx.deposited().await, I80F48::from_num(usdc(100.0)));
+    let (debt, _) = fx.debt().await;
+    assert_eq!(debt, I80F48::from_num(usdc(100.0)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_repays_while_the_bank_charges_an_origination_fee_and_no_open_follows(
+) -> anyhow::Result<()> {
+    let fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    fx.user_tops_up_destination(10.0).await?;
+
+    let (driver, driver_usdc) = fx.spike_utilization(0.8).await?;
+    fx.set_origination_fee(fx.usdc(), I80F48::from_num(0.005))
+        .await?;
+    let (owed, _) = fx.debt().await;
+    let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
+    fx.close(ui, true).await?;
+    assert_eq!(fx.order_state().await.filled, 0);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    let res = fx.fill(1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderOriginationFee);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wallet_fill_delivered_to_the_keeper_is_rejected() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let usdc_bank = fx.usdc();
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.keeper_usdc, 100.0).await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderWrongDestination);
+    Ok(())
+}
+
+/// Two listed banks: the first idle, the second lent out and paying a supply rate.
+async fn idle_and_paying(
+    premium: bool,
+) -> anyhow::Result<(BorrowOrderFixture, BankFixture, BankFixture)> {
+    let fx = setup(Params {
+        destinations: 2,
+        amount: 100.0,
+        premium,
+        ..Default::default()
+    })
+    .await?;
+    let (idle, paying) = (fx.destinations[0].clone(), fx.destinations[1].clone());
+    fx.lend_out(&paying, 1_000.0, 500.0).await?;
+    // Scenario guard: only the second bank pays anything. Each outcome is asserted exactly.
+    assert_eq!(fx.supply_rate_with(&idle, usdc(100.0)).await, I80F48::ZERO);
+    assert!(fx.supply_rate_with(&paying, usdc(100.0)).await > I80F48::ZERO);
+    Ok((fx, idle, paying))
+}
+
+/// A reverse order's first fill deposits into the first bank it lists, whatever the others pay.
+#[tokio::test]
+async fn a_first_fill_deposits_into_the_first_listed_bank() -> anyhow::Result<()> {
+    let (fx, idle, paying) = idle_and_paying(false).await?;
+
+    let res = fx.fill_into(&paying, 100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    assert_eq!(fx.order_state().await.deposit_bank, Pubkey::default());
+
+    fx.fill_into(&idle, 100.0).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.deposit_bank, idle.key);
+    assert_eq!(order.filled, usdc(100.0));
+    assert_eq!(fx.deposited_in(&idle).await, I80F48::from_num(usdc(100.0)));
+    assert_eq!(fx.deposited_in(&paying).await, I80F48::ZERO);
+    Ok(())
+}
+
+/// An order whose first listed bank is paused does not fill. Once the borrower lists another bank
+/// first, the next fill deposits there.
+#[tokio::test]
+async fn an_order_fills_once_a_bank_that_takes_deposits_is_listed_first() -> anyhow::Result<()> {
+    let (fx, idle, paying) = idle_and_paying(false).await?;
+    let paused = BankConfigOpt {
+        operational_state: Some(BankOperationalState::Paused),
+        ..Default::default()
+    };
+    idle.update_config(paused, None).await?;
+    let res = fx.fill_into(&idle, 100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankPaused);
+
+    fx.set_banks(&[paying.key, idle.key]).await?;
+    fx.fill_into(&paying, 100.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, paying.key);
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_fills_join_the_deposit_even_when_another_listed_bank_pays_more() -> anyhow::Result<()>
+{
+    let fx = setup(Params {
+        destinations: 2,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let (first, other) = (fx.destinations[0].clone(), fx.destinations[1].clone());
+    fx.fill_into(&first, 100.0).await?;
+
+    fx.lend_out(&other, 1_000.0, 500.0).await?;
+    fx.update(Some(usdc(250.0)), None).await?;
+    // Scenario guard: the other bank would now pay the next fill more.
+    assert!(
+        fx.supply_rate_with(&other, usdc(150.0)).await
+            > fx.supply_rate_with(&first, usdc(150.0)).await
+    );
+    let res = fx.fill_into(&other, 150.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+
+    fx.fill_into(&first, 150.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, first.key);
+    assert_eq!(fx.deposited_in(&first).await, I80F48::from_num(usdc(250.0)));
+    assert_eq!(fx.deposited_in(&other).await, I80F48::ZERO);
+    Ok(())
+}
+
+/// A full close clears the deposit bank, and the next open deposits into the first listed bank
+/// again, whatever the others pay by then.
+#[tokio::test]
+async fn a_full_close_clears_the_deposit_bank_and_the_next_open_uses_the_first_listed_again(
+) -> anyhow::Result<()> {
+    let fx = setup(Params {
+        destinations: 2,
+        ..round_trip()
+    })
+    .await?;
+    let (first, other) = (fx.destinations[0].clone(), fx.destinations[1].clone());
+    fx.fill_into(&first, 1_000.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, first.key);
+    fx.user_tops_up_destination(10.0).await?;
+
+    let (driver, driver_usdc) = fx.spike_utilization(0.8).await?;
+    let (owed, _) = fx.debt().await;
+    let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
+    fx.close_from(&first, ui, true).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, 0);
+    assert_eq!(order.deposit_bank, Pubkey::default());
+
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.lend_out(&other, 1_000.0, 500.0).await?;
+    let res = fx.fill_into(&other, 1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    fx.fill_into(&first, 1_000.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, first.key);
+    Ok(())
+}
+
+/// A fill prices the bank it deposits into, and no other.
+#[tokio::test]
+async fn a_fill_prices_the_bank_it_deposits_into() -> anyhow::Result<()> {
+    let (fx, idle, paying) = idle_and_paying(false).await?;
+    let fill = |amount: f64, priced: Vec<Pubkey>| {
+        let (fx, idle) = (&fx, &idle);
+        async move {
+            let usdc_bank = fx.usdc();
+            let opened = vec![usdc_bank.key, idle.key];
+            let ixs = [
+                fx.start_open_ix_into(Some(idle.key)),
+                fx.borrow_ix(usdc_bank, fx.keeper_usdc, amount).await,
+                fx.deposit_ix(idle, amount).await,
+                fx.end_open_ix_pricing(idle.key, opened, priced).await,
+            ];
+            fx.process(&ixs, &fx.keeper).await
+        }
+    };
+
+    let res = fill(100.0, vec![paying.key]).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderDestinationBankMissing
+    );
+    fill(100.0, vec![idle.key]).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(100.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_order_names_distinct_same_mint_banks_of_its_own_group() -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let group_f = &fx.test_f.marginfi_group;
+    let usdc_config = *DEFAULT_USDC_TEST_BANK_CONFIG;
+    let borrow_bank = add_usdc_bank(&fx.test_f, 902).await?.key;
+    let other_group = MarginfiGroupFixture::new(fx.test_f.context.clone()).await;
+    let foreign = other_group
+        .try_lending_pool_add_bank(&fx.test_f.usdc_mint, None, usdc_config, None)
+        .await?
+        .key;
+    let first = add_usdc_bank(&fx.test_f, 903).await?.key;
+    let second = add_usdc_bank(&fx.test_f, 904).await?.key;
+    let p = Params::default();
+
+    // One bank places a borrow order and two or more a reverse order.
+    for (listed, error) in [
+        (vec![borrow_bank], MarginfiError::BorrowOrderInvalidConfig),
+        (vec![fx.sol().key], MarginfiError::BorrowOrderInvalidConfig),
+        (vec![foreign], MarginfiError::InvalidGroup),
+        (vec![group_f.key], MarginfiError::InvalidBankAccount),
+        (vec![first, first], MarginfiError::BorrowOrderInvalidConfig),
+        (
+            vec![first, borrow_bank],
+            MarginfiError::BorrowOrderInvalidConfig,
+        ),
+        (vec![first, foreign], MarginfiError::InvalidGroup),
+    ] {
+        let res = fx.place_listing(borrow_bank, &listed, &p).await;
+        assert_custom_error!(res.unwrap_err(), error);
+    }
+    // A reverse order with one bank has nothing to choose between, and a borrow order takes one.
+    let reverse_with_one = fx.account_f.make_place_reverse_borrow_order_ix(
+        group_f,
+        borrow_bank,
+        fx.test_f.usdc_mint.key,
+        &[first],
+        marginfi::instruction::MarginfiAccountPlaceReverseBorrowOrder {
+            amount: usdc(p.amount),
+            open_below_apr: Some(p.open_below),
+            close_above_apr: None,
+            keeper_tip: None,
+            open_above_spread: None,
+            close_below_spread: None,
+            fill_to_health: None,
+            min_improvement: None,
+            rebalance_cooldown_seconds: None,
+        },
+    );
+    let mut borrow_order_with_two = fx.account_f.make_place_borrow_order_ix(
+        group_f,
+        borrow_bank,
+        first,
+        marginfi::instruction::MarginfiAccountPlaceBorrowOrder {
+            amount: usdc(p.amount),
+            open_below_apr: Some(p.open_below),
+            close_above_apr: None,
+            keeper_tip: None,
+            open_above_spread: None,
+            close_below_spread: None,
+            fill_to_health: None,
+        },
+    );
+    borrow_order_with_two
+        .accounts
+        .push(AccountMeta::new_readonly(second, false));
+    for ix in [reverse_with_one, borrow_order_with_two] {
+        let res = fx.process(&[ix], &fx.payer()).await;
+        assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderInvalidConfig);
+    }
+
+    fx.place_listing(borrow_bank, &[first, second], &p).await?;
+    let order = fx
+        .account_f
+        .load_borrow_order(fx.account_f.borrow_order_pda(borrow_bank))
+        .await;
+    assert!(order.is_reverse());
+    assert_eq!(order.destinations(), [first, second]);
+    assert_eq!(order.deposit_bank, Pubkey::default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_that_deposits_a_fraction_is_rejected() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        destinations: 1,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let usdc_bank = fx.usdc();
+    let dst = fx.dst();
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.keeper_usdc, 100.0).await,
+        fx.deposit_ix(dst, 0.000001).await,
+        fx.end_open_ix(vec![usdc_bank.key, dst.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillMismatch);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_borrow_leg_on_another_bank_is_rejected() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let usdc_bank = fx.usdc();
+    let stray = fx.sol().mint.create_empty_token_account().await.key;
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.owner_usdc, 100.0).await,
+        fx.borrow_ix(fx.sol(), stray, 1.0).await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leg_on_another_account_is_rejected() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+
+    // A second account the keeper itself owns, so the leg's own signer check passes.
+    let other = MarginfiAccountFixture::new_with_authority(
+        fx.test_f.context.clone(),
+        &fx.test_f.marginfi_group.key,
+        &fx.keeper,
+    )
+    .await;
+    let other_sol = fx
+        .sol()
+        .mint
+        .create_token_account_and_mint_to_with_owner(&fx.keeper.pubkey(), 10.0)
+        .await;
+    other
+        .try_bank_deposit_with_authority(other_sol.key, fx.sol(), 10.0, None, &fx.keeper)
+        .await?;
+
+    let usdc_bank = fx.usdc();
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.owner_usdc, 100.0).await,
+        fx.borrow_ix_for(&other, usdc_bank, fx.keeper_usdc, 1.0)
+            .await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderForeignAccountLeg
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn deposit_legs_are_bound_to_the_destination() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let usdc_bank = fx.usdc();
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.owner_usdc, 100.0).await,
+        fx.deposit_ix(fx.sol(), 0.1).await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+
+    let fx = setup(Params {
+        destinations: 1,
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let usdc_bank = fx.usdc();
+    let ixs = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.keeper_usdc, 100.0).await,
+        fx.deposit_ix(fx.sol(), 0.1).await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_sandwich_is_rejected() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    let usdc_bank = fx.usdc();
+
+    let no_end = [
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.owner_usdc, 100.0).await,
+    ];
+    let res = fx.process(&no_end, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::EndNotLast);
+
+    let two_starts = [
+        fx.start_open_ix(),
+        fx.start_open_ix(),
+        fx.borrow_ix(usdc_bank, fx.owner_usdc, 100.0).await,
+        fx.end_open_ix(vec![usdc_bank.key]).await,
+    ];
+    let res = fx.process(&two_starts, &fx.keeper).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderMalformedSandwich
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_update_respects_the_filled_amount_and_the_close_rules() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.fill(100.0).await?;
+
+    let res = fx.update(Some(usdc(50.0)), None).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderExceedsRemaining);
+    let res = fx.update(None, Some(apr(150.0))).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCloseSide);
+
+    let mut fx = setup(Params {
+        destinations: 1,
+        ..Default::default()
+    })
+    .await?;
+    let _driver = fx.open_then_spike().await?;
+    let res = fx.close(1_000.0, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCloseSide);
+
+    fx.update(None, Some(apr(150.0))).await?;
+    assert!(fx.order_state().await.has_close_side());
+    fx.update(None, Some(0)).await?;
+    assert!(!fx.order_state().await.has_close_side());
+    let res = fx.close(1_000.0, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCloseSide);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_integration_bank_cannot_be_the_borrow_bank() -> anyhow::Result<()> {
+    let setup = TestFixture::setup_kamino_bank(Some(TestSettings {
+        banks: vec![TestBankSetting {
+            mint: BankMint::Sol,
+            config: None,
+        }],
+        protocol_fees: false,
+    }))
+    .await;
+    let account_f = setup.test_f.create_marginfi_account().await;
+    let payer = setup.test_f.context.borrow().payer.insecure_clone();
+    let bank = setup.bank_f.key;
+    let ix = account_f.make_place_wallet_borrow_order_ix(
+        &setup.test_f.marginfi_group,
+        bank,
+        None,
+        marginfi::instruction::MarginfiAccountPlaceWalletBorrowOrder {
+            amount: 1_000_000,
+            open_below_apr: Some(apr(100.0)),
+            close_above_apr: None,
+            keeper_tip: None,
+            max_slippage: None,
+            fill_to_health: None,
+        },
+    );
+    let blockhash = setup.test_f.get_latest_blockhash().await;
+    let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], blockhash);
+    let res = setup.test_f.banks_client().process_transaction(tx).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderUnsupportedBank);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_passes_health_only_once_the_deposit_counts() -> anyhow::Result<()> {
+    // $500 of SOL against a $600 borrow: short on its own, covered once the $600 is deposited.
+    let fx = setup(Params {
+        destinations: 1,
+        collateral: 50.0,
+        amount: 600.0,
+        ..Default::default()
+    })
+    .await?;
+
+    let stray = fx.usdc().mint.create_empty_token_account().await.key;
+    let plain = fx.account_f.try_bank_borrow(stray, fx.usdc(), 600.0).await;
+    assert_custom_error!(plain.unwrap_err(), MarginfiError::RiskEngineInitRejected);
+
+    fx.fill(600.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(600.0));
+    Ok(())
+}
+
+/// Opens run back to back and a close follows, each paid by its share of the order's amount, as
+/// far as the fee pool can spend.
+#[tokio::test]
+async fn a_fill_tips_the_keeper_by_its_share_of_the_order() -> anyhow::Result<()> {
+    let tip = 1_000_000;
+    let fx = setup(Params {
+        keeper_tip: tip,
+        amount: 200.0,
+        ..round_trip()
+    })
+    .await?;
+    let (pool, keeper) = (fx.account_f.rebalance_fee_pool_pda(), fx.keeper.pubkey());
+    let rent_floor = fx
+        .test_f
+        .banks_client()
+        .get_rent()
+        .await?
+        .minimum_balance(0);
+    let fee = fx.tx_fee().await;
+
+    // A quarter of the order earns a quarter of the tip, and the pool holds an eighth.
+    fx.top_up_fee_pool(tip / 8).await?;
+    let before = fx.lamports(keeper).await;
+    fx.fill(50.0).await?;
+    assert_eq!(fx.lamports(pool).await, rent_floor);
+    assert_eq!(fx.lamports(keeper).await, before + tip / 8 - fee);
+
+    fx.top_up_fee_pool(3 * tip).await?;
+    let before = fx.lamports(keeper).await;
+    fx.fill(150.0).await?;
+    let opened = tip * usdc(150.0) / usdc(200.0);
+    assert_eq!(fx.lamports(pool).await, rent_floor + 3 * tip - opened);
+    assert_eq!(fx.lamports(keeper).await, before + opened - fee);
+
+    let _driver = fx.spike_utilization(0.8).await?;
+    let before = fx.lamports(keeper).await;
+    fx.close(100.0, false).await?;
+    let closed = tip * usdc(100.0) / usdc(200.0);
+    assert_eq!(
+        fx.lamports(pool).await,
+        rent_floor + 3 * tip - opened - closed
+    );
+    assert_eq!(fx.lamports(keeper).await, before + closed - fee);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_repays_from_the_destination_once_the_rate_rises_over_the_level(
+) -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let _driver = fx.open_then_spike().await?;
+    let (owed, shares_before) = fx.debt().await;
+    // Scenario guard: the curve's compounding is asserted exactly through the shares below.
+    assert!(owed > I80F48::from_num(usdc(1_000.0)));
+    let repaid_shares = fx
+        .usdc()
+        .load()
+        .await
+        .get_liability_shares(I80F48::from_num(usdc(1_000.0)))?;
+    let expected_filled = fx.filled_after_repaying(usdc(1_000.0)).await;
+
+    fx.close(1_000.0, false).await?;
+
+    let order = fx.order_state().await;
+    let (_, shares) = fx.debt().await;
+    assert_eq!(shares, shares_before - repaid_shares);
+    assert_eq!(I80F48::from(order.liability_shares), shares);
+    assert_eq!(order.filled, expected_filled);
+    assert_eq!(order.remaining(), usdc(1_000.0) - expected_filled);
+    assert_eq!(fx.deposited().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_before_the_rate_rises_is_refused() -> anyhow::Result<()> {
+    let fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+
+    let res = fx.close(1_000.0, false).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderRateNotHighEnough
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_fires_once_the_rate_plus_the_premium_rises_over_the_level() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        premium: true,
+        destinations: 1,
+        open_below: apr(5.0),
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.fill(100.0).await?;
+
+    let spot = fx.rate_with().await(0);
+    let premium = fx.premium_apr().await;
+    assert_eq!(premium, fx.premium_after_fill().await(0));
+    let level = level_under(spot + premium);
+    // Scenario guard: the bank's rate alone sits under the level, so only the premium closes it.
+    assert!(spot < u32_to_milli(level));
+
+    fx.set_levels(Some(apr(0.5)), Some(level + 1)).await?;
+    let res = fx.close(100.0, false).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderRateNotHighEnough
+    );
+
+    fx.set_levels(None, Some(level)).await?;
+    fx.close(100.0, false).await?;
+    let (_, shares) = fx.debt().await;
+    assert_eq!(
+        I80F48::from(fx.order_state().await.liability_shares),
+        shares
+    );
+    assert_eq!(fx.deposited().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_close_clears_the_debt_and_the_order_can_open_again() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    fx.user_tops_up_destination(10.0).await?;
+
+    let (driver, driver_usdc) = fx.come_due().await?;
+    let (owed, _) = fx.debt().await;
+    let ui = owed.floor().to_num::<u64>() as f64 / 1e6;
+    fx.close(ui, true).await?;
+
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, 0);
+    assert_eq!(I80F48::from(order.liability_shares), I80F48::ZERO);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+    assert_eq!(
+        fx.deposited().await,
+        I80F48::from_num(usdc(1_010.0) - usdc(ui))
+    );
+
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    fx.fill(1_000.0).await?;
+    assert_eq!(fx.order_state().await.filled, usdc(1_000.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_repays_only_what_the_order_opened() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    let own = fx.usdc().mint.create_empty_token_account().await.key;
+    fx.account_f.try_bank_borrow(own, fx.usdc(), 500.0).await?;
+    fx.user_tops_up_destination(600.0).await?;
+
+    let _driver = fx.spike_utilization(0.75).await?;
+    fx.advance(SIX_HOURS).await;
+    let res = fx.close(1_200.0, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderExceedsRemaining);
+
+    let (_, shares_before) = fx.debt().await;
+    let bank = fx.usdc().load().await;
+    let order_shares_before = I80F48::from(fx.order_state().await.liability_shares);
+    let repaid = bank
+        .get_liability_amount(order_shares_before)?
+        .floor()
+        .to_num::<u64>();
+    let repaid_shares = bank.get_liability_shares(I80F48::from_num(repaid))?;
+    fx.close(repaid as f64 / 1e6, false).await?;
+
+    let (_, shares) = fx.debt().await;
+    assert_eq!(shares, shares_before - repaid_shares);
+    assert_eq!(
+        I80F48::from(fx.order_state().await.liability_shares),
+        order_shares_before - repaid_shares
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_on_a_premium_active_bank_balances() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        premium: true,
+        ..round_trip()
+    })
+    .await?;
+    let _driver = fx.open_then_spike().await?;
+    let premium_before: I80F48 = fx.usdc().load().await.collected_premium_outstanding.into();
+    let accrued = fx.premium_accrued().await;
+    // Scenario guard: the premium exceeds the dust allowance. Its exact size is asserted below.
+    assert!(accrued > I80F48::from_num(BORROW_ORDER_FILL_DUST_ATOMS));
+    let (_, shares_before) = fx.debt().await;
+
+    fx.close(1_000.0, false).await?;
+
+    let bank = fx.usdc().load().await;
+    let premium_settled = I80F48::from(bank.collected_premium_outstanding) - premium_before;
+    assert_eq!(premium_settled, accrued);
+    let (_, shares) = fx.debt().await;
+    let principal = I80F48::from_num(usdc(1_000.0)) - premium_settled;
+    assert_eq!(
+        shares,
+        shares_before - bank.get_liability_shares(principal)?
+    );
+    assert_eq!(
+        I80F48::from(fx.order_state().await.liability_shares),
+        shares
+    );
+    assert_eq!(fx.deposited().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_is_not_counted_against_the_destination_outflow_limit() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let _driver = fx.open_then_spike().await?;
+    let payer = fx.payer();
+    fx.test_f
+        .marginfi_group
+        .try_update_with_flow_admin(
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+            payer.pubkey(),
+        )
+        .await?;
+    let limit = Instruction {
+        program_id: marginfi::ID,
+        accounts: marginfi::accounts::ConfigureBankRateLimits {
+            group: fx.test_f.marginfi_group.key,
+            admin: payer.pubkey(),
+            bank: fx.dst().key,
+            instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+        }
+        .to_account_metas(Some(true)),
+        data: marginfi::instruction::ConfigureBankRateLimits {
+            hourly_max_outflow: Some(usdc(500.0)),
+            daily_max_outflow: None,
+        }
+        .data(),
+    };
+    fx.process(&[limit], &payer).await?;
+
+    let res = fx.user_withdraws_from_destination(1_000.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BankHourlyRateLimitExceeded);
+    fx.close(1_000.0, false).await?;
+    assert_eq!(fx.deposited().await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_after_a_hand_repayment_empties_the_order() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    let own = fx.usdc().mint.create_token_account_and_mint_to(400.0).await;
+    fx.account_f
+        .try_bank_repay(own.key, fx.usdc(), 400.0, None)
+        .await?;
+
+    let _driver = fx.come_due().await?;
+    let (owed, _) = fx.debt().await;
+    fx.close(owed.floor().to_num::<u64>() as f64 / 1e6, true)
+        .await?;
+
+    let order = fx.order_state().await;
+    assert_eq!(order.filled, 0);
+    assert_eq!(I80F48::from(order.liability_shares), I80F48::ZERO);
+    assert_eq!(fx.debt().await, (I80F48::ZERO, I80F48::ZERO));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_after_the_spike_has_passed_is_refused() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let (driver, driver_usdc) = fx.open_then_spike().await?;
+    driver
+        .try_bank_repay(driver_usdc, fx.usdc(), 0, Some(true))
+        .await?;
+    let res = fx.close(1_000.0, false).await;
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::BorrowOrderRateNotHighEnough
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_close_with_nothing_opened_is_refused() -> anyhow::Result<()> {
+    let fx = setup(round_trip()).await?;
+    let _driver = fx.spike_utilization(0.9).await?;
+    let res = fx.close(1.0, false).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNothingToClose);
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_legs_are_bound_to_the_order() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let _driver = fx.open_then_spike().await?;
+    let usdc_bank = fx.usdc();
+    let dst = fx.dst();
+
+    // Withdrawing collateral from another bank.
+    let ixs = [
+        fx.start_close_ix(),
+        fx.withdraw_ix(fx.sol(), 1.0).await,
+        fx.repay_ix(usdc_bank, 1_000.0, false).await,
+        fx.end_close_ix(vec![]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderLegBankMismatch);
+
+    // Taking more from the destination than is repaid.
+    let ixs = [
+        fx.start_close_ix(),
+        fx.withdraw_ix(dst, 1_000.0).await,
+        fx.repay_ix(usdc_bank, 990.0, false).await,
+        fx.end_close_ix(vec![]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderFillMismatch);
+
+    // Borrowing inside a close.
+    let ixs = [
+        fx.start_close_ix(),
+        fx.withdraw_ix(dst, 1_000.0).await,
+        fx.borrow_ix(usdc_bank, fx.keeper_usdc, 1.0).await,
+        fx.repay_ix(usdc_bank, 1_000.0, false).await,
+        fx.end_close_ix(vec![]).await,
+    ];
+    let res = fx.process(&ixs, &fx.keeper).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::ForbiddenIx);
+    Ok(())
+}
+
+/// Both ends finish on a passing health check, which clears the account's liquidation tag as a
+/// direct borrow or withdraw does.
+#[tokio::test]
+async fn a_fill_clears_the_liquidation_tag() -> anyhow::Result<()> {
+    let fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    fx.fill(100.0).await?;
+    fx.tag_for_liquidation(&[fx.sol()]).await?;
+    assert_eq!(fx.account_f.load().await.liquidation_tagged_at, fx.now);
+    fx.update(Some(usdc(250.0)), None).await?;
+    fx.fill(150.0).await?;
+    assert_eq!(fx.account_f.load().await.liquidation_tagged_at, 0);
+
+    let mut fx = setup(round_trip()).await?;
+    let _driver = fx.open_then_spike().await?;
+    fx.tag_for_liquidation(&[fx.sol(), fx.dst()]).await?;
+    assert_eq!(fx.account_f.load().await.liquidation_tagged_at, fx.now);
+    fx.close(1_000.0, false).await?;
+    assert_eq!(fx.account_f.load().await.liquidation_tagged_at, 0);
+    Ok(())
+}
+
+/// The borrow leg defers the circuit-breaker price gate to `end_borrow_order_open`: with the
+/// collateral's live price jumped past the breaker's first deviation tier, the fill reverts.
+#[tokio::test]
+async fn a_fill_end_cb_gate_rejects_a_price_jump() -> anyhow::Result<()> {
+    let mut fx = setup(Params {
+        amount: 100.0,
+        ..Default::default()
+    })
+    .await?;
+    // Enable the breaker on the SOL bank, then pulse at $10 to seed its reference.
+    fx.sol().update_config(standard_cb_config(), None).await?;
+    let group_f = &fx.test_f.marginfi_group;
+    group_f.try_pulse_bank_price_cache(fx.sol()).await?;
+
+    // Jump SOL to $11: a 1000 bps move past the 500 bps first tier.
+    fx.advance(1).await;
+    fx.test_f
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, 11_000_000_000, 0, fx.now)
+        .await;
+    let res = fx.fill(100.0).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::CircuitBreakerPriceJump);
+    assert_eq!(fx.order_state().await.filled, 0);
+    Ok(())
+}
+
+#[test_case(true; "a cancel")]
+#[test_case(false; "a close")]
+#[tokio::test]
+async fn removing_an_order_rejects_transient_state(cancel: bool) -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    let mut account = fx.account_f.load().await;
+
+    for (flag, error) in [
+        (
+            ACCOUNT_IN_RECEIVERSHIP,
+            MarginfiError::UnexpectedLiquidationState,
+        ),
+        (
+            ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+            MarginfiError::UnexpectedLiquidationState,
+        ),
+        (ACCOUNT_IN_FLASHLOAN, MarginfiError::AccountInFlashloan),
+        (
+            ACCOUNT_IN_ORDER_EXECUTION,
+            MarginfiError::UnexpectedOrderExecutionState,
+        ),
+        (ACCOUNT_IN_REBALANCE, MarginfiError::IllegalAction),
+        (ACCOUNT_IN_BORROW_ORDER, MarginfiError::IllegalAction),
+    ] {
+        account.account_flags = flag;
+        fx.account_f.set_account(&account).await?;
+        let res = fx.remove_with(None, cancel).await;
+        assert_custom_error!(res.unwrap_err(), error);
+        assert!(fx.test_f.try_load(&fx.order).await?.is_some());
+        assert_eq!(fx.account_f.load().await.active_orders, 1);
+    }
+
+    account.account_flags = 0;
+    fx.account_f.set_account(&account).await?;
+    fx.remove_with(None, cancel).await?;
+    assert!(fx.test_f.try_load(&fx.order).await?.is_none());
+    assert_eq!(fx.account_f.load().await.active_orders, 0);
+    Ok(())
+}
+
+/// A cancel is for an order that holds no borrow. One that does is closed instead.
+#[tokio::test]
+async fn a_cancel_takes_only_an_order_that_holds_no_borrow() -> anyhow::Result<()> {
+    let fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    let res = fx.cancel().await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderHoldsBorrow);
+    assert_eq!(fx.account_f.load().await.active_orders, 1);
+
+    // The borrower repays all of it by hand: the order's books still show the fill, and it holds
+    // nothing a close could repay.
+    let own = fx
+        .usdc()
+        .mint
+        .create_token_account_and_mint_to(2_000.0)
+        .await;
+    fx.account_f
+        .try_bank_repay(own.key, fx.usdc(), 0.0, Some(true))
+        .await?;
+    assert_eq!(fx.order_state().await.filled, usdc(1_000.0));
+    fx.cancel().await?;
+    assert!(fx.test_f.try_load(&fx.order).await?.is_none());
+    assert_eq!(fx.account_f.load().await.active_orders, 0);
+    Ok(())
+}
+
+/// A close removes the order and leaves the borrow, the deposit and their tags where they are.
+#[tokio::test]
+async fn closing_an_order_leaves_the_account_as_it_is() -> anyhow::Result<()> {
+    let fx = setup(round_trip()).await?;
+    fx.fill(1_000.0).await?;
+    let payer = fx.payer();
+    let balances = fx.account_f.load().await.lending_account.balances;
+    let rent = fx.lamports(fx.order).await;
+    let payer_before = fx.lamports(payer.pubkey()).await;
+
+    fx.close_order().await?;
+    assert!(fx.test_f.try_load(&fx.order).await?.is_none());
+    let account = fx.account_f.load().await;
+    assert_eq!(account.active_orders, 0);
+    assert_eq!(account.lending_account.balances, balances);
+    let borrow = OrderTagType::Borrow as u8;
+    assert_eq!(fx.order_tag(fx.usdc().key).await, (1, borrow));
+    assert_eq!(fx.order_tag(fx.dst().key).await, (2, borrow));
+    assert_eq!(
+        fx.lamports(payer.pubkey()).await,
+        payer_before + rent - fx.tx_fee().await
+    );
+
+    // No keeper closes the position once its order is gone.
+    let _driver = fx.spike_utilization(0.8).await?;
+    let res = fx.process(&[fx.start_close_ix()], &fx.keeper).await;
+    assert_anchor_error!(res.unwrap_err(), ErrorCode::AccountOwnedByWrongProgram);
+    Ok(())
+}
+
+/// An order with one bank takes another while it holds no deposit. Once it holds one, it stays.
+#[tokio::test]
+async fn an_order_swaps_its_one_bank_while_it_holds_no_deposit() -> anyhow::Result<()> {
+    let mut fx = setup(round_trip()).await?;
+    let (first, spare) = (fx.dst().clone(), add_usdc_bank(&fx.test_f, 902).await?);
+    fx.set_banks(&[spare.key]).await?;
+    assert_eq!(fx.order_state().await.destinations(), [spare.key]);
+
+    // One bank, and one the order could have been placed with.
+    for (banks, error) in [
+        (
+            vec![first.key, spare.key],
+            MarginfiError::BorrowOrderInvalidConfig,
+        ),
+        (vec![fx.usdc().key], MarginfiError::BorrowOrderInvalidConfig),
+        (vec![fx.sol().key], MarginfiError::BorrowOrderInvalidConfig),
+        (vec![fx.order], MarginfiError::InvalidBankAccount),
+    ] {
+        let res = fx.set_banks(&banks).await;
+        assert_custom_error!(res.unwrap_err(), error);
+    }
+
+    fx.destinations = vec![spare.clone()];
+    fx.fill(1_000.0).await?;
+    assert_eq!(fx.order_state().await.deposit_bank, spare.key);
+    let res = fx.set_banks(&[first.key]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderInvalidConfig);
+    // Naming the bank it already has changes nothing.
+    fx.set_banks(&[spare.key]).await?;
+
+    // With the deposit withdrawn by hand the bank is free to change again.
+    fx.user_empties(&spare).await?;
+    fx.set_banks(&[first.key]).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.destinations(), [first.key]);
+    assert_eq!(order.deposit_bank, Pubkey::default());
+    Ok(())
+}
+
+/// An update gives a wallet order its close side, changes the bank it sells, and takes the close
+/// side away again.
+#[tokio::test]
+async fn an_update_sets_and_drops_a_wallet_orders_close_side() -> anyhow::Result<()> {
+    let fx = setup(Params::default()).await?;
+    fx.fill(1_000.0).await?;
+    let (sol, fixed) = (fx.sol().key, fx.fixed().key);
+    let closing = marginfi::instruction::MarginfiAccountUpdateBorrowOrder {
+        close_above_apr: Some(apr(150.0)),
+        max_slippage: Some(slippage(1.0)),
+        ..no_update()
+    };
+
+    // A close level needs the bank to sell, which the account must hold a deposit in.
+    let res = fx.update_with(closing.clone(), None).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCloseSide);
+    let res = fx.update_naming(closing.clone(), None, &[fixed]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCollateral);
+    let res = fx
+        .update_naming(closing.clone(), None, &[fx.usdc().key])
+        .await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCollateral);
+    let res = fx.set_banks(&[sol]).await;
+    assert_custom_error!(res.unwrap_err(), MarginfiError::BorrowOrderNoCloseSide);
+
+    fx.update_naming(closing, None, &[sol]).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.collateral_bank, sol);
+    assert_eq!(order.max_slippage, slippage(1.0));
+    // The order holds a borrow, so the collateral is pinned at once.
+    let borrow = OrderTagType::Borrow as u8;
+    assert_eq!(fx.order_tag(sol).await, (2, borrow));
+
+    // Another bank the account holds a deposit in takes its place.
+    let own = fx
+        .fixed()
+        .mint
+        .create_token_account_and_mint_to(500.0)
+        .await;
+    fx.account_f
+        .try_bank_deposit(own.key, fx.fixed(), 500.0, None)
+        .await?;
+    fx.set_banks(&[fixed]).await?;
+    assert_eq!(fx.order_state().await.collateral_bank, fixed);
+    assert_eq!(fx.order_tag(fixed).await, (3, borrow));
+
+    // Without a close level there is nothing to sell for.
+    fx.update(None, Some(0)).await?;
+    let order = fx.order_state().await;
+    assert_eq!(order.collateral_bank, Pubkey::default());
+    assert_eq!(order.max_slippage, 0);
+    assert!(!order.has_close_side());
+    Ok(())
+}

@@ -60,12 +60,14 @@
 use anchor_lang::prelude::*;
 use fixed::types::I80F48;
 pub use marginfi_type_crate::types::premium_elapsed_seconds;
-use marginfi_type_crate::types::{
-    u32_to_milli, Balance, BalanceSide, MarginfiAccount, MarginfiGroup,
-    MAX_LENDING_ACCOUNT_BALANCES,
+use marginfi_type_crate::{
+    constants::EMPTY_BALANCE_THRESHOLD,
+    types::{
+        Balance, BalanceSide, Bank, MarginfiAccount, MarginfiGroup, MAX_LENDING_ACCOUNT_BALANCES,
+    },
 };
 
-use crate::{math_error, prelude::MarginfiResult};
+use crate::{errors::MarginfiError, math_error, prelude::MarginfiResult};
 
 /// `PremiumScratchEntry.flags`: entry is a collateral leg.
 pub const SCRATCH_ASSET: u8 = 1 << 0;
@@ -95,10 +97,9 @@ pub struct PremiumScratchEntry {
     /// Liability legs: the bank's `premium_activated_at` accrual clamp. Zero for asset legs.
     pub activated_at: i64,
     pub premium_tag: u16,
-    /// Liability legs: RAW index into `lending_account.balances` (not the active-only
-    /// ordinal, so inactive holes cannot misaddress). INVARIANT: no `sort_balances` between
-    /// scratch collection and the snapshot write; closed balances are caught by write-time
-    /// revalidation.
+    /// RAW index into `lending_account.balances` (not the active-only ordinal, so inactive holes
+    /// cannot misaddress). INVARIANT: no `sort_balances` between scratch collection and the
+    /// snapshot write; closed balances are caught by write-time revalidation.
     pub balance_index: u8,
     /// `SCRATCH_*` bit flags; 0 = unused slot.
     pub flags: u8,
@@ -161,6 +162,61 @@ impl PremiumScratch {
             && self.entries[..self.count]
                 .iter()
                 .any(|e| e.is_liability() && e.is_premium_active())
+    }
+
+    /// The collateral mix as `(usd_value, premium_tag)` legs.
+    pub fn collateral_legs(&self) -> impl Iterator<Item = (I80F48, u16)> + '_ {
+        self.entries[..self.count]
+            .iter()
+            .filter(|e| e.is_asset())
+            .map(|e| (e.value, e.premium_tag))
+    }
+
+    /// The collateral leg of the balance at `balance_index`.
+    pub(crate) fn collateral_at(&self, balance_index: usize) -> Option<&PremiumScratchEntry> {
+        self.entries[..self.count]
+            .iter()
+            .find(|e| e.is_asset() && e.balance_index as usize == balance_index)
+    }
+
+    /// Whether a deposit into the collateral at `balance_index`, which held `held_before` shares,
+    /// cannot have raised the rate of a premium-active debt other than the one at balance `except`.
+    pub fn deposit_cannot_raise_premium(
+        &self,
+        group: &MarginfiGroup,
+        balance_index: Option<usize>,
+        held_before: I80F48,
+        except: Option<usize>,
+    ) -> MarginfiResult<bool> {
+        let Some(deposit) = balance_index.and_then(|index| self.collateral_at(index)) else {
+            return Ok(true);
+        };
+        if deposit.value <= I80F48::ZERO {
+            return Ok(true);
+        }
+        // The mix before the deposit, which counted the balance only from one share up. A leg's
+        // size does not move the answer, only its presence.
+        let opened = held_before < EMPTY_BALANCE_THRESHOLD;
+        let before = || {
+            self.entries[..self.count]
+                .iter()
+                .filter(|e| e.is_asset() && !(opened && e.balance_index == deposit.balance_index))
+                .map(|e| (e.value, e.premium_tag))
+        };
+        for debt in &self.entries[..self.count] {
+            if !(debt.is_liability() && debt.is_premium_active())
+                || Some(debt.balance_index as usize) == except
+            {
+                continue;
+            }
+            let cannot_raise = group
+                .deposit_cannot_raise_premium(before(), deposit.premium_tag, debt.premium_tag)
+                .ok_or_else(math_error!())?;
+            if !cannot_raise {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -263,8 +319,8 @@ pub trait MarginfiAccountPremiumImpl {
     /// dilute-then-supply-a-bad-oracle rate freeze without blocking the action itself.
     /// * Pass `true` ONLY where the account's own authority signs and picks the oracles: the
     ///   five withdraw paths, the gate-guarded borrow/flashloan-end, and the LIQUIDATOR's own
-    ///   refresh in `lending_account_liquidate`. Where a third party picks the oracles (pulse,
-    ///   the liquidatee's refresh, order/rebalance end) a hostile caller could feed a bad
+    ///   refresh in `lending_account_liquidate`. Where a third party picks the oracles (pulse, the
+    ///   liquidatee's refresh, order/rebalance/borrow-order end) a hostile caller could feed a bad
     ///   oracle and ratchet a victim's rate — those must pass `false`.
     fn update_premium_snapshots(
         &mut self,
@@ -273,6 +329,10 @@ pub trait MarginfiAccountPremiumImpl {
         now: u64,
         ratchet_on_incomplete: bool,
     ) -> MarginfiResult;
+
+    /// The variable-borrow premium APR the account pays on its debt in `bank`. Zero with no
+    /// balance there.
+    fn premium_apr_in(&self, bank: &AccountLoader<Bank>) -> MarginfiResult<I80F48>;
 }
 
 impl MarginfiAccountPremiumImpl for MarginfiAccount {
@@ -284,6 +344,16 @@ impl MarginfiAccountPremiumImpl for MarginfiAccount {
         ratchet_on_incomplete: bool,
     ) -> MarginfiResult {
         update_premium_snapshots_internal(self, group, scratch, now, ratchet_on_incomplete)
+    }
+
+    fn premium_apr_in(&self, bank: &AccountLoader<Bank>) -> MarginfiResult<I80F48> {
+        let (key, bank) = (bank.key(), bank.load()?);
+        let Some(balance) = self.lending_account.get_balance(&key) else {
+            return Ok(I80F48::ZERO);
+        };
+        Ok(balance
+            .premium_apr(&key, &bank)
+            .ok_or(MarginfiError::InvalidBankAccount)?)
     }
 }
 
@@ -297,20 +367,11 @@ fn update_premium_snapshots_internal(
     if !scratch.complete && !ratchet_on_incomplete {
         return Ok(());
     }
-    // Unpriceable legs were recorded with value 0, so on an incomplete pass
-    // `total_collateral_usd` naturally spans exactly the priceable collateral.
+    // Unpriceable legs were recorded with value 0, so on an incomplete pass the weighted rate
+    // naturally spans exactly the priceable collateral.
     let ratcheting = !scratch.complete;
 
     let entries = &scratch.entries[..scratch.count];
-
-    let mut total_collateral_usd = I80F48::ZERO;
-    for entry in entries {
-        if entry.is_asset() {
-            total_collateral_usd = total_collateral_usd
-                .checked_add(entry.value)
-                .ok_or_else(math_error!())?;
-        }
-    }
 
     for entry in entries {
         if !entry.is_liability() {
@@ -345,32 +406,9 @@ fn update_premium_snapshots_internal(
         // making a 0 -> nonzero rate transition safe (no retroactive projection).
         balance.claim_premium(entry.value, entry.activated_at, now)?;
 
-        let new_rate: u32 = if total_collateral_usd > I80F48::ZERO {
-            let mut weighted = I80F48::ZERO;
-            for collateral in entries {
-                if !collateral.is_asset() || collateral.value <= I80F48::ZERO {
-                    continue;
-                }
-                let pair_rate = group.find_premium_rate(collateral.premium_tag, liability_tag);
-                if pair_rate == 0 {
-                    continue;
-                }
-                weighted = weighted
-                    .checked_add(
-                        collateral
-                            .value
-                            .checked_mul(u32_to_milli(pair_rate))
-                            .ok_or_else(math_error!())?,
-                    )
-                    .ok_or_else(math_error!())?;
-            }
-            let rate = weighted
-                .checked_div(total_collateral_usd)
-                .ok_or_else(math_error!())?;
-            marginfi_type_crate::types::milli_to_u32(rate)
-        } else {
-            0
-        };
+        let new_rate = group
+            .weighted_premium_rate(scratch.collateral_legs(), liability_tag)
+            .ok_or_else(math_error!())?;
 
         // Ratchet: an incomplete pass may never LOWER a rate (that is the dilute-then-break-
         // the-oracle freeze), and every unpriceable leg is priced punitively at its full pair
@@ -403,7 +441,8 @@ mod tests {
     use fixed_macro::types::I80F48;
     use marginfi_type_crate::constants::SECONDS_PER_YEAR;
     use marginfi_type_crate::types::{
-        milli_to_u32, MarginfiGroup, PremiumEntry, MAX_PREMIUM_ENTRIES, PREMIUM_TAG_EMPTY,
+        milli_to_u32, u32_to_milli, MarginfiGroup, PremiumEntry, MAX_PREMIUM_ENTRIES,
+        PREMIUM_TAG_EMPTY,
     };
 
     const YEAR: u64 = 31_536_000;
@@ -935,6 +974,75 @@ mod tests {
             TOL,
         );
         assert_eq!(balance.last_update, 500, "closed slot must not be touched");
+    }
+
+    #[test]
+    fn a_deposit_is_judged_against_each_premium_active_debt_but_the_excepted_one() {
+        // Collateral tagged 300 pays 2% against debt tagged 200. No pair prices debt tagged 201.
+        let group = group_with(&[(300, 200, 2.0)]);
+        let destination = PremiumScratchEntry {
+            balance_index: 1,
+            ..asset_entry(500.0, 300)
+        };
+        let mut scratch = PremiumScratch::default();
+        scratch.push(asset_entry(1_000.0, 100));
+        scratch.push(destination);
+        scratch.push(liab_entry(2, 50.0, 200));
+        scratch.push(liab_entry(3, 50.0, 201));
+        scratch.complete = true;
+        // The destination held ten shares before the deposit.
+        let held_before = I80F48!(10);
+        let judge = |scratch: &PremiumScratch, balance_index, except| {
+            scratch
+                .deposit_cannot_raise_premium(&group, balance_index, held_before, except)
+                .unwrap()
+        };
+
+        // The deposit costs the debt at balance 2 more, whether or not another debt is excepted.
+        assert!(!judge(&scratch, Some(1), None));
+        assert!(!judge(&scratch, Some(1), Some(3)));
+        assert!(judge(&scratch, Some(1), Some(2)));
+        // More untagged collateral costs no debt more, and neither does a balance the mix lacks.
+        assert!(judge(&scratch, Some(0), None));
+        assert!(judge(&scratch, Some(9), None));
+        assert!(judge(&scratch, None, None));
+
+        // A debt whose bank has the premium off is not judged.
+        let mut off = PremiumScratch::default();
+        off.push(asset_entry(1_000.0, 100));
+        off.push(destination);
+        off.push(inactive_liab_entry(2, 50.0, 200));
+        off.complete = true;
+        assert!(judge(&off, Some(1), None));
+
+        // Alone in the mix, the destination already priced the debt only if it held a share.
+        let mut alone = PremiumScratch::default();
+        alone.push(destination);
+        alone.push(liab_entry(2, 50.0, 200));
+        alone.complete = true;
+        for (held_before, cannot_raise) in [
+            (I80F48::ZERO, false),
+            (I80F48!(0.999999), false),
+            (I80F48::ONE, true),
+        ] {
+            assert_eq!(
+                alone
+                    .deposit_cannot_raise_premium(&group, Some(1), held_before, None)
+                    .unwrap(),
+                cannot_raise
+            );
+        }
+        // A destination the mix leaves out is worth nothing in it and raises nothing.
+        let mut left_out = PremiumScratch::default();
+        left_out.push(PremiumScratchEntry {
+            value: I80F48::ZERO,
+            ..destination
+        });
+        left_out.push(liab_entry(2, 50.0, 200));
+        left_out.complete = true;
+        assert!(left_out
+            .deposit_cannot_raise_premium(&group, Some(1), I80F48::ZERO, None)
+            .unwrap());
     }
 
     // ---------------- max_premium_rate_for_liability_tag (liquidator seeding) ----------------

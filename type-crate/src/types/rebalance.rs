@@ -4,6 +4,7 @@ use crate::{assert_struct_align, assert_struct_size, constants::discriminators};
 use anchor_lang::prelude::*;
 
 use bytemuck::{Pod, Zeroable};
+use fixed::types::I80F48;
 
 #[cfg(not(feature = "anchor"))]
 use super::Pubkey;
@@ -61,7 +62,10 @@ pub struct RebalanceOrder {
     pub bump: u8,
     /// Number of populated entries in `allowed_banks` (2..=MAX_ALLOWED_BANKS).
     pub allowed_bank_count: u8,
-    pub _pad0: [u8; 6],
+    /// Bit 0 (`REVERSE`) - a reverse borrow order holds this order: it moves only that order's
+    /// deposit, and the borrow order edits its banks and tip and closes it.
+    pub flags: u8,
+    pub _pad0: [u8; 5],
     /// Lamport tip a keeper earns for relocating the order's full target, paid proportionally to the
     /// tokens actually moved and drawn from the account's rebalance fee pool. 0 = no tip.
     pub keeper_tip: u64,
@@ -70,6 +74,29 @@ pub struct RebalanceOrder {
 impl RebalanceOrder {
     pub const LEN: usize = core::mem::size_of::<RebalanceOrder>();
     pub const DISCRIMINATOR: [u8; 8] = discriminators::REBALANCE_ORDER;
+    /// `flags`: a reverse borrow order holds this order.
+    pub const REVERSE: u8 = 1 << 0;
+
+    pub fn is_reverse(&self) -> bool {
+        self.flags & Self::REVERSE != 0
+    }
+
+    /// Whether `destination_rate` beats `source_rate` by the order's minimum improvement. `None`
+    /// on overflow.
+    pub fn improves(&self, source_rate: I80F48, destination_rate: I80F48) -> Option<bool> {
+        Some(destination_rate > source_rate.checked_add(self.min_improvement.into())?)
+    }
+
+    /// The keeper's tip for an execution that moved `moved` of the `target` it is measured
+    /// against, as far as `spendable` lamports go. `None` on overflow.
+    pub fn tip_for(&self, moved: I80F48, target: I80F48, spendable: u64) -> Option<u64> {
+        if self.keeper_tip == 0 || target <= I80F48::ZERO {
+            return Some(0);
+        }
+        let fraction = moved.checked_div(target)?.min(I80F48::ONE);
+        let owed = I80F48::from_num(self.keeper_tip).checked_mul(fraction)?;
+        Some(owed.floor().checked_to_num::<u64>()?.min(spendable))
+    }
 }
 
 // A bank referenced by a rebalance execution, with the user's underlying-token amount and order
@@ -103,12 +130,9 @@ pub struct RebalanceMove {
     pub amount: WrappedI80F48,
 }
 
-// Per-execution record: created in `start_rebalance`, persists past `end_rebalance` (which escrows
-// the keeper tip into it), and is closed in `settle_rebalance_tip`. Captures every referenced bank's
-// start underlying-token amount, the declared moves, a snapshot of every OTHER active balance, and the
-// move-time yield index per bank, so end can reconcile/prove token conservation and settle can pay the
-// tip only if the destinations realized more yield than the sources over the settlement window.
-assert_struct_size!(RebalanceRecord, 1864);
+// Per-execution record, created in `start_rebalance` and closed in `end_rebalance`. Holds each
+// referenced bank's start amount, the declared moves and a snapshot of every other balance.
+assert_struct_size!(RebalanceRecord, 1712);
 assert_struct_align!(RebalanceRecord, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -116,8 +140,7 @@ assert_struct_align!(RebalanceRecord, 8);
 #[derive(Debug)]
 pub struct RebalanceRecord {
     pub order: Pubkey,
-    /// The account the record belongs to; `settle_rebalance_tip` pays from and refunds to this
-    /// account's fee pool.
+    /// The account the record belongs to.
     pub marginfi_account: Pubkey,
     pub executor: Pubkey,
     /// The distinct banks this execution touches (first `ref_bank_count` entries), with start
@@ -130,19 +153,6 @@ pub struct RebalanceRecord {
     /// Per-referenced-bank supply rate captured at `start_rebalance`, before the move. `end_rebalance`
     /// requires each move's post-deposit destination rate to still beat its source's rate from here.
     pub pre_rate: [WrappedI80F48; MAX_REBALANCE_BANKS],
-    /// Per-referenced-bank yield index (`asset_share_value` × venue multiplier) captured at
-    /// `end_rebalance`. `settle_rebalance_tip` compares current indices against these to require the
-    /// destinations actually out-yielded the sources over the settlement window.
-    pub move_yield_index: [WrappedI80F48; MAX_REBALANCE_BANKS],
-    /// Unix seconds when the move completed (`end_rebalance`); the settlement window opens
-    /// `move_timestamp + settle_delay`.
-    pub move_timestamp: u64,
-    /// Keeper tip escrowed into this record at `end_rebalance`, paid to `executor` on a realized
-    /// settlement or refunded to the fee pool otherwise (lamports).
-    pub pending_tip: u64,
-    /// Settlement delay in seconds, captured at `end_rebalance` from the order's cooldown at move
-    /// time (clamped to [SETTLE_DELAY_MIN, SETTLE_DELAY_MAX]);
-    pub settle_delay: u64,
     pub ref_bank_count: u8,
     pub move_count: u8,
     pub active_balance_count: u8,
@@ -152,4 +162,42 @@ pub struct RebalanceRecord {
 impl RebalanceRecord {
     pub const LEN: usize = core::mem::size_of::<RebalanceRecord>();
     pub const DISCRIMINATOR: [u8; 8] = discriminators::REBALANCE_RECORD;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_destination_improves_only_past_the_minimum_improvement() {
+        let mut order = RebalanceOrder::zeroed();
+        order.min_improvement = I80F48::from_num(0.0625).into();
+        let (source, level) = (I80F48::from_num(0.03125), I80F48::from_num(0.09375));
+        assert_eq!(order.improves(source, level), Some(false));
+        assert_eq!(order.improves(source, level + I80F48::DELTA), Some(true));
+        assert_eq!(order.improves(I80F48::MAX, level), None);
+    }
+
+    #[test]
+    fn the_tip_follows_the_share_of_the_target_moved_and_what_the_pool_can_spend() {
+        let mut order = RebalanceOrder::zeroed();
+        order.keeper_tip = 1_000_000;
+        let tip = |order: &RebalanceOrder, moved: i64, target: i64, spendable: u64| {
+            order.tip_for(I80F48::from_num(moved), I80F48::from_num(target), spendable)
+        };
+        assert_eq!(tip(&order, 100, 100, u64::MAX), Some(1_000_000));
+        assert_eq!(tip(&order, 25, 100, u64::MAX), Some(250_000));
+        // A move past the target earns the whole tip and no more.
+        assert_eq!(tip(&order, 150, 100, u64::MAX), Some(1_000_000));
+        assert_eq!(tip(&order, 100, 100, 400_000), Some(400_000));
+        // Nothing to measure against, and no tip set, earn nothing.
+        assert_eq!(tip(&order, 100, 0, u64::MAX), Some(0));
+        assert_eq!(tip(&order, -1, 100, u64::MAX), None);
+
+        // The largest tip on a whole move does not overflow.
+        order.keeper_tip = u64::MAX;
+        assert_eq!(tip(&order, 100, 100, u64::MAX), Some(u64::MAX));
+        order.keeper_tip = 0;
+        assert_eq!(tip(&order, 100, 100, u64::MAX), Some(0));
+    }
 }

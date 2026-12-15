@@ -67,6 +67,8 @@ quickly, but it cannot make the risk-sensitive changes listed under `governance_
 - Use the staging/localnet-only `super_admin_deposit` and `super_admin_withdraw` recovery tools;
   both instructions panic on mainnet
 - Configure bank and group variable-borrow premiums
+- Add, replace and remove the Keepers in the 16 slots of the group's keeper whitelist, which run
+  Borrow Orders, auto-rebalance orders and interest triggers
 
 **Cannot do:**
 - Set a bank to `KilledByBankruptcy` (only happens programmatically)
@@ -279,11 +281,10 @@ Some instructions can be called by anyone:
 The fast group admin can freeze any individual user account. When frozen:
 - The account's authority is blocked from all operations.
 - Only the slow `governance_admin` can operate on the account (e.g. to withdraw or repay).
-- Rebalance orders are paused: keepers cannot execute them, and no one (including
-  `governance_admin`) can update or close them by authority, or withdraw the rebalance fee pool,
-  until the account is unfrozen. Permissionless paths still work: anyone may top up the fee pool,
-  keepers may settle escrowed tips from earlier moves, and a keeper may close an order that no
-  longer holds a position.
+- Rebalance orders and Borrow Orders are paused: keepers cannot execute them, and no one
+  (including `governance_admin`) can update or close them by authority, or withdraw the rebalance
+  fee pool, until the account is unfrozen. Permissionless paths still work: anyone may top up the
+  fee pool, and a keeper may close a rebalance order that no longer holds a position.
 - The account remains frozen until explicitly unfrozen by `governance_admin`; the fast `admin`
   cannot clear the state.
 
@@ -295,7 +296,7 @@ When an account enters receivership liquidation:
 - The designated `liquidation_receiver` gets temporary authority over the account.
 - The original authority is temporarily locked out.
 - Operations like withdraw become permissionless during receivership (anyone with
-  `allow_receivership=true` authorization can act).
+  `ALLOW_RECEIVERSHIP` authorization can act).
 
 For more details see the [Receivership Liquidation Guide](../RISK_AND_LIQUIDATORS/RECEIVERSHIP_LIQUIDATION.md).
 
@@ -320,6 +321,7 @@ For more details see the [Receivership Liquidation Guide](../RISK_AND_LIQUIDATOR
 | Configure emissions | Deprecated / no-op (no active authority path) |
 | Configure e-mode / same-asset e-mode | `governance_admin` |
 | Configure variable-borrow premiums | `admin` |
+| Configure the keeper whitelist | `admin` |
 | Clear a tripped circuit breaker | `admin` or `risk_admin` |
 | Withdraw group fees / insurance; set fee destination | `admin` |
 | Collect bank fees / withdraw preconfigured fees | Anyone |

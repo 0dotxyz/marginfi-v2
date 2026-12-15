@@ -357,6 +357,30 @@ impl MinimalSpotMarket {
         Some(remaining.min(u128::from(u64::MAX)) as u64)
     }
 
+    /// The most a withdrawal that leaves its user a balance can take, in native mint precision,
+    /// while the market's deposits still cover its borrows. Drift's own withdraw guards are not read.
+    pub fn available_liquidity(&self) -> Option<u64> {
+        let borrows =
+            self.token_amount(self.borrow_balance, self.cumulative_borrow_interest, true)?;
+        let interest = u128::from_le_bytes(self.cumulative_deposit_interest);
+        let precision = get_precision_increase(self.decimals).ok()?;
+        // Deposits cover the borrows while `balance * interest / precision >= borrows`, which is
+        // from a balance of `ceil(borrows * precision / interest)` up.
+        let least_balance = borrows
+            .checked_mul(precision)?
+            .checked_add(interest.checked_sub(1)?)?
+            .checked_div(interest)?;
+        let burnable = u128::from_le_bytes(self.deposit_balance).saturating_sub(least_balance);
+        // A withdrawal of `amount` burns `floor(amount * precision / interest) + 1`, which fits
+        // in `burnable` while `amount < burnable * interest / precision`.
+        let available = burnable
+            .checked_mul(interest)?
+            .checked_add(precision.checked_sub(1)?)?
+            .checked_div(precision)?
+            .saturating_sub(1);
+        Some(available.min(u128::from(u64::MAX)) as u64)
+    }
+
     /// Net Drift deposit (supply) APR (I80F48, 1.0 == 100%), net of the insurance-fund cut. Reads the
     /// market's stored balances and rate curve; the caller must ensure it was refreshed this slot
     /// (see [`MinimalSpotMarket::is_stale`]). Returns `None` on overflow. Mirrors `get_token_amount`
@@ -684,6 +708,44 @@ mod capacity_tests {
         let mut active = market(0, 0);
         active.status = 1;
         assert_eq!(active.remaining_deposit_capacity(), Some(u64::MAX));
+    }
+
+    /// Whether the market's deposits still cover its borrows once `amount` is withdrawn, as
+    /// Drift checks it.
+    fn covers_after_withdrawing(m: &MinimalSpotMarket, amount: u64) -> bool {
+        let burned = u128::from(m.get_scaled_balance_decrement(amount).unwrap());
+        let Some(left) = u128::from_le_bytes(m.deposit_balance).checked_sub(burned) else {
+            return false;
+        };
+        let deposits = m.token_amount(left.to_le_bytes(), m.cumulative_deposit_interest, false);
+        let borrows = m.token_amount(m.borrow_balance, m.cumulative_borrow_interest, true);
+        deposits.unwrap() >= borrows.unwrap()
+    }
+
+    #[test]
+    fn available_liquidity_is_the_most_a_withdrawal_can_take() {
+        // The market holds 1,000,000 atoms at Drift's nine-decimal balance precision.
+        let mut m = market(0, 1_000_000_000);
+        m.cumulative_deposit_interest = 10_000_000_000u128.to_le_bytes();
+        m.cumulative_borrow_interest = 10_000_000_000u128.to_le_bytes();
+        // The burn rounds up one balance unit, which costs the last atom.
+        assert_eq!(m.available_liquidity(), Some(999_999));
+        m.borrow_balance = 400_000_000u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(599_999));
+        assert!(covers_after_withdrawing(&m, 599_999));
+        assert!(!covers_after_withdrawing(&m, 600_000));
+
+        // Deposits that have earned interest hold a fraction of an atom, which pays for the burn.
+        m.cumulative_deposit_interest = 10_000_000_123u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(600_000));
+        assert!(covers_after_withdrawing(&m, 600_000));
+        assert!(!covers_after_withdrawing(&m, 600_001));
+
+        // Borrows round up, and a market that owes more than it holds pays out nothing.
+        m.cumulative_borrow_interest = 10_000_000_001u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(599_999));
+        m.borrow_balance = 2_000_000_000u128.to_le_bytes();
+        assert_eq!(m.available_liquidity(), Some(0));
     }
 }
 

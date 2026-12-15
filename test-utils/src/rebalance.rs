@@ -2,13 +2,13 @@ use crate::bank::BankFixture;
 use crate::marginfi_account::{MarginfiAccountFixture, RebalanceBankMeta};
 use crate::prelude::*;
 use crate::test::TestFixture;
-use anchor_lang::prelude::Clock;
 use anchor_lang::{system_program, InstructionData, ToAccountMetas};
 use drift_mocks::drift::client as drift;
 use drift_mocks::state::MinimalSpotMarket;
 use fixed::types::I80F48;
 use juplend_mocks::state::{Lending, TokenReserve};
 use kamino_mocks::state::{CurvePoint, MinimalReserve};
+use marginfi::state::marginfi_account::LendingAccountImpl;
 use marginfi_type_crate::pdas::{
     derive_drift_spot_market_vault, derive_drift_state, derive_drift_user, derive_drift_user_stats,
     DRIFT_PROGRAM_ID,
@@ -16,8 +16,12 @@ use marginfi_type_crate::pdas::{
 use marginfi_type_crate::{
     constants::{REBALANCE_ORDER_SEED, REBALANCE_RECORD_SEED},
     pdas::{derive_juplend_rate_model, derive_juplend_token_reserve},
-    types::{OrderTrigger, RebalanceMove, RebalanceRecord, WrappedI80F48},
+    types::{
+        milli_to_u32, InterestTriggerConfig, OrderTagType, OrderTrigger, PremiumEntry,
+        RebalanceMove, WrappedI80F48,
+    },
 };
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::sysvar;
 use solana_sdk::{
     account::{Account, AccountSharedData},
@@ -28,6 +32,14 @@ use solana_sdk::{
 };
 
 pub const DEPOSIT_USDC: f64 = 1_000.0;
+
+/// Premium tags of the source, the first destination, a dearer second destination and the SOL bank.
+pub const TAG_SRC: u16 = 100;
+pub const TAG_SAME: u16 = 101;
+pub const TAG_DEAR: u16 = 102;
+pub const TAG_SOL: u16 = 200;
+/// A liability tag no premium pair names.
+pub const TAG_UNPRICED: u16 = 201;
 
 /// Two same-mint native USDC banks plus a placed rebalance order. `src` holds the user's whole
 /// deposit at 0 utilization (supply rate 0); `dst` carries a borrow so its supply rate is > 0,
@@ -70,15 +82,7 @@ pub async fn fund_keeper_for_fees(test_f: &TestFixture, keeper: &Keypair) -> any
     Ok(())
 }
 
-/// Fund `bank` with 1_000 USDC of lender liquidity and draw `borrow_ui` against `sol_collateral_ui`
-/// SOL collateral, then accrue, giving the bank a supply rate set by the resulting utilization.
-pub async fn drive_utilization(
-    test_f: &TestFixture,
-    bank: &BankFixture,
-    borrow_ui: f64,
-    sol_collateral_ui: f64,
-) -> anyhow::Result<()> {
-    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
+pub async fn fund_lender(test_f: &TestFixture, bank: &BankFixture) -> anyhow::Result<()> {
     let lender = test_f.create_marginfi_account().await;
     let lender_usdc = test_f
         .usdc_mint
@@ -87,7 +91,18 @@ pub async fn drive_utilization(
     lender
         .try_bank_deposit(lender_usdc.key, bank, 1_000.0, None)
         .await?;
+    Ok(())
+}
 
+/// Open a USDC borrow from `bank` against fresh SOL collateral, pushing its utilization (and so its
+/// supply rate) up.
+pub async fn drive_rate(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    borrow_ui: f64,
+    sol_collateral_ui: f64,
+) -> anyhow::Result<()> {
+    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
     let borrower = test_f.create_marginfi_account().await;
     let borrower_sol = test_f
         .sol_mint
@@ -100,6 +115,19 @@ pub async fn drive_utilization(
     borrower
         .try_bank_borrow(borrower_usdc.key, bank, borrow_ui)
         .await?;
+    Ok(())
+}
+
+/// Fund `bank` with 1_000 USDC of lender liquidity and draw `borrow_ui` against `sol_collateral_ui`
+/// SOL collateral, then accrue, giving the bank a supply rate set by the resulting utilization.
+pub async fn drive_utilization(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    borrow_ui: f64,
+    sol_collateral_ui: f64,
+) -> anyhow::Result<()> {
+    fund_lender(test_f, bank).await?;
+    drive_rate(test_f, bank, borrow_ui, sol_collateral_ui).await?;
     test_f.marginfi_group.try_accrue_interest(bank).await?;
     Ok(())
 }
@@ -138,6 +166,8 @@ pub async fn setup(
     cooldown_seconds: u64,
 ) -> anyhow::Result<RebalanceFixture> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let oracle = get_oracle_id_from_feed_id(PYTH_USDC_FEED).unwrap_or(PYTH_USDC_FEED);
+    test_f.pin_clock(BASE_TS, &[oracle, PYTH_SOL_FEED]).await;
 
     let src_bank_f = test_f
         .marginfi_group
@@ -175,6 +205,10 @@ pub async fn setup(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc = test_f
         .usdc_mint
         .create_empty_token_account_with_owner(&keeper.pubkey())
@@ -219,7 +253,6 @@ pub async fn setup(
         ctx.banks_client.process_transaction(tx).await?;
     }
 
-    let oracle = get_oracle_id_from_feed_id(PYTH_USDC_FEED).unwrap_or(PYTH_USDC_FEED);
     let oracle_meta = AccountMeta::new_readonly(oracle, false);
     let oracle_metas = vec![oracle_meta.clone(), oracle_meta];
 
@@ -398,6 +431,23 @@ impl RebalanceFixture {
 
     /// Borrow SOL and place a stop-loss over the `bank` deposit and the SOL loan; returns its PDA.
     pub async fn place_stop_loss_on(&self, bank: &BankFixture) -> anyhow::Result<Pubkey> {
+        self.place_order_on(bank, None).await
+    }
+
+    /// [`Self::place_stop_loss_on`], with an interest trigger at its default settings.
+    pub async fn place_interest_order_on(&self, bank: &BankFixture) -> anyhow::Result<Pubkey> {
+        let interest = InterestTriggerConfig {
+            exit_budget_seconds: None,
+            min_negative_apr: None,
+        };
+        self.place_order_on(bank, Some(interest)).await
+    }
+
+    async fn place_order_on(
+        &self,
+        bank: &BankFixture,
+        interest: Option<InterestTriggerConfig>,
+    ) -> anyhow::Result<Pubkey> {
         let sol_bank = self.test_f.get_bank(&BankMint::Sol);
         let user_sol = self.test_f.sol_mint.create_empty_token_account().await;
         self.user
@@ -405,15 +455,87 @@ impl RebalanceFixture {
             .await?;
         let order = self
             .user
-            .try_place_order(
+            .place_order_inner(
                 vec![bank.key, sol_bank.key],
                 OrderTrigger::StopLoss {
                     threshold: WrappedI80F48::from(I80F48::ONE),
                     max_slippage: 0,
                 },
+                interest,
             )
             .await?;
         Ok(order)
+    }
+
+    /// Tag the user's balance in `bank` the way a borrow order's fill tags the bank it deposits
+    /// into.
+    pub async fn tag_for_borrow_order(&self, bank: &BankFixture) -> anyhow::Result<()> {
+        let mut account = self.user.load().await;
+        account
+            .lending_account
+            .tag_balances(&[bank.key], Some(OrderTagType::Borrow));
+        self.user.set_account(&account).await
+    }
+
+    /// Tag `bank` and charge `rate` on debt tagged `TAG_SOL` against what sits in it.
+    pub async fn price_bank_against_sol_debt(
+        &self,
+        bank: &BankFixture,
+        tag: u16,
+        rate: u32,
+    ) -> anyhow::Result<()> {
+        let group_f = &self.test_f.marginfi_group;
+        group_f
+            .try_configure_group_premium(PremiumEntry {
+                collateral_tag: tag,
+                liability_tag: TAG_SOL,
+                rate,
+            })
+            .await?;
+        group_f.try_configure_bank_premium(bank, tag, true).await?;
+        Ok(())
+    }
+
+    /// Price the source and first destination alike against debt tagged `TAG_SOL`, and `dear` one
+    /// rate step more. The SOL bank carries `debt_tag`, its premium on when `debt_pays_premium`.
+    pub async fn price_against_sol_debt(
+        &self,
+        dear: &BankFixture,
+        debt_tag: u16,
+        debt_pays_premium: bool,
+    ) -> anyhow::Result<()> {
+        let rate = milli_to_u32(I80F48::from_num(0.01));
+        for (bank, tag, rate) in [
+            (&self.src_bank_f, TAG_SRC, rate),
+            (&self.dst_bank_f, TAG_SAME, rate),
+            (dear, TAG_DEAR, rate + 1),
+        ] {
+            self.price_bank_against_sol_debt(bank, tag, rate).await?;
+        }
+        let sol_bank = self.test_f.get_bank(&BankMint::Sol);
+        self.test_f
+            .marginfi_group
+            .try_configure_bank_premium(sol_bank, debt_tag, debt_pays_premium)
+            .await?;
+        Ok(())
+    }
+
+    /// The premium rate (milli-u32 encoding) the user's SOL debt pays.
+    pub async fn sol_debt_premium_rate(&self) -> u32 {
+        let sol_bank = self.test_f.get_bank(&BankMint::Sol);
+        let account = self.user.load().await;
+        let debt = account.lending_account.get_balance(&sol_bank.key);
+        debt.unwrap().premium_rate_snapshot
+    }
+
+    /// The premium rate (milli-u32 encoding) debt tagged `TAG_SOL` pays when all the collateral
+    /// carries `collateral_tag`.
+    pub async fn sol_debt_premium_rate_on(&self, collateral_tag: u16) -> u32 {
+        let group = self.test_f.marginfi_group.load().await;
+        let collateral = [(I80F48::ONE, collateral_tag)];
+        group
+            .weighted_premium_rate(collateral.into_iter(), TAG_SOL)
+            .unwrap()
     }
 
     /// The order tag on the user's balance in `bank`, or `None` without one.
@@ -429,9 +551,24 @@ impl RebalanceFixture {
     /// The keeper-signed sandwich: start -> withdraw all of `src` -> deposit into `dst` -> end.
     /// One full-position move from referenced bank 0 (`src`) to bank 1 (`dst`).
     pub async fn build_sandwich(&self, src: Pubkey, dst: Pubkey) -> Vec<Instruction> {
+        self.build_sandwich_among(src, dst, &[]).await
+    }
+
+    /// [`Self::build_sandwich`] for an order allowing more banks than the move touches: `others`,
+    /// which the account holds nothing in, are referenced after `src` and `dst`.
+    pub async fn build_sandwich_among(
+        &self,
+        src: Pubkey,
+        dst: Pubkey,
+        others: &[Pubkey],
+    ) -> Vec<Instruction> {
         let execution_seq = self.user.load().await.rebalance_execution_seq;
         let record_pda = record_pda_at(self.user.key, execution_seq);
-        let ref_banks = vec![self.bank_meta(src), self.bank_meta(dst)];
+        let ref_banks: Vec<RebalanceBankMeta> = [src, dst]
+            .iter()
+            .chain(others)
+            .map(|bank| self.bank_meta(*bank))
+            .collect();
         let moves = vec![rebalance_move(0, 1, DEPOSIT_USDC)];
         let start_ix = self
             .user
@@ -455,11 +592,17 @@ impl RebalanceFixture {
                 self.keeper.pubkey(),
             )
             .await;
+        let dst_bank_f = BankFixture::new(
+            self.test_f.context.clone(),
+            dst,
+            &self.dst_bank_f.mint,
+            None,
+        );
         let deposit_ix = self
             .user
             .make_deposit_ix_with_authority(
                 self.keeper_usdc,
-                &self.dst_bank_f,
+                &dst_bank_f,
                 DEPOSIT_USDC,
                 None,
                 self.keeper.pubkey(),
@@ -469,13 +612,32 @@ impl RebalanceFixture {
             .user
             .make_rebalance_end_ix(
                 ref_banks,
-                vec![src],
+                [src].iter().chain(others).copied().collect(),
                 self.order_pda,
                 record_pda,
                 self.keeper.pubkey(),
             )
             .await;
         vec![start_ix, withdraw_ix, deposit_ix, end_ix]
+    }
+
+    /// [`Self::build_sandwich_among`] without the last meta of `owed` in `start_rebalance`.
+    /// `attempt` keeps a repeat's signature distinct.
+    pub async fn build_sandwich_without_owed_bank(
+        &self,
+        others: &[Pubkey],
+        owed: Pubkey,
+        attempt: u32,
+    ) -> Vec<Instruction> {
+        let mut ixs = self
+            .build_sandwich_among(self.src_bank_f.key, self.dst_bank_f.key, others)
+            .await;
+        let metas = &mut ixs[0].accounts;
+        let last = metas.iter().rposition(|meta| meta.pubkey == owed).unwrap();
+        metas.remove(last);
+        let limit = ComputeBudgetInstruction::set_compute_unit_limit(400_000 + attempt);
+        ixs.insert(0, limit);
+        ixs
     }
 
     /// Like `build_sandwich` but deposits only `deposit_ui` into `dst` while still withdrawing the full
@@ -542,53 +704,17 @@ impl RebalanceFixture {
         process_as_keeper(&self.test_f, &self.keeper, ixs).await
     }
 
-    /// The keeper-signed `settle_rebalance_tip` ix for the standard `[src, dst]` referenced set.
-    pub async fn build_settle(&self, src: Pubkey, dst: Pubkey) -> Instruction {
-        self.build_settle_as(src, dst, self.keeper.pubkey()).await
-    }
-
-    /// `settle_rebalance_tip` with an explicit `caller`, so tests can settle from a third party and
-    /// assert the tip and record rent still reach the recorded executor.
-    pub async fn build_settle_as(&self, src: Pubkey, dst: Pubkey, caller: Pubkey) -> Instruction {
-        let ref_banks = vec![self.bank_meta(src), self.bank_meta(dst)];
-        let seq = self.user.load().await.rebalance_execution_seq - 1;
-        self.user
-            .make_rebalance_settle_ix(
-                ref_banks,
-                record_pda_at(self.user.key, seq),
-                self.keeper.pubkey(),
-                caller,
-            )
-            .await
-    }
-
-    /// Pin the clock's unix timestamp to `now` and refresh the native oracle to match.
+    /// Pin the clock's unix timestamp to `now` and republish the USDC and SOL feeds at it.
     pub async fn pin_clock(&self, now: i64) {
-        {
-            let ctx = self.test_f.context.borrow_mut();
-            let mut clock: Clock = ctx.banks_client.get_sysvar().await.unwrap();
-            clock.unix_timestamp = now;
-            ctx.set_sysvar(&clock);
-        }
         self.test_f
-            .set_pyth_oracle_timestamp(self.oracle_metas[0].pubkey, now)
+            .pin_clock(now, &[self.oracle_metas[0].pubkey, PYTH_SOL_FEED])
             .await;
     }
 
-    /// Advance the pinned clock by `secs` and refresh the native oracle timestamp so its price stays
-    /// fresh for post-advance reads.
+    /// Advance the pinned clock by `secs`, keeping the USDC and SOL feeds fresh.
     pub async fn advance_clock(&self, secs: i64) {
-        let now = {
-            let ctx = self.test_f.context.borrow_mut();
-            let mut clock: Clock = ctx.banks_client.get_sysvar().await.unwrap();
-            clock.unix_timestamp = clock.unix_timestamp.saturating_add(secs);
-            let now = clock.unix_timestamp;
-            ctx.set_sysvar(&clock);
-            now
-        };
-        self.test_f
-            .set_pyth_oracle_timestamp(self.oracle_metas[0].pubkey, now)
-            .await;
+        let now = self.test_f.get_clock().await.unix_timestamp;
+        self.pin_clock(now.saturating_add(secs)).await;
     }
 
     pub async fn asset_shares(&self, bank: Pubkey) -> I80F48 {
@@ -601,7 +727,7 @@ impl RebalanceFixture {
             .unwrap_or(I80F48::ZERO)
     }
 
-    /// A bank's `asset_share_value`, the per-share yield index a settlement compares across banks.
+    /// A bank's `asset_share_value`: what one asset share is worth in native tokens.
     pub async fn share_value(&self, bank: &BankFixture) -> I80F48 {
         I80F48::from(bank.load().await.asset_share_value)
     }
@@ -620,19 +746,22 @@ impl RebalanceFixture {
             .unwrap_or(0)
     }
 
-    /// The keeper tip escrowed into the record at `end_rebalance`, read from chain.
-    pub async fn record_pending_tip(&self) -> u64 {
-        let ctx = self.test_f.context.borrow_mut();
-        let acc = ctx
-            .banks_client
-            .get_account(self.record_pda)
+    /// The fee of a transaction of `ixs` that the keeper alone signs and pays for.
+    pub async fn keeper_tx_fee(&self, ixs: &[Instruction]) -> u64 {
+        let blockhash = self.test_f.get_latest_blockhash().await;
+        let message = Transaction::new_signed_with_payer(
+            ixs,
+            Some(&self.keeper.pubkey()),
+            &[&self.keeper],
+            blockhash,
+        )
+        .message;
+        self.test_f
+            .banks_client()
+            .get_fee_for_message(message)
             .await
             .unwrap()
-            .unwrap();
-        bytemuck::from_bytes::<RebalanceRecord>(
-            &acc.data[8..8 + core::mem::size_of::<RebalanceRecord>()],
-        )
-        .pending_tip
+            .unwrap()
     }
 
     pub async fn process_as_payer(
@@ -733,6 +862,11 @@ pub async fn setup_multi_venue_fixture() -> anyhow::Result<MultiVenueFixture> {
     let user = kamino.test_f.create_marginfi_account().await;
     let keeper = Keypair::new();
     fund_keeper_for_fees(&kamino.test_f, &keeper).await?;
+    kamino
+        .test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_token = mint
         .create_empty_token_account_with_owner(&keeper.pubkey())
         .await

@@ -9,7 +9,8 @@ use crate::{
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
             is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl,
+            MarginfiAccountImpl, ALLOW_BORROW_ORDER, ALLOW_ORDER_EXECUTION, ALLOW_REBALANCE,
+            ALLOW_RECEIVERSHIP,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -47,7 +48,7 @@ use marginfi_type_crate::{
     pdas::{FARMS_PROGRAM_ID, KAMINO_PROGRAM_ID},
     types::{
         Bank, HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED, ACCOUNT_IN_DELEVERAGE,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 
@@ -143,8 +144,8 @@ pub fn kamino_withdraw<'info>(
         let mut bank = ctx.accounts.bank.load_mut()?;
         let group = ctx.accounts.group.load()?;
 
-        let in_receivership_or_order_execution = marginfi_account
-            .get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE);
+        let in_receivership_or_order_execution =
+            marginfi_account.defers_health_to_end_instruction();
         // Fetch oracle price for rate limiting and deleverage tracking. When group rate limiting is
         // enabled, this must happen after any reserve refresh so wrapped-bank prices use the same
         // exchange rate as the actual redemption.
@@ -332,7 +333,7 @@ pub struct KaminoWithdraw<'info> {
         constraint = {
             let a = marginfi_account.load()?;
             let g = group.load()?;
-            is_signer_authorized(&a, g.governance_admin, authority.key(), true, true, true)
+            is_signer_authorized(&a, g.governance_admin, authority.key(), ALLOW_RECEIVERSHIP | ALLOW_ORDER_EXECUTION | ALLOW_REBALANCE | ALLOW_BORROW_ORDER)
         } @ MarginfiError::Unauthorized
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,

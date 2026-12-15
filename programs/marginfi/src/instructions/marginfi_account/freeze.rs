@@ -2,11 +2,12 @@
 ///
 /// Behavior:
 /// - When frozen, the account authority is blocked from major actions (borrow/deposit/withdraw/repay/transfer/etc.,
-///   including updating/closing rebalance orders and withdrawing the rebalance fee pool) with
-///   `AccountFrozen`.
+///   including updating/closing rebalance and borrow orders and withdrawing the rebalance fee
+///   pool) with `AccountFrozen`.
 /// - The slow governance admin retains access to operate the account while frozen (for
-///   remediation/seizure); the fast group admin may only set the frozen flag. Rebalance orders and
-///   the rebalance fee pool are authority-only, so they stay inaccessible until unfrozen.
+///   remediation/seizure); the fast group admin may only set the frozen flag. Rebalance orders,
+///   borrow orders and the rebalance fee pool are authority-only, so they stay inaccessible until
+///   unfrozen.
 /// - Setting `frozen = false` requires the slow governance admin, clears the flag, and returns
 ///   control to the authority under normal auth rules.
 pub fn set_account_freeze(ctx: Context<SetAccountFreeze>, frozen: bool) -> MarginfiResult {

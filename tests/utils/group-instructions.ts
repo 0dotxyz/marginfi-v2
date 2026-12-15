@@ -293,6 +293,35 @@ export const setGovernanceAdmin = (
     .instruction();
 };
 
+/**
+ * (fast group admin) Put `keeper` in slot `index` of the group's keeper whitelist, in place of a
+ * key the slot holds only with `replace`. With `allowed` false, clear `keeper` from the slot.
+ */
+export const configGroupKeeper = (
+  program: Program<Marginfi>,
+  args: {
+    marginfiGroup: PublicKey;
+    keeper: PublicKey;
+    allowed: boolean;
+    index: number;
+    /** Omitted, the slot must be empty. */
+    replace?: boolean;
+  },
+) => {
+  return program.methods
+    .lendingPoolConfigureGroupKeeper(
+      args.keeper,
+      args.allowed,
+      args.index,
+      args.replace ?? null,
+    )
+    .accounts({
+      group: args.marginfiGroup,
+      // admin: signer, implied from provider wallet (checked has_one against group)
+    })
+    .instruction();
+};
+
 export type ResizeGroupAccountArgs = {
   group: PublicKey;
   /** Funds the rent for the added account space. */
