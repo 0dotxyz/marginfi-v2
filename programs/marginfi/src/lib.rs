@@ -763,7 +763,9 @@ pub mod marginfi {
         marginfi_group::close_bank(ctx, force_close)
     }
 
-    /// (admin only) `close_bank` for a Kamino bank, withdrawing its seed position first.
+    /// (admin only) `close_bank` for a Kamino bank, withdrawing its seed position first. Harvest any
+    /// farm rewards with `kamino_harvest_reward` first: they can't be harvested once the bank is
+    /// closed.
     pub fn close_bank_kamino(
         ctx: Context<CloseBankKamino>,
         force_close: Option<bool>,
