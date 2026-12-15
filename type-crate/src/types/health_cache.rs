@@ -13,6 +13,7 @@ pub const ORACLE_OK: u32 = 4;
 pub const EMODE_BOOSTED: u32 = 8;
 pub const LIQUIDATION_START: u32 = 16;
 pub const DELEVERAGE_START: u32 = 32;
+pub const SPOT_EMA_SPREAD_EXCEEDED: u32 = 64;
 const RECEIVERSHIP_START_MASK: u32 = LIQUIDATION_START | DELEVERAGE_START;
 
 /// The operation that produced the health cache at the start of receivership.
@@ -94,7 +95,12 @@ pub struct HealthCache {
     ///   above its own bank's maintenance weight. Only written by maintenance passes.
     /// * LIQUIDATION START = 16 - Cache was computed at the start of a liquidation.
     /// * DELEVERAGE START = 32 - Cache was computed at the start of a deleverage.
-    /// * 64, 128, etc - reserved for future use
+    /// * SPOT EMA SPREAD EXCEEDED = 64 - Set by a health pulse when a position's spot price is
+    ///   further from its EMA than the position's weights allow. While it is set, a borrow, or a
+    ///   withdraw or the end of a flashloan that leaves the account with debt, fails with
+    ///   `OracleMaxSpotEmaSpreadExceeded` even when Initial health is positive. Only written by a
+    ///   health pulse.
+    /// * 128, 256, etc - reserved for future use
     pub flags: u32,
     /// If the engine errored, look here for the error code. If the engine returns ok, you may also
     /// check here to see if the risk engine rejected this tx (3009).
@@ -161,6 +167,20 @@ impl HealthCache {
             self.flags |= ENGINE_OK;
         } else {
             self.flags &= !ENGINE_OK;
+        }
+    }
+
+    /// True if the last health pulse found a position whose spot price is further from its EMA
+    /// than the position's weights allow
+    pub fn is_spot_ema_spread_exceeded(&self) -> bool {
+        self.flags & SPOT_EMA_SPREAD_EXCEEDED != 0
+    }
+
+    pub fn set_spot_ema_spread_exceeded(&mut self, exceeded: bool) {
+        if exceeded {
+            self.flags |= SPOT_EMA_SPREAD_EXCEEDED;
+        } else {
+            self.flags &= !SPOT_EMA_SPREAD_EXCEEDED;
         }
     }
 

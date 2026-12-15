@@ -17,14 +17,17 @@ pub enum OrderTriggerTypeArg {
 }
 
 impl OrderTriggerTypeArg {
-    /// Build an `OrderTrigger` from CLI args. `max_slippage_bps` is in basis points (0-10000).
+    /// Build an `OrderTrigger` from CLI args. `max_slippage_bps` and `max_spread_bps` are in basis
+    /// points (0-10000); a `max_spread_bps` of 0 uses the program's default tolerance.
     pub fn into_order_trigger(
         self,
         stop_loss: Option<f64>,
         take_profit: Option<f64>,
         max_slippage_bps: u32,
+        max_spread_bps: u32,
     ) -> Result<OrderTrigger> {
         let max_slippage = centi_to_u32(I80F48::from_num(max_slippage_bps as f64 / 10_000.0));
+        let max_spread = centi_to_u32(I80F48::from_num(max_spread_bps as f64 / 10_000.0));
         match self {
             OrderTriggerTypeArg::StopLoss => {
                 let threshold = stop_loss.ok_or_else(|| {
@@ -33,6 +36,7 @@ impl OrderTriggerTypeArg {
                 Ok(OrderTrigger::StopLoss {
                     threshold: I80F48::from_num(threshold).into(),
                     max_slippage,
+                    max_spread,
                 })
             }
             OrderTriggerTypeArg::TakeProfit => {
@@ -42,6 +46,7 @@ impl OrderTriggerTypeArg {
                 Ok(OrderTrigger::TakeProfit {
                     threshold: I80F48::from_num(threshold).into(),
                     max_slippage,
+                    max_spread,
                 })
             }
             OrderTriggerTypeArg::Both => {
@@ -55,6 +60,7 @@ impl OrderTriggerTypeArg {
                     stop_loss: I80F48::from_num(sl).into(),
                     take_profit: I80F48::from_num(tp).into(),
                     max_slippage,
+                    max_spread,
                 })
             }
         }
@@ -165,6 +171,12 @@ pub enum AccountCommand {
         take_profit: Option<f64>,
         #[clap(long, help = "Max slippage in basis points")]
         max_slippage_bps: u32,
+        #[clap(
+            long,
+            default_value_t = 0,
+            help = "Max spot/EMA spread an executor may gain, in basis points of the order's net value (0 uses the program default, ~2%)"
+        )]
+        max_spread_bps: u32,
     },
     /// Close an existing order and reclaim lamports
     CloseOrder {
@@ -313,11 +325,16 @@ pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Resul
             stop_loss,
             take_profit,
             max_slippage_bps,
+            max_spread_bps,
         } => {
             let bank_1_pk = super::resolve_bank_for_group(&bank_1, profile.marginfi_group)?;
             let bank_2_pk = super::resolve_bank_for_group(&bank_2, profile.marginfi_group)?;
-            let trigger =
-                trigger_type.into_order_trigger(stop_loss, take_profit, max_slippage_bps)?;
+            let trigger = trigger_type.into_order_trigger(
+                stop_loss,
+                take_profit,
+                max_slippage_bps,
+                max_spread_bps,
+            )?;
             processor::marginfi_account_place_order(
                 &profile, &config, bank_1_pk, bank_2_pk, trigger,
             )

@@ -54,7 +54,7 @@ use crate::{
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
             get_remaining_accounts_per_bank, run_cb_price_gate, LendingAccountImpl,
-            MarginfiAccountImpl,
+            MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -1321,6 +1321,7 @@ fn check_rebalance_health_and_refresh_premium<'info>(
         health_obs,
         &mut Some(health_cache),
         &mut Some(&mut premium_scratch),
+        SpotEmaSpreadCheck::EnforceMaxSpread,
     )?;
     account.update_premium_snapshots(group, &premium_scratch, now, false)
 }

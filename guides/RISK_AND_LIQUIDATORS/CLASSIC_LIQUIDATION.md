@@ -54,4 +54,12 @@ end flashloan
 
 In practice, this is considerably difficult to pack into a single tx.
 
+Liquidation itself uses spot prices and never checks the gap between a Pyth spot price and its EMA,
+so a liquidator with cash in hand is unaffected by it. The end of a flashloan does check it, on the
+liquidator's own account, whenever that account still has debt: it fails with
+`OracleMaxSpotEmaSpreadExceeded` while any of its positions, including the collateral just seized,
+is further from its EMA than that position's weights allow. During a sharp move that is likely, so
+repay the debt B in full before `end flashloan`, or liquidate from an account that holds no other
+debt. See [Spot and EMA Spread](RISK_PARAMETERS.md#spot-and-ema-spread).
+
 </details>

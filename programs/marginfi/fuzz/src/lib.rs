@@ -1165,7 +1165,7 @@ fn initialize_fee_state<'a>(
 mod tests {
     use anchor_lang::AnchorDeserialize;
     use fixed::types::I80F48;
-    use marginfi::state::marginfi_account::get_health_components;
+    use marginfi::state::marginfi_account::{get_health_components, SpotEmaSpreadCheck};
     use marginfi_type_crate::types::{HealthPriceMode, MarginfiGroup, RequirementType};
     use pyth_solana_receiver_sdk::price_update::PriceUpdateV2;
 
@@ -1298,7 +1298,7 @@ mod tests {
                 &mut None,
                 HealthPriceMode::Live { liq_cache: None },
                 &mut None,
-                false,
+                SpotEmaSpreadCheck::Skip,
             )
             .unwrap();
         }
@@ -1370,7 +1370,7 @@ mod tests {
                 &mut None,
                 HealthPriceMode::Live { liq_cache: None },
                 &mut None,
-                false,
+                SpotEmaSpreadCheck::Skip,
             )
             .unwrap();
         }

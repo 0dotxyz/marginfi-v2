@@ -11,7 +11,7 @@ use crate::{
     state::marginfi_account::{
         any_balance_bank_is_cb_halted, check_pre_liquidation_condition_and_get_account_health,
         get_health_components, run_cb_price_gate, write_liquidation_price_cache_from,
-        MarginfiAccountImpl,
+        MarginfiAccountImpl, SpotEmaSpreadCheck,
     },
 };
 use anchor_lang::prelude::*;
@@ -139,7 +139,7 @@ pub fn start_receivership<'info>(
             liq_cache: Some(&mut liq_price_cache),
         },
         &mut None,
-        false,
+        SpotEmaSpreadCheck::Skip,
     )?;
 
     write_liquidation_price_cache_from(marginfi_account, remaining_ais, &liq_price_cache)?;

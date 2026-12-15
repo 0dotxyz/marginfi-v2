@@ -9,7 +9,7 @@ use crate::{
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
             is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl,
+            MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -241,7 +241,7 @@ pub fn lending_account_withdraw<'info>(
             ctx.remaining_accounts,
             &mut Some(&mut health_cache),
             &mut Some(&mut premium_scratch),
-            true,
+            SpotEmaSpreadCheck::EnforceWeights,
         )?;
         health_cache.program_version = PROGRAM_VERSION;
 

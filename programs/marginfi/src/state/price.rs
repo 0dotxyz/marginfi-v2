@@ -28,7 +28,8 @@ use marginfi_type_crate::types::OnRampTransition;
 use marginfi_type_crate::{
     constants::{
         CONF_INTERVAL_MULTIPLE, EXP_10_I80F48, MAX_CONF_INTERVAL, MAX_EXP_10_I80F48,
-        MAX_SPOT_EMA_SPREAD_BPS, U32_MAX,
+        MAX_SPOT_EMA_SPREAD_BPS, SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS, SPOT_EMA_SPREAD_FLOOR_BPS,
+        U32_MAX,
     },
     pdas::SCOPE_PROGRAM_ID,
     types::{
@@ -90,13 +91,32 @@ pub trait PriceAdapter {
     /// emergency mode. Worth zero for Initial margin, unchanged for Maintenance.
     fn has_borrow_power(&self) -> bool;
 
-    /// Fails if `price_type`'s price is too far above the feed's other price for an asset, or too
-    /// far below it for a liability. Feeds with one price always pass.
-    fn check_spot_ema_spread(
+    /// True when the gap between spot and EMA is larger than the position's weights allow: its
+    /// Initial value at the EMA is above its Maintenance value at spot, both moved by their
+    /// confidence bands the way the risk engine applies them (2.12 times the confidence, capped at
+    /// 5% of the price), and on the side that values the position worse either the raw prices are
+    /// more than `SPOT_EMA_SPREAD_FLOOR_BPS` of the EMA apart or the confidence-adjusted prices
+    /// more than `SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS`. Feeds with one price never exceed it.
+    ///
+    /// Spot's confidence is not checked against the bank's `oracle_max_confidence`, as a
+    /// Maintenance read would. A spot confidence past that maximum is taken at the full 5% band,
+    /// the most pessimistic value any valid Maintenance read could give, so the check stays at
+    /// least as strict. Initial health has never required a valid spot price.
+    fn spot_ema_spread_exceeds_weights(
+        &self,
+        side: BalanceSide,
+        init_weight: I80F48,
+        maint_weight: I80F48,
+    ) -> MarginfiResult<bool>;
+
+    /// True when `price_type`'s price is more than `MAX_SPOT_EMA_SPREAD_BPS` of the EMA on the side
+    /// that values the position better than the feed's other price. Feeds with one price never
+    /// exceed it.
+    fn spot_ema_spread_exceeds_max(
         &self,
         price_type: OraclePriceType,
         side: BalanceSide,
-    ) -> MarginfiResult;
+    ) -> MarginfiResult<bool>;
 
     fn get_price_and_confidence_of_type(
         &self,
@@ -2229,12 +2249,21 @@ impl PriceAdapter for ScopePriceFeed {
         self.has_borrow_power
     }
 
-    fn check_spot_ema_spread(
+    fn spot_ema_spread_exceeds_weights(
+        &self,
+        _side: BalanceSide,
+        _init_weight: I80F48,
+        _maint_weight: I80F48,
+    ) -> MarginfiResult<bool> {
+        Ok(false)
+    }
+
+    fn spot_ema_spread_exceeds_max(
         &self,
         _price_type: OraclePriceType,
         _side: BalanceSide,
-    ) -> MarginfiResult {
-        Ok(())
+    ) -> MarginfiResult<bool> {
+        Ok(false)
     }
 
     fn get_price_of_type(
@@ -2283,12 +2312,21 @@ impl PriceAdapter for FixedPriceFeed {
         self.has_borrow_power
     }
 
-    fn check_spot_ema_spread(
+    fn spot_ema_spread_exceeds_weights(
+        &self,
+        _side: BalanceSide,
+        _init_weight: I80F48,
+        _maint_weight: I80F48,
+    ) -> MarginfiResult<bool> {
+        Ok(false)
+    }
+
+    fn spot_ema_spread_exceeds_max(
         &self,
         _price_type: OraclePriceType,
         _side: BalanceSide,
-    ) -> MarginfiResult {
-        Ok(())
+    ) -> MarginfiResult<bool> {
+        Ok(false)
     }
 
     fn get_price_of_type(
@@ -2379,12 +2417,21 @@ impl PriceAdapter for SwitchboardPullPriceFeed {
         self.has_borrow_power
     }
 
-    fn check_spot_ema_spread(
+    fn spot_ema_spread_exceeds_weights(
+        &self,
+        _side: BalanceSide,
+        _init_weight: I80F48,
+        _maint_weight: I80F48,
+    ) -> MarginfiResult<bool> {
+        Ok(false)
+    }
+
+    fn spot_ema_spread_exceeds_max(
         &self,
         _price_type: OraclePriceType,
         _side: BalanceSide,
-    ) -> MarginfiResult {
-        Ok(())
+    ) -> MarginfiResult<bool> {
+        Ok(false)
     }
 
     fn get_price_of_type(
@@ -2682,11 +2729,90 @@ impl PriceAdapter for PythPushOraclePriceFeed {
         self.has_borrow_power
     }
 
-    fn check_spot_ema_spread(
+    fn spot_ema_spread_exceeds_weights(
+        &self,
+        side: BalanceSide,
+        init_weight: I80F48,
+        maint_weight: I80F48,
+    ) -> MarginfiResult<bool> {
+        // Spot and EMA share one exponent, and every multiplier this feed carries scales both
+        // prices and both confidences alike. Weights are I80F48 bits, their value times 2^48. Each
+        // side of every comparison below carries the same positive factor `10^exponent * 2^-48`,
+        // so raw integers compare the same as the prices the risk engine uses.
+        //
+        // Prices are i64 and confidences u64, so every `wrapping_mul` below stays under 2^90 in
+        // magnitude, far inside i128: those products cannot wrap. Only the weight products, whose
+        // bound depends on configuration, are checked.
+        let spot = self.price.price as i128;
+        let ema = self.ema_price.price as i128;
+
+        // How far spot is from the EMA on the side that values the position worse
+        let worse_gap = match side {
+            BalanceSide::Assets => ema - spot,
+            BalanceSide::Liabilities => spot - ema,
+        };
+        let past_raw_floor =
+            worse_gap.wrapping_mul(10_000) > ema.wrapping_mul(SPOT_EMA_SPREAD_FLOOR_BPS as i128);
+
+        // Confidence intervals as the risk engine applies them, times 100. Spot's is not checked
+        // against `oracle_max_confidence`: past it, the 5% cap applies, the widest band any valid
+        // Maintenance read could give.
+        let spot_interval = pyth_confidence_interval_x100(spot, self.price.conf);
+        let ema_interval = pyth_confidence_interval_x100(ema, self.ema_price.conf);
+        if !past_raw_floor {
+            // The same gap between the confidence-adjusted prices, times 100: a spot interval wider
+            // than the EMA's moves spot's adjusted price further to the worse side on either side
+            let adjusted_worse_gap = worse_gap.wrapping_mul(100) + spot_interval - ema_interval;
+            // `adjusted_worse_gap / (100 * ema) > bps / 10_000`
+            let past_adjusted_floor = adjusted_worse_gap.wrapping_mul(100)
+                > ema.wrapping_mul(SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS as i128);
+            if !past_adjusted_floor {
+                return Ok(false);
+            }
+        }
+
+        // Collateral must count for at least as much at Maintenance as at Initial, and debt for
+        // at most as much
+        let (spot_adjusted, ema_adjusted) = match side {
+            BalanceSide::Assets => (
+                spot.wrapping_mul(100) - spot_interval,
+                ema.wrapping_mul(100) - ema_interval,
+            ),
+            BalanceSide::Liabilities => (
+                spot.wrapping_mul(100) + spot_interval,
+                ema.wrapping_mul(100) + ema_interval,
+            ),
+        };
+        let maint_value = spot_adjusted
+            .checked_mul(maint_weight.to_bits())
+            .ok_or_else(math_error!())?;
+        let init_value = ema_adjusted
+            .checked_mul(init_weight.to_bits())
+            .ok_or_else(math_error!())?;
+        let exceeded = match side {
+            BalanceSide::Assets => maint_value < init_value,
+            BalanceSide::Liabilities => maint_value > init_value,
+        };
+
+        if exceeded {
+            let spot = i80f48_to_f64(self.get_unweighted_price()?);
+            let ema = i80f48_to_f64(self.get_ema_price()?);
+            msg!(
+                "oracle spot price: {:?}, ema price: {:?}, init weight: {:?}, maint weight: {:?}",
+                spot,
+                ema,
+                i80f48_to_f64(init_weight),
+                i80f48_to_f64(maint_weight)
+            );
+        }
+        Ok(exceeded)
+    }
+
+    fn spot_ema_spread_exceeds_max(
         &self,
         price_type: OraclePriceType,
         side: BalanceSide,
-    ) -> MarginfiResult {
+    ) -> MarginfiResult<bool> {
         let spot = self.price.price as i128;
         let ema = self.ema_price.price as i128;
         // How far `price_type`'s price is on the better side of the other price
@@ -2698,13 +2824,13 @@ impl PriceAdapter for PythPushOraclePriceFeed {
         };
         // `spread / ema > MAX_SPOT_EMA_SPREAD_BPS / 10_000`. Multiplying both sides by `ema` and
         // by 10,000 removes the divisions.
-        if spread * 10_000 > ema * MAX_SPOT_EMA_SPREAD_BPS {
+        let exceeded = spread * 10_000 > ema * MAX_SPOT_EMA_SPREAD_BPS as i128;
+        if exceeded {
             let spot = i80f48_to_f64(self.get_unweighted_price()?);
             let ema = i80f48_to_f64(self.get_ema_price()?);
             msg!("oracle spot price: {:?}, ema price: {:?}", spot, ema);
-            return err!(MarginfiError::OracleMaxSpotEmaSpreadExceeded);
         }
-        Ok(())
+        Ok(exceeded)
     }
 
     fn get_price_of_type(
@@ -2797,8 +2923,24 @@ fn pyth_price_components_to_i80f48(price: I80F48, exponent: i32) -> MarginfiResu
     Ok(price)
 }
 
+/// `CONF_INTERVAL_MULTIPLE` (2.12) times 100
+const CONF_INTERVAL_MULTIPLE_X100: i128 = 212;
+/// `MAX_CONF_INTERVAL` (5%) times 100
+const MAX_CONF_INTERVAL_X100: i128 = 5;
+
+/// A raw Pyth price's confidence interval as the risk engine applies it, times 100 so the 2.12
+/// multiple stays an integer: `conf * 2.12`, capped at 5% of the price. Unlike a risk engine read,
+/// it does not reject a confidence past the bank's `oracle_max_confidence`. Cannot overflow: the
+/// result is under 2^72.
+fn pyth_confidence_interval_x100(price: i128, conf: u64) -> i128 {
+    (conf as i128)
+        .wrapping_mul(CONF_INTERVAL_MULTIPLE_X100)
+        .min(price.max(0).wrapping_mul(MAX_CONF_INTERVAL_X100))
+}
+
 #[cfg(test)]
 mod tests {
+    use fixed_macro::types::I80F48;
     use pretty_assertions::assert_eq;
 
     use crate::utils::hex_to_bytes;
@@ -3005,108 +3147,333 @@ mod tests {
         }
     }
 
-    fn test_pyth_push_feed(spot: i64, ema: i64) -> PythPushOraclePriceFeed {
-        let price = |price: i64| price_update::Price {
+    fn test_pyth_push_feed_with_conf(
+        spot: i64,
+        spot_conf: u64,
+        ema: i64,
+        ema_conf: u64,
+    ) -> PythPushOraclePriceFeed {
+        let price = |price: i64, conf: u64| price_update::Price {
             price,
-            conf: 0,
+            conf,
             exponent: 0,
             publish_time: 42,
         };
         PythPushOraclePriceFeed {
-            price: Box::new(price(spot)),
-            ema_price: Box::new(price(ema)),
+            price: Box::new(price(spot, spot_conf)),
+            ema_price: Box::new(price(ema, ema_conf)),
             has_borrow_power: true,
         }
     }
 
+    fn test_pyth_push_feed(spot: i64, ema: i64) -> PythPushOraclePriceFeed {
+        test_pyth_push_feed_with_conf(spot, 0, ema, 0)
+    }
+
+    fn exceeds_weights(
+        feed: &PythPushOraclePriceFeed,
+        side: BalanceSide,
+        init_weight: I80F48,
+        maint_weight: I80F48,
+    ) -> bool {
+        feed.spot_ema_spread_exceeds_weights(side, init_weight, maint_weight)
+            .unwrap()
+    }
+
+    fn exceeds_max(
+        feed: &PythPushOraclePriceFeed,
+        price_type: OraclePriceType,
+        side: BalanceSide,
+    ) -> bool {
+        feed.spot_ema_spread_exceeds_max(price_type, side).unwrap()
+    }
+
     #[test]
-    fn pyth_spot_below_ema_past_max_spread_fails_ema_asset_and_spot_liability() {
-        // 5% of a 10_000 EMA is 500
-        assert!(test_pyth_push_feed(9_501, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-            .is_ok());
-        assert!(test_pyth_push_feed(9_500, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-            .is_ok());
+    fn confidence_constants_match_risk_engine() {
         assert_eq!(
-            test_pyth_push_feed(9_499, 10_000)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+            (CONF_INTERVAL_MULTIPLE * I80F48::from_num(100)).round(),
+            I80F48::from_num(CONF_INTERVAL_MULTIPLE_X100)
         );
         assert_eq!(
-            test_pyth_push_feed(i64::MIN, i64::MAX)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
-        assert_eq!(
-            test_pyth_push_feed(-1, 0)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
-
-        assert!(test_pyth_push_feed(i64::MAX, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Assets)
-            .is_ok());
-
-        assert!(test_pyth_push_feed(9_500, 10_000)
-            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Liabilities)
-            .is_ok());
-        assert_eq!(
-            test_pyth_push_feed(9_499, 10_000)
-                .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Liabilities)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
+            (MAX_CONF_INTERVAL * I80F48::from_num(100)).round(),
+            I80F48::from_num(MAX_CONF_INTERVAL_X100)
         );
     }
 
     #[test]
-    fn pyth_spot_above_ema_past_max_spread_fails_spot_asset_and_ema_liability() {
+    fn pyth_collateral_spot_below_ema_past_weight_gap_exceeds() {
+        // Weights 0.8 and 0.9 allow spot down to 8/9 of the EMA: 8_888.88.. of 10_000
+        let (init, maint) = (I80F48!(0.8), I80F48!(0.9));
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(8_889, 10_000),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed(8_888, 10_000),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // Spot above the EMA never exceeds for collateral
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(20_000, 10_000),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // Zero Initial weight: the collateral backs no borrow, so no gap is too large
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(1, 10_000),
+            BalanceSide::Assets,
+            I80F48::ZERO,
+            maint
+        ));
+    }
+
+    #[test]
+    fn pyth_debt_spot_above_ema_past_weight_gap_exceeds() {
+        // Weights 1.25 and 1.1 allow spot up to 1.25/1.1 of the EMA: 11_363.63.. of 10_000
+        let (init, maint) = (I80F48!(1.25), I80F48!(1.1));
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(11_363, 10_000),
+            BalanceSide::Liabilities,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed(11_364, 10_000),
+            BalanceSide::Liabilities,
+            init,
+            maint
+        ));
+        // Spot below the EMA never exceeds for debt
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(1, 10_000),
+            BalanceSide::Liabilities,
+            init,
+            maint
+        ));
+    }
+
+    #[test]
+    fn pyth_equal_weights_exceed_only_past_floor() {
+        // Equal weights leave no gap, so the 1% floor decides
+        let one = I80F48::ONE;
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(9_900, 10_000),
+            BalanceSide::Assets,
+            one,
+            one
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed(9_899, 10_000),
+            BalanceSide::Assets,
+            one,
+            one
+        ));
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed(10_100, 10_000),
+            BalanceSide::Liabilities,
+            one,
+            one
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed(10_101, 10_000),
+            BalanceSide::Liabilities,
+            one,
+            one
+        ));
+    }
+
+    #[test]
+    fn pyth_spot_confidence_wider_than_ema_confidence_counts() {
+        // Raw prices are within the 0.8/0.9 gap (spot 8_900 vs a limit of 8_888.88..), but a wider
+        // spot confidence lowers spot's adjusted price: 8_900 - 2.12 * 10 = 8_878.8
+        let (init, maint) = (I80F48!(0.8), I80F48!(0.9));
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(8_900, 0, 10_000, 0),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(8_900, 10, 10_000, 0),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // A matching EMA confidence lowers the Initial side too: 8_878.8 * 0.9 >= 9_978.8 * 0.8
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(8_900, 10, 10_000, 10),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // The interval is capped at 5% of the price, as in the risk engine: an EMA confidence of
+        // 1_000 adjusts the EMA by 500, not 2_120
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(8_500, 0, 10_000, 1_000),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(8_400, 0, 10_000, 1_000),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+    }
+
+    #[test]
+    fn pyth_confidence_divergence_exceeds_past_adjusted_floor() {
+        // Spot and EMA are both 10_000, within the 1% raw floor. EMA confidence is 0. Spot
+        // confidence moves spot's adjusted price by 2.12 times itself: 141 moves it 2.99% and 142
+        // moves it 3.01%, either side of the 3% adjusted floor.
+        let (init, maint) = (I80F48!(0.95), I80F48!(0.97));
+        // Both confidences put collateral past its weights (9_701 * 0.97 < 10_000 * 0.95), but only
+        // the wider one is past the adjusted floor
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 141, 10_000, 0),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 142, 10_000, 0),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // Spot confidence 200 moves spot's adjusted price 4.24%: past the adjusted floor
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 200, 10_000, 0),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // A matching EMA confidence cancels the divergence
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 200, 10_000, 200),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        // Weights with room for the divergence pass even past the adjusted floor:
+        // 9_576 * 0.97 >= 10_000 * 0.9
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 200, 10_000, 0),
+            BalanceSide::Assets,
+            I80F48!(0.9),
+            maint
+        ));
+        // Debt with unit weights: a wide spot confidence raises spot's adjusted price the same way
+        let one = I80F48::ONE;
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 141, 10_000, 0),
+            BalanceSide::Liabilities,
+            one,
+            one
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 142, 10_000, 0),
+            BalanceSide::Liabilities,
+            one,
+            one
+        ));
+        // A wider EMA confidence never counts against the position
+        assert!(!exceeds_weights(
+            &test_pyth_push_feed_with_conf(10_000, 0, 10_000, 200),
+            BalanceSide::Liabilities,
+            one,
+            one
+        ));
+    }
+
+    #[test]
+    fn pyth_weight_gap_extreme_values_do_not_overflow() {
+        let (init, maint) = (I80F48!(0.8), I80F48!(0.9));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(1, u64::MAX, i64::MAX, u64::MAX),
+            BalanceSide::Assets,
+            init,
+            maint
+        ));
+        assert!(exceeds_weights(
+            &test_pyth_push_feed_with_conf(i64::MAX, u64::MAX, 1, u64::MAX),
+            BalanceSide::Liabilities,
+            I80F48!(1.25),
+            I80F48!(1.1)
+        ));
+    }
+
+    #[test]
+    fn pyth_spot_below_ema_past_max_spread_exceeds_ema_asset_and_spot_liability() {
+        use BalanceSide::{Assets, Liabilities};
+        use OraclePriceType::{RealTime, TimeWeighted};
         // 5% of a 10_000 EMA is 500
-        assert!(test_pyth_push_feed(10_499, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-            .is_ok());
-        assert!(test_pyth_push_feed(10_500, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-            .is_ok());
-        assert_eq!(
-            test_pyth_push_feed(10_501, 10_000)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
-        assert_eq!(
-            test_pyth_push_feed(i64::MAX, i64::MIN)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
-        assert_eq!(
-            test_pyth_push_feed(1, 0)
-                .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
+        for (spot, ema, exceeded) in [
+            (9_501, 10_000, false),
+            (9_500, 10_000, false),
+            (9_499, 10_000, true),
+            (i64::MIN, i64::MAX, true),
+            (-1, 0, true),
+            (i64::MAX, 10_000, false),
+        ] {
+            let feed = test_pyth_push_feed(spot, ema);
+            assert_eq!(exceeds_max(&feed, TimeWeighted, Assets), exceeded);
+        }
+        assert!(!exceeds_max(
+            &test_pyth_push_feed(9_500, 10_000),
+            RealTime,
+            Liabilities
+        ));
+        assert!(exceeds_max(
+            &test_pyth_push_feed(9_499, 10_000),
+            RealTime,
+            Liabilities
+        ));
+    }
 
-        assert!(test_pyth_push_feed(1, 10_000)
-            .check_spot_ema_spread(OraclePriceType::TimeWeighted, BalanceSide::Liabilities)
-            .is_ok());
+    #[test]
+    fn pyth_spot_above_ema_past_max_spread_exceeds_spot_asset_and_ema_liability() {
+        use BalanceSide::{Assets, Liabilities};
+        use OraclePriceType::{RealTime, TimeWeighted};
+        // 5% of a 10_000 EMA is 500
+        for (spot, ema, exceeded) in [
+            (10_499, 10_000, false),
+            (10_500, 10_000, false),
+            (10_501, 10_000, true),
+            (i64::MAX, i64::MIN, true),
+            (1, 0, true),
+            (1, 10_000, false),
+        ] {
+            let feed = test_pyth_push_feed(spot, ema);
+            assert_eq!(exceeds_max(&feed, TimeWeighted, Liabilities), exceeded);
+        }
+        assert!(!exceeds_max(
+            &test_pyth_push_feed(10_500, 10_000),
+            RealTime,
+            Assets
+        ));
+        assert!(exceeds_max(
+            &test_pyth_push_feed(10_501, 10_000),
+            RealTime,
+            Assets
+        ));
+    }
 
-        assert!(test_pyth_push_feed(10_500, 10_000)
-            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
-            .is_ok());
-        assert_eq!(
-            test_pyth_push_feed(10_501, 10_000)
-                .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
-                .unwrap_err(),
-            MarginfiError::OracleMaxSpotEmaSpreadExceeded.into()
-        );
-
-        assert!(test_switchboard_pull_feed(1)
-            .check_spot_ema_spread(OraclePriceType::RealTime, BalanceSide::Assets)
-            .is_ok());
+    #[test]
+    fn single_price_feeds_never_exceed() {
+        let feed = test_switchboard_pull_feed(1);
+        assert!(!feed
+            .spot_ema_spread_exceeds_max(OraclePriceType::RealTime, BalanceSide::Assets)
+            .unwrap());
+        assert!(!feed
+            .spot_ema_spread_exceeds_weights(BalanceSide::Assets, I80F48::ONE, I80F48::ZERO)
+            .unwrap());
     }
 
     #[test]

@@ -123,6 +123,7 @@ async fn limit_orders_overlap_ab_nearly_closes_a_ad_fails() -> anyhow::Result<()
             OrderTrigger::StopLoss {
                 threshold: fp!(1.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -134,6 +135,7 @@ async fn limit_orders_overlap_ab_nearly_closes_a_ad_fails() -> anyhow::Result<()
             OrderTrigger::StopLoss {
                 threshold: fp!(1.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -281,6 +283,7 @@ async fn limit_orders_overlap_ab_nearly_closes_a_no_withdraw_all_ok() -> anyhow:
             OrderTrigger::StopLoss {
                 threshold: fp!(1.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -370,6 +373,7 @@ async fn limit_orders_overlap_ab_close_a_reopen_a_ad_fails() -> anyhow::Result<(
             OrderTrigger::StopLoss {
                 threshold: fp!(1.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -381,6 +385,7 @@ async fn limit_orders_overlap_ab_close_a_reopen_a_ad_fails() -> anyhow::Result<(
             OrderTrigger::StopLoss {
                 threshold: fp!(1.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -492,6 +497,7 @@ async fn limit_orders_overlap_ab_reduces_a_ad_fails_end() -> anyhow::Result<()> 
                 threshold: fp!(200.0).into(),
                 // 9% slippage
                 max_slippage: slippage_bps(900),
+                max_spread: 0,
             },
         )
         .await?;
@@ -503,6 +509,7 @@ async fn limit_orders_overlap_ab_reduces_a_ad_fails_end() -> anyhow::Result<()> 
             OrderTrigger::StopLoss {
                 threshold: fp!(200.0).into(),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -645,6 +652,7 @@ async fn limit_orders_open_max_count() -> anyhow::Result<()> {
                     OrderTrigger::StopLoss {
                         threshold: fp!(1_000_000.0).into(),
                         max_slippage: 0,
+                        max_spread: 0,
                     },
                 )
                 .await?;

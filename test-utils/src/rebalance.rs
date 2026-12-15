@@ -410,6 +410,7 @@ impl RebalanceFixture {
                 OrderTrigger::StopLoss {
                     threshold: WrappedI80F48::from(I80F48::ONE),
                     max_slippage: 0,
+                    max_spread: 0,
                 },
             )
             .await?;

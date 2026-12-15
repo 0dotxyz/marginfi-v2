@@ -97,31 +97,73 @@ This ensures health calculations are conservative even when oracle prices are un
 ### Spot and EMA Spread
 
 Pyth feeds publish a spot price and an EMA, a slower average of the spot price. Initial Health
-uses the EMA and Maint Health uses the spot price. These actions fail with
-`OracleMaxSpotEmaSpreadExceeded` while the price they rely on is better for the account than the
-feed's other price by more than 5% of the EMA (`MAX_SPOT_EMA_SPREAD_BPS`):
+uses the EMA and Maint Health uses the spot price. While the two are far apart, a borrow that
+Initial Health allows at the EMA could be liquidatable at spot straight away. These actions fail
+with `OracleMaxSpotEmaSpreadExceeded` to prevent that:
 
-- **Borrow, withdraw and the end of a flashloan** check Initial Health at the EMA. They fail while
-  collateral spot is more than 5% below its EMA, or debt spot is more than 5% above its EMA.
+- **Borrow, withdraw and the end of a flashloan**, when the account has debt afterwards. They fail
+  while any position counts for more in Initial Health than in Maint Health:
+  - collateral, when spot × its Maintenance weight is below EMA × its Initial weight
+  - debt, when spot × its Maintenance weight is above EMA × its Initial weight
+
+  Both sides move each price by its confidence band the way the risk engine does (price minus
+  2.12 times the confidence for collateral, plus for debt, capped at 5% of the price). Unlike a
+  Maint Health read, the check does not reject a spot confidence past the bank's
+  `oracle_max_confidence`: it takes it at the full 5% band, the most pessimistic value any valid
+  Maint Health read could give, so the check is at least as strict. Initial Health has never
+  required a valid spot price, so a borrow can still go through while a Maint Health read of the
+  same position would fail. Weights include e-mode,
+  same-asset e-mode and the `total_asset_value_init_limit` discount. The gap must also be past a
+  floor, on the side that values the position worse, so banks whose two weights are equal or
+  nearly equal don't fail on every small move. Either is enough:
+  - the raw prices are more than 1% of the EMA apart (`SPOT_EMA_SPREAD_FLOOR_BPS`)
+  - the confidence-adjusted prices are more than 3% of the EMA apart
+    (`SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS`). This catches a spot confidence much wider than the
+    EMA's, which Pyth's averaged EMA confidence lags behind, while ignoring routine widening.
+
+  Within both floors a position can still count for slightly more in Initial Health than in Maint
+  Health, by up to about 3% of its price. For example, collateral with weights 0.95 and 0.97 and
+  spot equal to its EMA, whose spot confidence adjusts it by 2.968% while the EMA's adjusts it by
+  nothing, passes the check while Maint Health counts it below its Initial Health value. That is
+  accepted in exchange for liveness: it costs the user a liquidation premium, not the protocol
+  bad debt.
 - **Rebalance** checks Maint Health at spot. It fails while collateral spot is more than 5% above
-  its EMA, or debt spot is more than 5% below its EMA.
-- **Order execution** limits what the keeper takes at EMA values. It fails while the order's
-  collateral spot is more than 5% above its EMA, or the order's debt spot is more than 5% below its
-  EMA. Balances outside the order are not checked.
+  its EMA, or debt spot is more than 5% below its EMA (`MAX_SPOT_EMA_SPREAD_BPS`). A keeper only
+  earns the rebalance tip, so this fixed limit is enough.
+- **Order execution** limits what the executor gains beyond EMA values to the order's own
+  tolerance. See [Orders](../USER/ORDERS.md).
 
-For example, take a bank whose EMA is $100. An account with debt that holds its collateral cannot
-borrow or withdraw while the spot price is under $95, and cannot be rebalanced while the spot
-price is over $105. Repaying and depositing still work. An account with no debt can still withdraw
-and be rebalanced. Collateral that Initial Health already counts as zero, such as collateral in a
-Paused or ReduceOnly bank, is not checked on a borrow or withdraw. Banks on other oracles have a
-single price and are not affected.
+For example, take collateral with weights 0.8 (Initial) and 0.9 (Maintenance) and an EMA of $100,
+with no confidence. Initial Health counts it at $80, and Maint Health counts it at less than that
+once spot falls below $88.89 (8/9 of the EMA). An account with debt that holds it cannot borrow or
+withdraw while spot is under $88.89. Debt with weights 1.25 and 1.1 blocks the account once its
+spot rises above $113.64. At its limit, an account borrowed up to its Initial Health has Maint
+Health at spot no lower than its Initial Health at the EMA.
 
-Liquidation is not checked. Receivership liquidation does not run this check, and
-`lending_account_liquidate` skips it for the liquidator's account. A liquidator left with debt is
-still checked on a later borrow or withdraw.
+Each position is checked on its own, so one position past its limit blocks borrows and withdraws
+for the whole account, even when other collateral would cover the debt. This includes hedged
+positions on the same feed, such as LST collateral against SOL debt.
 
-`lending_account_pulse_health` does not run this check either. A health cache can show positive
-Initial Health while a borrow or withdraw fails with `OracleMaxSpotEmaSpreadExceeded`.
+Repaying and depositing still work. An account with no debt can still withdraw and be rebalanced.
+Collateral that Initial Health counts as zero is not checked: zero Initial weight, Paused or
+ReduceOnly banks, Isolated banks, and stale oracles that Initial Health skips. Banks on other
+oracles have a single price and are not affected.
+
+Liquidation intentionally uses spot and does not run this check. During a genuine price move the
+EMA lags, and liquidations must still proceed at spot to clear risk before it becomes bad debt.
+Receivership liquidation and deleverage do not run it, and `lending_account_liquidate` skips it
+for the liquidator's account. A liquidator left with debt is checked on a later borrow or withdraw.
+
+Liquidators with cash in hand operate independently of the spread. Liquidators that depend on a
+flashloan are subject to it: the end of the flashloan runs the check on the liquidator's own
+account if it still has debt then, and fails while any of its positions is past its limit,
+including collateral just seized. Repay all flashloaned debt before the flashloan ends, or
+liquidate from an account that holds no other debt.
+
+`lending_account_pulse_health` does not fail on this check. It sets `SPOT_EMA_SPREAD_EXCEEDED` (64)
+in the health cache flags when any position is past its limit, for an account with or without
+debt. While that flag is set, a borrow, or a withdraw or the end of a flashloan that leaves the
+account with debt, fails even when Initial Health is positive.
 
 ## Risk Tiers
 
@@ -204,7 +246,9 @@ protocol enforces that the receiver does not extract more than the max fee as pr
 | `ZERO_AMOUNT_THRESHOLD` | 0.0001 | Amounts below this are treated as zero |
 | `CONF_INTERVAL_MULTIPLE` | 2.12 | Multiplier for oracle confidence intervals |
 | `MAX_CONF_INTERVAL` | 5% | Default maximum confidence interval |
-| `MAX_SPOT_EMA_SPREAD_BPS` | 500 (5%) | Largest gap between a Pyth spot price and its EMA that a borrow, withdraw, rebalance or order execution accepts |
+| `SPOT_EMA_SPREAD_FLOOR_BPS` | 100 (1%) | Smallest gap between a Pyth spot price and its EMA at which a borrow, withdraw or the end of a flashloan fails on a position past its weights |
+| `SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS` | 300 (3%) | As `SPOT_EMA_SPREAD_FLOOR_BPS`, for the gap between the confidence-adjusted prices; either floor is enough |
+| `MAX_SPOT_EMA_SPREAD_BPS` | 500 (5%) | Largest gap between a Pyth spot price and its EMA that a rebalance of an account with debt accepts |
 | `MAX_PYTH_ORACLE_AGE` | 60s | Maximum Pyth oracle age |
 | `ORACLE_MIN_AGE` | 10s | Minimum allowed `oracle_max_age` setting |
 

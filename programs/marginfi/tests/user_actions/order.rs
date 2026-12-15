@@ -7,7 +7,7 @@ use fixtures::{
     assert_anchor_error, assert_custom_error, bank::BankFixture,
     marginfi_account::MarginfiAccountFixture, native, prelude::*,
 };
-use marginfi::constants::PROGRAM_VERSION;
+use marginfi::constants::{DEFAULT_ORDER_MAX_SPREAD, MAX_ORDER_SPREAD, PROGRAM_VERSION};
 use marginfi::events::MarginfiAccountExecuteOrderEvent;
 use marginfi::prelude::MarginfiError;
 use marginfi::state::{bank::BankImpl, marginfi_account::calc_value};
@@ -49,6 +49,7 @@ fn stop_loss_trigger(threshold: I80F48, max_slippage: u32) -> OrderTrigger {
     OrderTrigger::StopLoss {
         threshold: WrappedI80F48::from(threshold),
         max_slippage,
+        max_spread: 0,
     }
 }
 
@@ -58,6 +59,7 @@ fn take_profit_trigger(threshold: I80F48, max_slippage: u32) -> OrderTrigger {
     OrderTrigger::TakeProfit {
         threshold: WrappedI80F48::from(threshold),
         max_slippage,
+        max_spread: 0,
     }
 }
 
@@ -66,11 +68,52 @@ fn both_trigger(stop_loss: I80F48, take_profit: I80F48, max_slippage: u32) -> Or
         stop_loss: WrappedI80F48::from(stop_loss),
         take_profit: WrappedI80F48::from(take_profit),
         max_slippage,
+        max_spread: 0,
     }
 }
 
 fn slippage_bps(bps: u32) -> u32 {
     centi_to_u32(I80F48::from_num(bps as f64 / 10_000.0))
+}
+
+/// The same u32 percent encoding as slippage
+fn spread_bps(bps: u32) -> u32 {
+    slippage_bps(bps)
+}
+
+/// `trigger` with its spot/EMA spread tolerance set to `max_spread`
+fn with_max_spread(trigger: OrderTrigger, max_spread: u32) -> OrderTrigger {
+    match trigger {
+        OrderTrigger::StopLoss {
+            threshold,
+            max_slippage,
+            ..
+        } => OrderTrigger::StopLoss {
+            threshold,
+            max_slippage,
+            max_spread,
+        },
+        OrderTrigger::TakeProfit {
+            threshold,
+            max_slippage,
+            ..
+        } => OrderTrigger::TakeProfit {
+            threshold,
+            max_slippage,
+            max_spread,
+        },
+        OrderTrigger::Both {
+            stop_loss,
+            take_profit,
+            max_slippage,
+            ..
+        } => OrderTrigger::Both {
+            stop_loss,
+            take_profit,
+            max_slippage,
+            max_spread,
+        },
+    }
 }
 
 async fn setup_execution_fixture_with_params(
@@ -847,22 +890,34 @@ async fn execute_order_fails_health_check(
 /// which previously passed and was the basis for an exploit that left untagged debt as bad debt.
 ///
 /// Scenario (maintenance weights, zero confidence):
-/// * Order pair: 2000 USDC (aw 1.0) / 100 SOL debt (lw 1.10); SOL spot 9.5, EMA 10.
+/// * Order pair: 2000 USDC (aw 1.0) / 100 SOL debt (lw 1.10); SOL spot `sol_spot`, EMA 10.
 /// * Untagged: 340 "BTC" (SolEquivalent, aw 0.90) that has crashed from 10 to `btc_price`,
 ///   and 2700 PyUSD debt (lw 1.0).
 /// * Take-profit at 900; pair net at EMA is 2000 - 1000 = 1000, so it triggers.
-/// * Keeper repays the 100 SOL (950 at spot) and withdraws 950 USDC.
+/// * Keeper repays the 100 SOL and withdraws 950 USDC.
 ///   Pair net at EMA after = 1050 >= 1000, which the old pair-only check accepted.
 ///
+/// SOL spot 10% below its EMA, the original exploit: the keeper would repay the debt for $100
+/// less than its EMA value, 10% of the pair's $1000 net, past the order's default 2% spread
+/// tolerance. Execution fails at start, before the health check is reached:
+/// * btc_price = 5.00: maint health -160.
+/// * btc_price = 5.45: maint health -22.3.
+///
+/// SOL spot 5% below its EMA, with the order tolerating a 6% spread ($50 of $60): the spread passes
+/// and the health check decides:
 /// * btc_price = 5.00: maint health -215 -> -120. Improved, still unhealthy: must fail.
 /// * btc_price = 5.45: maint health -77.3 -> +17.7. A rescue that ends healthy: must pass.
-#[test_case(5.0, -215.0, false ; "stays_unhealthy_rejected")]
-#[test_case(5.45, -77.3, true ; "rescued_to_healthy_succeeds")]
+#[test_case(5.0, 9.0, -160.0, 0, Some(MarginfiError::OracleMaxSpotEmaSpreadExceeded) ; "ten_pct_skew_stays_unhealthy_spread_rejected")]
+#[test_case(5.45, 9.0, -22.3, 0, Some(MarginfiError::OracleMaxSpotEmaSpreadExceeded) ; "ten_pct_skew_rescue_spread_rejected")]
+#[test_case(5.0, 9.5, -215.0, spread_bps(600), Some(MarginfiError::WorseHealthPostExecution) ; "five_pct_skew_stays_unhealthy_rejected")]
+#[test_case(5.45, 9.5, -77.3, spread_bps(600), None ; "five_pct_skew_rescued_to_healthy_succeeds")]
 #[tokio::test]
 async fn execute_order_must_leave_account_healthy_under_ema_skew(
     btc_price: f64,
+    sol_spot: f64,
     expected_maint_health_before: f64,
-    expect_success: bool,
+    max_spread: u32,
+    expected_error: Option<MarginfiError>,
 ) -> anyhow::Result<()> {
     // ---------------------------------------------------------------------
     // Setup
@@ -945,19 +1000,19 @@ async fn execute_order_must_leave_account_healthy_under_ema_skew(
     let order_pda = borrower
         .try_place_order(
             vec![usdc_bank.key, sol_bank.key],
-            take_profit_trigger(fp!(900), slippage_bps(100)),
+            with_max_spread(take_profit_trigger(fp!(900), slippage_bps(100)), max_spread),
         )
         .await?;
     assert_active_orders(&borrower, 1).await;
 
-    // Crash: "BTC" falls; SOL spot falls 5% below its (lagging) EMA.
+    // Crash: "BTC" falls; SOL spot falls below its (lagging) EMA.
     test_f
         .set_pyth_oracle_price_native(PYTH_SOL_EQUIVALENT_FEED, sol_native(btc_price), 0, NOW)
         .await;
     test_f
         .set_pyth_oracle_price_and_ema_native(
             PYTH_SOL_FEED,
-            sol_native(9.5),
+            sol_native(sol_spot),
             sol_native(10.0),
             0,
             NOW,
@@ -1023,14 +1078,17 @@ async fn execute_order_must_leave_account_healthy_under_ema_skew(
         .process_transaction(tx)
         .await;
 
-    if expect_success {
-        result?;
-        assert_active_orders(&borrower, 0).await;
-        let cache = borrower.load().await.health_cache;
-        assert!(cache.is_healthy());
-    } else {
-        assert_custom_error!(result.unwrap_err(), MarginfiError::WorseHealthPostExecution);
-        assert_active_orders(&borrower, 1).await;
+    match expected_error {
+        None => {
+            result?;
+            assert_active_orders(&borrower, 0).await;
+            let cache = borrower.load().await.health_cache;
+            assert!(cache.is_healthy());
+        }
+        Some(error) => {
+            assert_custom_error!(result.unwrap_err(), error);
+            assert_active_orders(&borrower, 1).await;
+        }
     }
 
     Ok(())
@@ -1184,6 +1242,9 @@ async fn execute_order_success(
     assert_eq!(event.order, order_pda);
     assert_eq!(event.created_at, order_before.created_at);
     assert_eq!(event.max_slippage, order_before.max_slippage);
+    // The order leaves its spread tolerance at 0, which executes at the default
+    assert_eq!(order_before.max_spread, 0);
+    assert_eq!(event.max_spread, DEFAULT_ORDER_MAX_SPREAD);
     assert_eq!(event.asset_bank, asset_bank_f.key);
     assert_eq!(event.triggered, expected_trigger);
     assert_eq!(event.closure_recipient, closure_recipient.pubkey());
@@ -1300,6 +1361,7 @@ async fn execute_order_success(
         OrderTrigger::TakeProfit {
             threshold,
             max_slippage,
+            ..
         } => {
             let threshold: I80F48 = threshold.into();
             let trigger_threshold = threshold.to_num::<f64>();
@@ -1309,6 +1371,7 @@ async fn execute_order_success(
         OrderTrigger::StopLoss {
             threshold: _,
             max_slippage,
+            ..
         } => {
             // For stop-loss ensure: new asset value >= (old asset value - old liability value)
             let pre_asset_shares: I80F48 = pre_asset.asset_shares.into();
@@ -1328,6 +1391,7 @@ async fn execute_order_success(
             stop_loss: _,
             take_profit,
             max_slippage,
+            ..
         } => {
             // take-profit
             let threshold: I80F48 = take_profit.into();
@@ -1529,6 +1593,44 @@ async fn place_order_slippage_cap(
         // At or below the cap: allowed.
         result?;
         assert_active_orders(&borrower_mfi_account_f, 1).await;
+    }
+
+    Ok(())
+}
+
+// Every order is capped at MAX_ORDER_SPREAD (~10%). 1099 bps is above it and 900 bps below it
+// regardless of u32 encoding rounding. MAX_ORDER_SPREAD itself and 0 (the default) are allowed.
+#[test_case(with_max_spread(stop_loss_trigger(fp!(50), 0), spread_bps(1099)), true)]
+#[test_case(with_max_spread(take_profit_trigger(fp!(150), 0), spread_bps(10_000)), true)] // 100%
+#[test_case(with_max_spread(both_trigger(fp!(1), fp!(5), 0), u32::MAX), true)]
+#[test_case(with_max_spread(stop_loss_trigger(fp!(50), 0), spread_bps(900)), false)]
+#[test_case(with_max_spread(take_profit_trigger(fp!(150), 0), MAX_ORDER_SPREAD), false)]
+#[test_case(with_max_spread(both_trigger(fp!(1), fp!(5), 0), 0), false)]
+#[tokio::test]
+async fn place_order_spread_cap(trigger: OrderTrigger, should_fail: bool) -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let asset_bank_f = test_f.get_bank(&BankMint::Fixed);
+    let liability_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let borrower_mfi_account_f =
+        create_borrower_with_positions(&test_f, asset_bank_f, 70.0, liability_bank_f, 50.0).await?;
+
+    let result = borrower_mfi_account_f
+        .try_place_order(vec![asset_bank_f.key, liability_bank_f.key], trigger)
+        .await;
+
+    if should_fail {
+        assert_custom_error!(result.unwrap_err(), MarginfiError::OrderSpreadTooHigh);
+        assert_active_orders(&borrower_mfi_account_f, 0).await;
+    } else {
+        let order_pda = result?;
+        assert_active_orders(&borrower_mfi_account_f, 1).await;
+        let order = borrower_mfi_account_f.load_order(order_pda).await;
+        let expected = match trigger {
+            OrderTrigger::StopLoss { max_spread, .. }
+            | OrderTrigger::TakeProfit { max_spread, .. }
+            | OrderTrigger::Both { max_spread, .. } => max_spread,
+        };
+        assert_eq!(order.max_spread, expected);
     }
 
     Ok(())
@@ -2669,8 +2771,33 @@ async fn start_execute_order_gates_breaching_tagged_liability() -> anyhow::Resul
     Ok(())
 }
 
-/// An order holds its keeper to EMA values. `start_execute_order` fails while the order's
-/// collateral trades more than 5% above its EMA, and at 5% the keeper takes what the order allows.
+/// Asserts the order's tagged asset balance holds `expected` native tokens
+async fn assert_order_asset_amount(
+    borrower: &MarginfiAccountFixture,
+    asset_bank_f: &BankFixture,
+    expected: I80F48,
+) -> anyhow::Result<()> {
+    let account = borrower.load().await;
+    let balance = account
+        .lending_account
+        .balances
+        .iter()
+        .find(|b| b.is_active() && b.bank_pk == asset_bank_f.key)
+        .unwrap();
+    assert_eq!(
+        asset_bank_f
+            .load()
+            .await
+            .get_asset_amount(balance.asset_shares.into())?,
+        expected
+    );
+    Ok(())
+}
+
+/// An order holds its executor to EMA values, and limits what the executor gains beyond them from
+/// collateral whose spot is above its EMA to the order's spread tolerance, as a share of the
+/// order's net EMA value. Here 10 SOL against $60 of debt nets $60 at a $12 EMA, so a 5% tolerance
+/// allows $3: SOL spot up to $12.30.
 #[tokio::test]
 async fn start_execute_order_gates_tagged_asset_spot_above_ema() -> anyhow::Result<()> {
     let (
@@ -2690,7 +2817,7 @@ async fn start_execute_order_gates_tagged_asset_spot_above_ema() -> anyhow::Resu
         BankMint::Usdc,
         60.0,
         BankMint::Fixed,
-        take_profit_trigger(fp!(60), 0),
+        with_max_spread(take_profit_trigger(fp!(60), 0), spread_bps(500)),
     )
     .await?;
 
@@ -2698,9 +2825,9 @@ async fn start_execute_order_gates_tagged_asset_spot_above_ema() -> anyhow::Resu
     let liability_bank_f = test_f.get_bank(&liability_mint);
 
     // SOL's EMA rises to $12: the pair nets 10 * $12 - $60 = $60, which triggers the take-profit.
-    // SOL spot is one native unit more than 5% above the EMA
+    // SOL spot at $12.300001 lets the executor gain $3.00001
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_600_000_001, 12_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_300_001_000, 12_000_000_000, 0, 0)
         .await;
     let res = execute_order_with_withdraw(
         &test_f,
@@ -2721,9 +2848,10 @@ async fn start_execute_order_gates_tagged_asset_spot_above_ema() -> anyhow::Resu
     );
     assert_active_orders(&borrower_mfi_account_f, 1).await;
 
-    // SOL spot is exactly 5% above its EMA. The order leaves the user $60 at the EMA, 5 SOL
+    // SOL spot at $12.299999: the executor gains $2.99999. The order leaves the user $60 at the
+    // EMA, 5 SOL
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_600_000_000, 12_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_299_999_000, 12_000_000_000, 0, 0)
         .await;
     let res = execute_order_with_withdraw(
         &test_f,
@@ -2758,26 +2886,17 @@ async fn start_execute_order_gates_tagged_asset_spot_above_ema() -> anyhow::Resu
 
     assert!(res.is_ok());
     assert_active_orders(&borrower_mfi_account_f, 0).await;
-    let borrower_account = borrower_mfi_account_f.load().await;
-    let asset_balance = borrower_account
-        .lending_account
-        .balances
-        .iter()
-        .find(|b| b.is_active() && b.bank_pk == asset_bank_f.key)
-        .unwrap();
-    assert_eq!(
-        asset_bank_f
-            .load()
-            .await
-            .get_asset_amount(asset_balance.asset_shares.into())?,
-        I80F48::from(native!(5, "SOL"))
-    );
-
-    Ok(())
+    assert_order_asset_amount(
+        &borrower_mfi_account_f,
+        asset_bank_f,
+        I80F48::from(native!(5, "SOL")),
+    )
+    .await
 }
 
-/// `start_execute_order` fails while the order's debt trades more than 5% below its EMA, and at
-/// 5% the keeper takes what the order allows.
+/// The executor's gain from debt whose spot is below its EMA counts the same way. The order leaves
+/// its tolerance at 0, which uses the 2% default: $200 of USDC against 10 SOL of debt nets $110 at
+/// a $9 EMA, so the executor may gain $2.20, SOL spot down to $8.78.
 #[tokio::test]
 async fn start_execute_order_gates_tagged_liability_spot_below_ema() -> anyhow::Result<()> {
     let (
@@ -2805,9 +2924,9 @@ async fn start_execute_order_gates_tagged_liability_spot_below_ema() -> anyhow::
     let liability_bank_f = test_f.get_bank(&liability_mint);
 
     // SOL's EMA falls to $9: the pair nets $200 - 10 * $9 = $110, which triggers the take-profit.
-    // SOL spot is one native unit more than 5% below the EMA
+    // SOL spot at $8.779999 lets the executor gain $2.20001
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_549_999_999, 9_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_779_999_000, 9_000_000_000, 0, 0)
         .await;
     let res = execute_order_with_withdraw(
         &test_f,
@@ -2828,9 +2947,9 @@ async fn start_execute_order_gates_tagged_liability_spot_below_ema() -> anyhow::
     );
     assert_active_orders(&borrower_mfi_account_f, 1).await;
 
-    // SOL spot is exactly 5% below its EMA. The order leaves the user $110 of USDC
+    // SOL spot at $8.780001: the executor gains $2.19999. The order leaves the user $110 of USDC
     test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_550_000_000, 9_000_000_000, 0, 0)
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_780_001_000, 9_000_000_000, 0, 0)
         .await;
     let res = execute_order_with_withdraw(
         &test_f,
@@ -2865,22 +2984,92 @@ async fn start_execute_order_gates_tagged_liability_spot_below_ema() -> anyhow::
 
     assert!(res.is_ok());
     assert_active_orders(&borrower_mfi_account_f, 0).await;
-    let borrower_account = borrower_mfi_account_f.load().await;
-    let asset_balance = borrower_account
-        .lending_account
-        .balances
-        .iter()
-        .find(|b| b.is_active() && b.bank_pk == asset_bank_f.key)
-        .unwrap();
-    assert_eq!(
-        asset_bank_f
-            .load()
-            .await
-            .get_asset_amount(asset_balance.asset_shares.into())?,
-        I80F48::from(native!(110, "USDC"))
-    );
+    assert_order_asset_amount(
+        &borrower_mfi_account_f,
+        asset_bank_f,
+        I80F48::from(native!(110, "USDC")),
+    )
+    .await
+}
 
-    Ok(())
+/// The tolerance is a share of the order's net value, not of each position, so a leveraged order
+/// allows a smaller gap. 10 SOL against $100 of debt nets $20 at a $12 EMA: a 5% tolerance allows
+/// the executor $1, SOL spot up to $12.10. The same 1% gap is 2% of the $60 net in
+/// `start_execute_order_gates_tagged_asset_spot_above_ema`.
+#[tokio::test]
+async fn start_execute_order_spread_tolerance_scales_with_net_value() -> anyhow::Result<()> {
+    let (
+        test_f,
+        borrower_mfi_account_f,
+        asset_mint,
+        liability_mint,
+        _uninvolved_mint,
+        order_pda,
+        keeper,
+        keeper_liab_account,
+        keeper_asset_account,
+        _keeper_uninvolved_account,
+    ) = setup_execution_fixture_with_params(
+        BankMint::Sol,
+        10.0,
+        BankMint::Usdc,
+        100.0,
+        BankMint::Fixed,
+        with_max_spread(take_profit_trigger(fp!(20), 0), spread_bps(500)),
+    )
+    .await?;
+
+    let asset_bank_f = test_f.get_bank(&asset_mint);
+    let liability_bank_f = test_f.get_bank(&liability_mint);
+
+    // SOL spot 1% above a $12 EMA: the executor gains $1.20, 6% of the $20 net
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_120_000_000, 12_000_000_000, 0, 0)
+        .await;
+    let res = execute_order_with_withdraw(
+        &test_f,
+        &borrower_mfi_account_f,
+        order_pda,
+        &keeper,
+        liability_bank_f,
+        keeper_liab_account,
+        asset_bank_f,
+        keeper_asset_account,
+        1.0,
+    )
+    .await;
+
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::OracleMaxSpotEmaSpreadExceeded
+    );
+    assert_active_orders(&borrower_mfi_account_f, 1).await;
+
+    // SOL spot 0.75% above: the executor gains $0.90, 4.5% of the net
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 12_090_000_000, 12_000_000_000, 0, 0)
+        .await;
+    let res = execute_order_with_withdraw(
+        &test_f,
+        &borrower_mfi_account_f,
+        order_pda,
+        &keeper,
+        liability_bank_f,
+        keeper_liab_account,
+        asset_bank_f,
+        keeper_asset_account,
+        1.0,
+    )
+    .await;
+
+    assert!(res.is_ok());
+    assert_active_orders(&borrower_mfi_account_f, 0).await;
+    assert_order_asset_amount(
+        &borrower_mfi_account_f,
+        asset_bank_f,
+        I80F48::from(native!(9, "SOL")),
+    )
+    .await
 }
 
 /// A stop-loss executes while its collateral trades 20% below its EMA, the side that pays the

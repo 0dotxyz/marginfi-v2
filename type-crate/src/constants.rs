@@ -65,8 +65,23 @@ pub const ORDER_TAG_PADDING: usize = 32;
 pub const CONF_INTERVAL_MULTIPLE: I80F48 = I80F48!(2.12);
 /// Maximum confidence interval allowed
 pub const MAX_CONF_INTERVAL: I80F48 = I80F48!(0.05);
-/// Largest gap allowed between a Pyth spot price and its EMA, in basis points of the EMA
-pub const MAX_SPOT_EMA_SPREAD_BPS: i128 = 500;
+/// Rebalance only: largest gap a rebalance of an account with debt accepts between a Pyth spot
+/// price and its EMA, on the side where spot values the position better, in basis points of the
+/// EMA. Borrow, withdraw and the end of a flashloan instead check each position against the gap
+/// its own weights allow (see `SPOT_EMA_SPREAD_FLOOR_BPS`).
+pub const MAX_SPOT_EMA_SPREAD_BPS: u32 = 500;
+/// Borrow, withdraw and the end of a flashloan fail on a position past its weights only when spot
+/// is more than this many basis points of the EMA on the worse side of it, or the
+/// confidence-adjusted prices are more than `SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS` apart, so banks
+/// with equal or nearly equal Initial and Maintenance weights don't fail on every small move.
+pub const SPOT_EMA_SPREAD_FLOOR_BPS: u32 = 100;
+/// As `SPOT_EMA_SPREAD_FLOOR_BPS`, for the gap between the confidence-adjusted prices: a position
+/// whose raw prices are within that floor still fails when its confidence-adjusted prices (price
+/// minus 2.12 times the confidence for collateral, plus for debt, capped at 5%) are more than this
+/// many basis points of the EMA apart. It catches a spot confidence much wider than the EMA's
+/// without failing on routine widening. Spot's confidence is not checked against the bank's
+/// `oracle_max_confidence`: past it, the 5% cap applies.
+pub const SPOT_EMA_ADJUSTED_SPREAD_FLOOR_BPS: u32 = 300;
 
 pub const U32_MAX: I80F48 = I80F48!(4_294_967_295);
 pub const U32_MAX_DIV_10: I80F48 = I80F48!(429_496_730);

@@ -1122,6 +1122,7 @@ async fn premium_order_execution_reweights_surviving_liability() -> anyhow::Resu
             OrderTrigger::TakeProfit {
                 threshold: WrappedI80F48::from(I80F48!(100)),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;
@@ -3908,5 +3909,168 @@ async fn premium_reduce_only_wide_conf_does_not_block_initial_checks() -> anyhow
     borrower
         .try_bank_withdraw(borrower_sol.key, sol_bank_f, 1, None)
         .await?;
+    Ok(())
+}
+
+/// An order's spot/EMA spread tolerance counts the debt's premium, not just its principal: the
+/// order's net value includes the projected premium, and closing the debt repays it in the same
+/// token at spot.
+///
+/// 10 SOL ($100) against 45 USDC of principal and 45 USDC of outstanding premium nets $10 at the
+/// EMA. With a 2% tolerance the executor may gain $0.20 from USDC spot below its $1 EMA:
+/// * USDC spot $0.9957: 90 USDC repaid gain $0.387. Counting the principal alone ($0.1935) would
+///   pass; the full debt fails.
+/// * USDC spot $0.9979: 90 USDC repaid gain $0.189, which passes.
+#[tokio::test]
+async fn premium_order_spread_tolerance_counts_premium_debt() -> anyhow::Result<()> {
+    use marginfi::prelude::MarginfiError;
+    use marginfi_type_crate::types::{centi_to_u32, OrderTrigger, WrappedI80F48};
+    use solana_sdk::{account::Account, transaction::Transaction};
+
+    let test_f = premium_test_fixture().await;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
+
+    let lender = test_f.create_marginfi_account().await;
+    let lender_usdc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(10_000)
+        .await;
+    lender
+        .try_bank_deposit(lender_usdc.key, usdc_bank_f, 10_000, None)
+        .await?;
+
+    let user = test_f.create_marginfi_account().await;
+    let user_sol = test_f.sol_mint.create_token_account_and_mint_to(10).await;
+    user.try_bank_deposit(user_sol.key, sol_bank_f, 10, None)
+        .await?;
+    let user_usdc = test_f.usdc_mint.create_empty_token_account().await;
+    user.try_bank_borrow(user_usdc.key, usdc_bank_f, 45).await?;
+
+    // 45 USDC of premium already materialized on the debt
+    let mut account = user.load().await;
+    let usdc_index = account
+        .lending_account
+        .balances
+        .iter()
+        .position(|b| b.is_active() && b.bank_pk == usdc_bank_f.key)
+        .unwrap();
+    account.lending_account.balances[usdc_index].premium_outstanding =
+        I80F48::from(native!(45, "USDC")).into();
+    user.set_account(&account).await?;
+
+    // Take-profit at $10 with a 2% spread tolerance: the order nets $100 - $90 = $10
+    let order_pda = user
+        .try_place_order(
+            vec![sol_bank_f.key, usdc_bank_f.key],
+            OrderTrigger::TakeProfit {
+                threshold: WrappedI80F48::from(I80F48!(10)),
+                max_slippage: 0,
+                max_spread: centi_to_u32(I80F48!(0.02)),
+            },
+        )
+        .await?;
+
+    let keeper = Keypair::new();
+    {
+        let mut ctx = test_f.context.borrow_mut();
+        let rent = ctx.banks_client.get_rent().await?;
+        let account = Account {
+            lamports: rent.minimum_balance(0) + 1_000_000_000,
+            data: vec![],
+            owner: solana_system_interface::program::ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        ctx.set_account(&keeper.pubkey(), &account.into());
+    }
+    let keeper_usdc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)
+        .await
+        .key;
+    let keeper_sol = test_f
+        .sol_mint
+        .create_empty_token_account_with_owner(&keeper.pubkey())
+        .await
+        .key;
+
+    // Repay all 90 USDC owed and withdraw 9 SOL, leaving the user the $10 the order allows
+    let execute = || async {
+        let (start_ix, execute_record) =
+            user.make_start_execute_ix(order_pda, keeper.pubkey()).await;
+        let repay_ix = user
+            .make_repay_ix_with_authority(
+                keeper_usdc,
+                usdc_bank_f,
+                0.0,
+                Some(true),
+                keeper.pubkey(),
+            )
+            .await;
+        let withdraw_ix = user
+            .make_withdraw_ix_with_authority(keeper_sol, sol_bank_f, 9.0, None, keeper.pubkey())
+            .await;
+        let end_ix = user
+            .make_end_execute_ix(
+                order_pda,
+                execute_record,
+                keeper.pubkey(),
+                keeper.pubkey(),
+                vec![usdc_bank_f.key],
+            )
+            .await;
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[start_ix, repay_ix, withdraw_ix, end_ix],
+            Some(&keeper.pubkey()),
+            &[&keeper],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
+        ctx.banks_client.process_transaction(tx).await
+    };
+    let now = {
+        let ctx = test_f.context.borrow_mut();
+        let clock: Clock = ctx.banks_client.get_sysvar().await?;
+        clock.unix_timestamp
+    };
+
+    // USDC spot $0.9957: the executor would gain $0.387 on 90 USDC
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_USDC_FEED, 995_700, 1_000_000, 0, now)
+        .await;
+    let res = execute().await;
+    assert!(res.is_err());
+    assert_custom_error!(
+        res.unwrap_err(),
+        MarginfiError::OracleMaxSpotEmaSpreadExceeded
+    );
+
+    // USDC spot $0.9979: the executor gains $0.189
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_USDC_FEED, 997_900, 1_000_000, 0, now)
+        .await;
+    execute().await?;
+
+    let account = user.load().await;
+    assert!(!account
+        .lending_account
+        .balances
+        .iter()
+        .any(|b| b.is_active() && b.bank_pk == usdc_bank_f.key));
+    let sol_balance = account
+        .lending_account
+        .balances
+        .iter()
+        .find(|b| b.is_active() && b.bank_pk == sol_bank_f.key)
+        .unwrap();
+    assert_eq!(
+        sol_bank_f
+            .load()
+            .await
+            .get_asset_amount(sol_balance.asset_shares.into())?,
+        I80F48::from(native!(1, "SOL"))
+    );
+
     Ok(())
 }

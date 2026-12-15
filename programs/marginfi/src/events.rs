@@ -303,6 +303,11 @@ pub struct MarginfiAccountPlaceOrderEvent {
     pub stop_loss: WrappedI80F48,
     pub take_profit: WrappedI80F48,
     pub tags: [u16; ORDER_ACTIVE_TAGS],
+    /// Configured slippage limit, encoded as a u32 fraction (u32::MAX = 100%).
+    pub max_slippage: u32,
+    /// Configured spot/EMA spread tolerance as stored, encoded as a u32 fraction (u32::MAX = 100%);
+    /// 0 uses `DEFAULT_ORDER_MAX_SPREAD`.
+    pub max_spread: u32,
 }
 
 /// Emitted after end-execution checks pass. Consumers must also verify transaction success.
@@ -328,6 +333,9 @@ pub struct MarginfiAccountExecuteOrderEvent {
     /// Recipient of the closed accounts' lamports; these proceeds are not trading fees.
     pub closure_recipient: Pubkey,
     pub order_lamports_returned: u64,
+    /// Spot/EMA spread tolerance the execution was held to, encoded as a u32 fraction (u32::MAX =
+    /// 100%), with a stored 0 resolved to `DEFAULT_ORDER_MAX_SPREAD`.
+    pub max_spread: u32,
 }
 
 #[event]

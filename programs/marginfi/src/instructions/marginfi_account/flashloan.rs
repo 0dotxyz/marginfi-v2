@@ -8,7 +8,7 @@ use crate::{
     prelude::*,
     state::marginfi_account::{
         check_account_init_health_and_clear_tag, run_cb_price_gate, LendingAccountImpl,
-        MarginfiAccountImpl,
+        MarginfiAccountImpl, SpotEmaSpreadCheck,
     },
     state::premium::{MarginfiAccountPremiumImpl, PremiumScratch},
 };
@@ -134,7 +134,7 @@ pub fn lending_account_end_flashloan<'info>(
         ctx.remaining_accounts,
         &mut None,
         &mut Some(&mut premium_scratch),
-        true,
+        SpotEmaSpreadCheck::EnforceWeights,
     )?;
 
     // Enforce borrow's deferred gate: revert if new premium debt can't be priced here.

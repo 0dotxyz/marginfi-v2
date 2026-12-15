@@ -146,7 +146,11 @@ impl EmodeEntry {
 pub struct ReconciledEmodeEntry {
     pub collateral_bank_emode_tag: u16,
     pub flags: u8,
+    /// Weight for the requirement type the config was reconciled for
     pub asset_weight: I80F48,
+    /// Maintenance weight for the same entry, whatever the requirement type. The spot/EMA spread
+    /// check compares an Initial pass against Maintenance values.
+    pub maint_asset_weight: I80F48,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
@@ -159,7 +163,11 @@ pub struct ReconciledSameAssetConfig {
     /// Start price shared by all liability banks; only PT setups' prices depend on it, so a
     /// collateral bank must match to count as the same asset (`0` for every other eligible setup).
     pub fixed_price: I80F48,
+    /// Weight for the requirement type the config was reconciled for
     pub asset_weight: I80F48,
+    /// Maintenance weight, set by Initial and Maintenance reconciliations. Zero when an Initial
+    /// reconciliation could not derive it, which only understates it.
+    pub maint_asset_weight: I80F48,
 }
 
 impl ReconciledSameAssetConfig {
@@ -274,7 +282,8 @@ where
         Some(cfg) => cfg,
     };
 
-    let mut merged_entries: BTreeMap<u16, (I80F48, u8, usize)> = BTreeMap::new();
+    // (weight for `requirement_type`, maintenance weight, flags, count)
+    let mut merged_entries: BTreeMap<u16, (I80F48, I80F48, u8, usize)> = BTreeMap::new();
     let mut num_configs = 1;
 
     for entry in first.entries.iter().filter(|entry| !entry.is_empty()) {
@@ -282,6 +291,7 @@ where
             entry.collateral_bank_emode_tag,
             (
                 projected_asset_weight(entry, requirement_type),
+                entry.asset_weight_maint.into(),
                 entry.flags,
                 1,
             ),
@@ -293,13 +303,19 @@ where
         for entry in cfg.entries.iter().filter(|entry| !entry.is_empty()) {
             let tag = entry.collateral_bank_emode_tag;
             // Ignore entries that don't exist on the first config, we won't be using them anyways.
-            if let Some((merged_weight, merged_flags, cnt)) = merged_entries.get_mut(&tag) {
+            if let Some((merged_weight, merged_maint_weight, merged_flags, cnt)) =
+                merged_entries.get_mut(&tag)
+            {
                 // Once a tag misses any prior config, it can never make it back into the
                 // intersection, so we can skip further weight work for it.
                 if *cnt == num_configs - 1 {
                     let new_weight = projected_asset_weight(entry, requirement_type);
                     if new_weight < *merged_weight {
                         *merged_weight = new_weight;
+                    }
+                    let new_maint_weight: I80F48 = entry.asset_weight_maint.into();
+                    if new_maint_weight < *merged_maint_weight {
+                        *merged_maint_weight = new_maint_weight;
                     }
                     if entry.flags < *merged_flags {
                         *merged_flags = entry.flags;
@@ -314,12 +330,13 @@ where
     let mut buf_len = 0usize;
 
     // `merged_entries` is a BTreeMap, so iteration already yields tags in sorted order.
-    for (tag, (asset_weight, flags, cnt)) in merged_entries {
+    for (tag, (asset_weight, maint_asset_weight, flags, cnt)) in merged_entries {
         if cnt == num_configs {
             reconciled.entries[buf_len] = ReconciledEmodeEntry {
                 collateral_bank_emode_tag: tag,
                 flags,
                 asset_weight,
+                maint_asset_weight,
             };
             buf_len += 1;
         }

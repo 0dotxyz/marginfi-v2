@@ -20,6 +20,7 @@ fn stop_loss_trigger(threshold: I80F48, max_slippage: u32) -> OrderTrigger {
     OrderTrigger::StopLoss {
         threshold: WrappedI80F48::from(threshold),
         max_slippage,
+        max_spread: 0,
     }
 }
 
@@ -28,6 +29,7 @@ fn take_profit_trigger(threshold: I80F48, max_slippage: u32) -> OrderTrigger {
     OrderTrigger::TakeProfit {
         threshold: WrappedI80F48::from(threshold),
         max_slippage,
+        max_spread: 0,
     }
 }
 

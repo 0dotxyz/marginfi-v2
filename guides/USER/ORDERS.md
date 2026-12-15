@@ -16,10 +16,45 @@ if you have a \$200 SOL lend and \$100 USDC borrow, and you would like to close
 just half of your net LONG position with an order, you will have to create two accounts with \$100
 SOL and \$50 USDC each!
 
-An Order values both positions at the oracle's EMA price. On a Pyth feed, execution fails with
-`OracleMaxSpotEmaSpreadExceeded` while the lend-side spot price is more than 5% above its EMA, or
-the borrow-side spot price is more than 5% below its EMA. At those prices a Keeper would take more
-than the Order allows. The Order stays open and can execute once the prices are back within 5%.
+An Order values both positions at the oracle's EMA price. On a Pyth feed the spot price can be
+on the Keeper's side of the EMA: lend-side spot above its EMA (the Keeper sells the collateral it
+withdraws at spot, but it counts at the EMA), or borrow-side spot below its EMA (the Keeper repays
+the debt at spot, but it counts at the EMA). The Keeper keeps that difference on top of what the
+Order allows. On the borrow side this counts the debt's accrued premium as well as its principal,
+since the Keeper repays both.
+
+Each Order sets `max_spread`, the most the Keeper may gain this way, as a share of the Order's net
+value at the EMA. It uses the same encoding as `max_slippage` (a u32 fraction, `u32::MAX` = 100%),
+is capped at about 10% (`MAX_ORDER_SPREAD`), and 0 uses the default of about 2%
+(`DEFAULT_ORDER_MAX_SPREAD`), as do Orders created before this setting existed. Execution fails
+with `OracleMaxSpotEmaSpreadExceeded` while the gain would be larger. The Order stays open and can
+execute once the prices come back closer.
+
+Because the limit is a share of net value, a leveraged pair tolerates a smaller gap than an
+unleveraged one. 10 SOL against \$60 of debt at a \$12 EMA nets \$60, so a 5% `max_spread` allows
+a \$3 gain: SOL spot up to \$12.30. 10 SOL against \$100 of debt nets \$20, so the same setting
+allows \$1: SOL spot up to \$12.10.
+
+A gap on the user's side of the EMA, such as lend-side spot below its EMA during a crash, never
+stops an Order, so a Stop Loss still executes in a falling market. A low `max_spread` keeps more of
+a fast move for the user, but a Take Profit may then wait until the EMA catches up, and may not
+execute at all if spot turns back first.
+
+A Keeper can post a newer Pyth price between the start and end of an execution. The end of the
+execution checks again, but by then the debt is closed, so it only limits the gap on the
+collateral left in the Order, as a share of that collateral's value.
+
+`max_spread` limits only the gap between spot and the EMA. The Order's values also take off the
+oracle's confidence band, as the risk engine does: lend-side positions count at the EMA minus
+2.12 times its confidence, and borrow-side positions at the EMA plus it (each capped at 5% of the
+price). The Keeper can also keep up to that band on what it withdraws and repays, on top of
+`max_slippage`, the execution fee and `max_spread`, even when spot equals the EMA. For example,
+with spot and EMA both \$100 and a \$1 confidence on each, 1 token of collateral counts at
+\$97.88 and 0.9 tokens of debt at \$91.91, so the Order nets \$5.97 where a trade at \$100 would
+net \$10. In practice the band pays for the Keeper's trading costs: Keepers trade at market prices,
+which in volatile markets sit closer to the EMA and its band than to the spot price, and the band
+widens exactly when trading costs more. On most feeds the band is a fraction of a percent of the
+price.
 
 ### Example
 

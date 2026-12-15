@@ -130,6 +130,23 @@ pub fn accrued_premium_total(
     outstanding.checked_add(pending)
 }
 
+/// Projected premium (materialized + pending) of a liability balance, in native tokens of its
+/// bank: what a full repayment settles on top of the principal. Zero for asset/empty balances and
+/// non-premium banks; `None` on overflow.
+pub fn premium_liability_amount(balance: &Balance, bank: &Bank, now: u64) -> Option<I80F48> {
+    if bank.flags & PREMIUM_ACTIVE == 0
+        || !matches!(balance.get_side(), Some(BalanceSide::Liabilities))
+    {
+        return Some(I80F48::ZERO);
+    }
+    accrued_premium_total(
+        bank.liability_amount(balance.liability_shares.into())?,
+        balance.premium_rate_snapshot,
+        balance.premium_outstanding.into(),
+        premium_elapsed_seconds(balance, bank.premium_activated_at, now),
+    )
+}
+
 /// Projected premium (materialized + pending) of a liability balance as a weighted USD value at
 /// `price`. Zero for asset/empty balances, non-premium banks and zero prices; `None` on overflow.
 pub fn premium_liability_value(
@@ -139,17 +156,7 @@ pub fn premium_liability_value(
     price: I80F48,
     now: u64,
 ) -> Option<I80F48> {
-    if bank.flags & PREMIUM_ACTIVE == 0
-        || !matches!(balance.get_side(), Some(BalanceSide::Liabilities))
-    {
-        return Some(I80F48::ZERO);
-    }
-    let total_premium = accrued_premium_total(
-        bank.liability_amount(balance.liability_shares.into())?,
-        balance.premium_rate_snapshot,
-        balance.premium_outstanding.into(),
-        premium_elapsed_seconds(balance, bank.premium_activated_at, now),
-    )?;
+    let total_premium = premium_liability_amount(balance, bank, now)?;
     if total_premium <= I80F48::ZERO || price <= I80F48::ZERO {
         return Some(I80F48::ZERO);
     }
