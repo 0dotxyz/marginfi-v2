@@ -37,7 +37,7 @@ use crate::{
 ///   integration banks work too. They stay in `total_asset_shares`, which keeps matching the
 ///   tokens.
 /// * Liability shares of any size are removed and their value socialized among depositors, which
-///   may kill the bank. Insurance isn't used, so settle meaningful debt with
+///   may kill the bank. Insurance isn't used, so settle debt worth $0.10 or more with
 ///   `lending_pool_handle_bankruptcy` first.
 ///
 /// Rent and the rebalance fee pool go to the global fee wallet.
