@@ -84,6 +84,7 @@ import type { MockUser } from "../../utils/mocks";
 import { ensureMultiSuiteIntegrationsSetup } from "../../utils/multi-limits-setup";
 import { addJuplendBanksForGroup } from "../../utils/multi-limits-juplend-setup";
 import { getEpochAndSlot } from "../../utils/bankrunConnection";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 
 const startingSeed: number = 77;
 const U32_MAX = 2 ** 32 - 1;
@@ -367,6 +368,7 @@ SCENARIOS.forEach(
           const marginfiAccount = groupAdmin.accounts.get(
             USER_ACCOUNT_THROWAWAY,
           );
+          const legacyBalances = new GrandfatheredBalances(bankrunContext, marginfiAccount);
           const depositLstAmount = new BN(
             10 * 10 ** ecosystem.lstAlphaDecimals,
           );
@@ -439,6 +441,7 @@ SCENARIOS.forEach(
             await processBankrunTransaction(bankrunContext, tx, [
               groupAdmin.wallet,
             ]);
+            await legacyBalances.park(bank);
           }
 
           for (const bank of driftBanks) {
@@ -462,6 +465,7 @@ SCENARIOS.forEach(
               false,
               true,
             );
+            await legacyBalances.park(bank);
           }
 
           for (const bank of juplendBanks) {
@@ -480,10 +484,13 @@ SCENARIOS.forEach(
             await processBankrunTransaction(bankrunContext, tx, [
               groupAdmin.wallet,
             ]);
+            await legacyBalances.park(bank);
           }
+          await legacyBalances.restore();
         });
 
         it("(user 0) Deposits to all integration banks and borrows from a regular bank", async () => {
+          const legacyBalances = new GrandfatheredBalances(bankrunContext, userAccount);
           const depositTokenAAmount = new BN(
             10 * 10 ** ecosystem.tokenADecimals,
           );
@@ -538,6 +545,7 @@ SCENARIOS.forEach(
             );
 
             await processBankrunTransaction(bankrunContext, tx, [user.wallet]);
+            await legacyBalances.park(bank);
           }
 
           for (const bank of driftBanks) {
@@ -555,6 +563,7 @@ SCENARIOS.forEach(
               ),
             );
             await processBankrunTransaction(bankrunContext, tx, [user.wallet]);
+            await legacyBalances.park(bank);
           }
 
           for (const bank of juplendBanks) {
@@ -571,8 +580,10 @@ SCENARIOS.forEach(
               }),
             );
             await processBankrunTransaction(bankrunContext, tx, [user.wallet]);
+            await legacyBalances.park(bank);
           }
 
+          await legacyBalances.restore();
           remainingGroups = buildRemainingGroups();
           remainingAccounts = composeRemainingAccounts(remainingGroups);
 

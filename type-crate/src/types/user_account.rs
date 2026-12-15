@@ -290,6 +290,17 @@ pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
 /// The balance had positive effective maintenance weight at the start of the current receivership.
 /// This is a transaction-scoped snapshot, not a persistent statement about the bank's weight.
 const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
+/// Position cost flags. Very costly positions set both cost tier flags.
+pub const BALANCE_SOMEWHAT_COSTLY: u8 = 1 << 1;
+// Note: stacks with BALANCE_SOMEWHAT_COSTLY, i.e. very costly positions usually have both
+pub const BALANCE_VERY_COSTLY: u8 = 1 << 2;
+pub const BALANCE_CIRCUIT_BREAKER: u8 = 1 << 3;
+/// Set once cost flags have been initialized from the balance's bank.
+pub const BALANCE_COST_INITIALIZED: u8 = 1 << 4;
+pub const BALANCE_COST_FLAGS: u8 = BALANCE_SOMEWHAT_COSTLY
+    | BALANCE_VERY_COSTLY
+    | BALANCE_CIRCUIT_BREAKER
+    | BALANCE_COST_INITIALIZED;
 
 assert_struct_size!(LendingAccount, 1728);
 assert_struct_align!(LendingAccount, 8);
@@ -360,7 +371,14 @@ pub struct Balance {
     /// Unix timestamp (u64) of the last premium accrual (claim) for this position. Set at
     /// balance creation and bumped on every `claim_premium`.
     pub last_update: u64,
-    /// Balance flags; bit 0 is transient receivership collateral eligibility.
+    /// Balance flags:
+    /// * (1) - BALANCE_RECEIVERSHIP_COLLATERAL, transient, used in liquidation/deleverage
+    ///   internally
+    /// * (2/4/8) - CU cost surchanges, tracking approximately worst-case CU usage of this kind of
+    ///   position. Cost flags stack, e.g. BALANCE_SOMEWHAT_COSTLY + BALANCE_VERY_COSTLY +
+    ///   BALANCE_CIRCUIT_BREAKER incurs the cost of all three combined.
+    /// * 16 - BALANCE_COST_INITIALIZED - true if backfill has ever executed, but does NOT guarantee
+    ///   the flags are current (e.g. a bank may enable/disable breakers after this runs)
     pub flags: u8,
     /// Reserved for future use.
     pub _padding: [u8; 7],

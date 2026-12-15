@@ -177,6 +177,71 @@ describe("Deposit funds", () => {
     assert.equal(vaultABefore + depositAmountA_native.toNumber(), vaultAAfter);
   });
 
+  it("refreshes position costs permissionlessly using the balance's bank", async () => {
+    const marginfiAccount = users[0].accounts.get(USER_ACCOUNT);
+    const before = await program.account.marginfiAccount.fetch(marginfiAccount);
+    const active = before.lendingAccount.balances.filter((balance) => balance.active !== 0);
+    assert.equal(active.length, 1);
+    assert.equal(active[0].flags & (1 << 4), 1 << 4);
+
+    const backfill = (bank: PublicKey) => program.methods
+      .marginfiAccountBackfillPositionCosts()
+      .accounts({ marginfiAccount })
+      .remainingAccounts([{ pubkey: bank, isSigner: false, isWritable: false }])
+      .rpc();
+
+    await expectFailedTxWithError(async () => {
+      await backfill(bankKeypairUsdc.publicKey);
+    }, "InvalidBankAccount", 6008);
+    await backfill(active[0].bankPk);
+    const after = await program.account.marginfiAccount.fetch(marginfiAccount);
+    assert.equal(after.lendingAccount.balances[0].flags, active[0].flags);
+  });
+
+  it("rejects new deposit and borrow balances that exceed the position budget", async () => {
+    const user = users[0];
+    const account = Keypair.generate();
+    await user.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(await accountInit(program, {
+        marginfiGroup: marginfiGroup.publicKey,
+        marginfiAccount: account.publicKey,
+        authority: user.wallet.publicKey,
+        feePayer: user.wallet.publicKey,
+      })),
+      [account],
+    );
+
+    // Four 300k balances and two 80k balances leave only 40k in the budget.
+    const stored = await banksClient.getAccount(account.publicKey);
+    const data = Buffer.from(stored.data);
+    for (let i = 0; i < 6; i++) {
+      const start = 8 + 32 + 32 + i * 104;
+      data[start] = 1;
+      Keypair.generate().publicKey.toBuffer().copy(data, start + 1);
+      data[start + 96] = i < 4 ? 0x16 : 0x10;
+    }
+    bankrunContext.setAccount(account.publicKey, { ...stored, data });
+
+    const deposit = await depositIx(user.mrgnProgram, {
+      marginfiAccount: account.publicKey,
+      bank: bankKeypairA.publicKey,
+      tokenAccount: user.tokenAAccount,
+      amount: new BN(1),
+    });
+    const borrow = await borrowIx(user.mrgnProgram, {
+      marginfiAccount: account.publicKey,
+      bank: bankKeypairA.publicKey,
+      tokenAccount: user.tokenAAccount,
+      amount: new BN(1),
+      remaining: [],
+    });
+    for (const ix of [deposit, borrow]) {
+      await expectFailedTxWithError(async () => {
+        await user.mrgnProgram.provider.sendAndConfirm(new Transaction().add(ix));
+      }, "PositionCostBudgetExceeded", 6147);
+    }
+  });
+
   it("(user 1) deposit USDC to bank - happy path", async () => {
     const user = users[1];
     const userUsdcBefore = await getTokenBalance(provider, user.usdcAccount);

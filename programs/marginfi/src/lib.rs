@@ -575,6 +575,15 @@ pub mod marginfi {
     ) -> MarginfiResult {
         marginfi_account::end_execute_order(ctx)
     }
+    /// (permissionless) Refresh balance cost flags. Remaining accounts must contain one bank
+    /// per active balance, in balance order. No oracle accounts are required. Refresh affected
+    /// accounts again after changing a bank's circuit breaker setting.
+    pub fn marginfi_account_backfill_position_costs<'info>(
+        ctx: Context<'info, BackfillPositionCosts<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::backfill_position_costs(ctx)
+    }
+
     /// (account authority) Deposit assets into a bank. Accrues interest, records deposit, and
     /// transfers tokens from the signer's token account to the bank's liquidity vault.
     pub fn lending_account_deposit<'info>(

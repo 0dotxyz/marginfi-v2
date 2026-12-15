@@ -58,6 +58,7 @@ import {
 } from "@mrgnlabs/mrgn-common";
 import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
 import { assert } from "chai";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 
 describe("sl08: 16 Banks Stress Test", () => {
   let program: Program<Marginfi>;
@@ -352,6 +353,7 @@ describe("sl08: 16 Banks Stress Test", () => {
   });
 
   it("(user A) worst-case deposit complexity: 8 Solend deposits + 1 regular borrow", async () => {
+    const legacyBalances = new GrandfatheredBalances(bankrunContext, userAAccount);
     for (let i = 0; i < solendBanks.length; i++) {
       const bank = solendBanks[i];
 
@@ -376,7 +378,9 @@ describe("sl08: 16 Banks Stress Test", () => {
       );
 
       await processBankrunTx(bankrunContext, tx, [userA.wallet], false, true);
+      await legacyBalances.park(bank);
     }
+    await legacyBalances.restore();
 
     const borrowTx = new Transaction().add(
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
@@ -473,6 +477,9 @@ describe("sl08: 16 Banks Stress Test", () => {
       false,
       true
     );
+    const legacyBalance = new GrandfatheredBalances(bankrunContext, userBAccount);
+    await legacyBalance.park(solendBanks[0]);
+    await legacyBalance.restore();
 
     for (let i = 0; i < regularBanks.length; i++) {
       const bank = regularBanks[i];
