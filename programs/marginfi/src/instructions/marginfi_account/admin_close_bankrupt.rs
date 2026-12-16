@@ -9,7 +9,7 @@ use marginfi_type_crate::{
         is_marginfi_asset_tag, Bank, BankOperationalState, BankVaultType, MarginfiAccount,
         MarginfiGroup, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_DELEVERAGE,
         ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-        ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, SECONDS_PER_DAY,
+        ACCOUNT_IN_RECEIVERSHIP, SECONDS_PER_DAY,
     },
 };
 
@@ -70,7 +70,6 @@ pub fn admin_close_bankrupt_account<'info>(
             ACCOUNT_FROZEN
                 | ACCOUNT_IN_FLASHLOAN
                 | ACCOUNT_IN_RECEIVERSHIP
-                | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION
                 | ACCOUNT_IN_DELEVERAGE
                 | ACCOUNT_IN_ORDER_EXECUTION
                 | ACCOUNT_IN_REBALANCE

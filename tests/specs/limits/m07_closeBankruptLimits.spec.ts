@@ -1,9 +1,11 @@
 import { BN } from "@coral-xyz/anchor";
 import { ComputeBudgetProgram, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { assert } from "chai";
+import { wrappedI80F48toBigNumber } from "@mrgnlabs/mrgn-common";
 import {
   bankrunContext,
   bankrunProgram,
+  bankRunProvider,
   banksClient,
   ecosystem,
   globalFeeWallet,
@@ -14,6 +16,7 @@ import {
 } from "../../rootHooks";
 import {
   adminCloseBankruptAccount,
+  closeBank,
   groupConfigure,
   handleBankruptcy,
   setFixedPrice,
@@ -23,7 +26,10 @@ import {
   borrowIx,
   composeRemainingAccounts,
   depositIx,
+  withdrawIx,
 } from "../../utils/user-instructions";
+import { deriveFeeVault, deriveInsuranceVault, deriveLiquidityVault } from "../../utils/pdas";
+import { getTokenBalance } from "../../utils/genericTests";
 import {
   makeAccountInactive,
   processBankrunTransaction,
@@ -187,5 +193,44 @@ describe("m07: Close a bankrupted account with 16 balances", () => {
     console.log(`*m07 close: compute units consumed = ${result.computeUnitsConsumed}`);
 
     assert.isNull(await banksClient.getAccount(userAccount));
+  });
+
+  it("closes the bank after the last owner withdraws and sweeps the destroyed deposit", async () => {
+    const bank = banks[0];
+    const owner = groupAdmin.accounts.get(USER_ACCOUNT_THROWAWAY);
+    const afterPurge = await bankrunProgram.account.bank.fetch(bank);
+    assert.isTrue(wrappedI80F48toBigNumber(afterPurge.destroyedAssetShares).isGreaterThan(0));
+    const withdrawal = new Transaction().add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      await withdrawIx(groupAdmin.mrgnBankrunProgram, {
+        marginfiAccount: owner,
+        bank,
+        tokenAccount: groupAdmin.lstAlphaAccount,
+        amount: new BN(0),
+        withdrawAll: true,
+        remaining: composeRemainingAccounts(banks.slice(1).map((b) => [b])),
+      }),
+    );
+    await processBankrunTransaction(bankrunContext, withdrawal, [groupAdmin.wallet]);
+
+    const vaults = [deriveLiquidityVault, deriveInsuranceVault, deriveFeeVault].map(
+      (derive) => derive(bankrunProgram.programId, bank)[0],
+    );
+    const vaultAmounts = await Promise.all(vaults.map((v) => getTokenBalance(bankRunProvider, v)));
+    const expected = vaultAmounts.reduce((sum, amount) => sum + amount, 0);
+    assert.isAbove(expected, 0);
+    const before = await getTokenBalance(bankRunProvider, groupAdmin.lstAlphaAccount);
+    const close = new Transaction().add(
+      await closeBank(groupAdmin.mrgnBankrunProgram, {
+        marginfiGroup: throwawayGroup.publicKey,
+        bank,
+        admin: groupAdmin.wallet.publicKey,
+        mint: ecosystem.lstAlphaMint.publicKey,
+        adminTokenAccount: groupAdmin.lstAlphaAccount,
+      }),
+    );
+    await processBankrunTransaction(bankrunContext, close, [groupAdmin.wallet]);
+    assert.equal(await getTokenBalance(bankRunProvider, groupAdmin.lstAlphaAccount) - before, expected);
+    for (const account of [bank, ...vaults]) assert.isNull(await banksClient.getAccount(account));
   });
 });

@@ -418,8 +418,8 @@ async fn warp_clock_forward(setup: &KaminoBankSetup) -> anyhow::Result<()> {
     let clock = setup.test_f.get_clock().await;
     let next_slot = clock.slot + WARP_DAYS * SOLANA_SLOTS_PER_DAY;
     let next_timestamp = clock.unix_timestamp + (WARP_DAYS * 24 * 60 * 60) as i64;
-    // Kamino accrues interest using slots or timestamps depending on the reserve configuration.
-    setup.test_f.context.borrow_mut().warp_to_slot(next_slot)?;
+    // Kamino reads the Clock sysvar for slot- or time-based interest accrual. Advancing the
+    // sysvar directly avoids making program-test process 30 days of validator slots.
     setup.test_f.set_clock(next_slot, next_timestamp).await;
     Ok(())
 }
@@ -534,9 +534,9 @@ async fn kamino_emergency_mode_zeroes_init_value_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Kamino halting a whole market stops its own instructions but keeps serving `refresh_reserve`,
-/// so nothing upstream stops users borrowing against collateral parked there. The market account
-/// never reaches our health path, so a permissionless ix caches the flag on the bank.
+/// Kamino halting a whole market also rejects `refresh_reserve`, so the bank only stays priced while
+/// its reserve was refreshed in the current slot, as here. The market account never reaches our
+/// health path, so a permissionless ix caches the flag on the bank.
 #[tokio::test]
 async fn kamino_market_emergency_mode_zeroes_init_value_only() -> anyhow::Result<()> {
     let setup = TestFixture::setup_kamino_bank(None).await;
