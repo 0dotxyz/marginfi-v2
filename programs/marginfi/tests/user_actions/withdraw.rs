@@ -8,7 +8,7 @@ use fixtures::{assert_custom_error, prelude::*, ui_to_native};
 use marginfi::{assert_eq_with_tolerance, prelude::*, state::bank::BankImpl};
 use marginfi_type_crate::{
     constants::ZERO_AMOUNT_THRESHOLD,
-    types::{BankConfig, BankVaultType},
+    types::{BankConfig, BankVaultType, RequirementType},
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
@@ -169,7 +169,9 @@ async fn marginfi_account_withdraw_success(
     // Apply a small discount to account for conf discounts, etc.
     let disc: f64 = 0.95;
     assert!(health_cache.is_engine_ok());
+    assert!(health_cache.is_oracle_ok());
     assert!(health_cache.is_healthy());
+    assert!(health_cache.is_computed(RequirementType::Initial));
 
     let asset_value: I80F48 = health_cache.asset_value.into();
     let asset_value: f64 = asset_value.to_num();

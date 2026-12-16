@@ -418,8 +418,8 @@ async fn warp_clock_forward(setup: &KaminoBankSetup) -> anyhow::Result<()> {
     let clock = setup.test_f.get_clock().await;
     let next_slot = clock.slot + WARP_DAYS * SOLANA_SLOTS_PER_DAY;
     let next_timestamp = clock.unix_timestamp + (WARP_DAYS * 24 * 60 * 60) as i64;
-    // Kamino accrues interest using slots or timestamps depending on the reserve configuration.
-    setup.test_f.context.borrow_mut().warp_to_slot(next_slot)?;
+    // Kamino reads the Clock sysvar for slot- or time-based interest accrual. Advancing the
+    // sysvar directly avoids making program-test process 30 days of validator slots.
     setup.test_f.set_clock(next_slot, next_timestamp).await;
     Ok(())
 }

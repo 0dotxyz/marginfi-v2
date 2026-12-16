@@ -4,7 +4,8 @@ use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use marginfi_type_crate::types::{
     HealthCache, HealthPriceMode, MarginfiAccount, MarginfiGroup, ACCOUNT_IN_DELEVERAGE,
-    ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+    ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+    ACCOUNT_IN_RECEIVERSHIP,
 };
 
 use crate::{
@@ -204,7 +205,11 @@ pub struct PulseHealth<'info> {
                 | ACCOUNT_IN_DELEVERAGE
                 | ACCOUNT_IN_ORDER_EXECUTION
                 | ACCOUNT_IN_REBALANCE
-        ) @ MarginfiError::UnexpectedLiquidationState
+        ) @ MarginfiError::UnexpectedLiquidationState,
+        // Risk checks are skipped in a flashloan, so a pulse cannot produce a meaningful snapshot
+        // until the flashloan has ended.
+        constraint = !marginfi_account.load()?.get_flag(ACCOUNT_IN_FLASHLOAN)
+            @ MarginfiError::AccountInFlashloan
     )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
 

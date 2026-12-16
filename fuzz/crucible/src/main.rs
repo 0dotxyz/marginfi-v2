@@ -2527,9 +2527,9 @@ const SCOUT_P9_HC_FLAGS_OFFSET: usize = SCOUT_P9_HEALTH_CACHE_OFFSET + 104;
 const SCOUT_P9_HC_MRGN_ERR_OFFSET: usize = SCOUT_P9_HEALTH_CACHE_OFFSET + 108;
 const SCOUT_P9_HC_INTERNAL_ERR_OFFSET: usize = SCOUT_P9_HEALTH_CACHE_OFFSET + 240;
 const SCOUT_P9_HC_PROGRAM_VERSION_OFFSET: usize = SCOUT_P9_HEALTH_CACHE_OFFSET + 245;
-// ENGINE_OK=2, PROGRAM_VERSION=3 (pinned literals, not imports).
+// ENGINE_OK=2, PROGRAM_VERSION=4 (pinned literals, not imports).
 const SCOUT_P9_ENGINE_OK: u32 = 2;
-const SCOUT_P9_PROGRAM_VERSION: u8 = 3;
+const SCOUT_P9_PROGRAM_VERSION: u8 = 4;
 const SCOUT_P9_ACCOUNT_COUNT: usize = 4;
 // P-0008 byte layout: MarginfiGroup's fee_state_cache and panic_state_cache fields.
 const SCOUT_P8_GROUP_DISCRIMINATOR: [u8; 8] = [182, 23, 173, 240, 151, 206, 182, 67];
