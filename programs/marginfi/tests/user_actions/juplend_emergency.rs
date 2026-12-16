@@ -1,3 +1,4 @@
+use anchor_lang::{InstructionData, ToAccountMetas};
 use fixed::types::I80F48;
 use fixtures::marginfi_account::MarginfiAccountFixture;
 use fixtures::{assert_anchor_error, assert_custom_error, prelude::*};
@@ -445,15 +446,12 @@ async fn update_rate_and_pulse(
         .to_account_metas(None),
         data: juplend_mocks::juplend_earn::client::args::UpdateRate {}.data(),
     };
-    let mut pulse_ix = Instruction {
-        program_id: marginfi::ID,
-        accounts: marginfi::accounts::PulseHealth {
+    let mut pulse_ix = ix_builders::lending::lending_account_pulse_health(
+        &ix_builders::lending::LendingAccountPulseHealth {
             marginfi_account: user.key,
             group: user.load().await.group,
-        }
-        .to_account_metas(None),
-        data: marginfi::instruction::LendingAccountPulseHealth {}.data(),
-    };
+        },
+    );
     pulse_ix
         .accounts
         .extend(user.load_observation_account_metas(vec![], vec![]).await);

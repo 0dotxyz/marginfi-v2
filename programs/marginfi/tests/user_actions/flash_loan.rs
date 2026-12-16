@@ -128,15 +128,12 @@ async fn flashloan_rejects_health_pulse() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
     let user = test_f.create_marginfi_account().await;
     let group = user.load().await.group;
-    let pulse = Instruction {
-        program_id: marginfi::ID,
-        accounts: marginfi::accounts::PulseHealth {
+    let pulse = ix_builders::lending::lending_account_pulse_health(
+        &ix_builders::lending::LendingAccountPulseHealth {
             marginfi_account: user.key,
             group,
-        }
-        .to_account_metas(None),
-        data: marginfi::instruction::LendingAccountPulseHealth {}.data(),
-    };
+        },
+    );
     let result = user.try_flashloan(vec![pulse], vec![], vec![], None).await;
     assert_custom_error!(result.unwrap_err(), MarginfiError::AccountInFlashloan);
     Ok(())
