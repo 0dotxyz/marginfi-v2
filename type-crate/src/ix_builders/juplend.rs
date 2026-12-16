@@ -8,6 +8,110 @@ use borsh::BorshSerialize;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
+/// Fixed accounts for [`close_bank_juplend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseBankJuplend {
+    pub group: Pubkey,
+    pub bank: Pubkey,
+    pub admin: Pubkey,
+    pub instruction_sysvar: Pubkey,
+    pub mint: Pubkey,
+    pub admin_token_account: Pubkey,
+    pub liquidity_vault: Pubkey,
+    /// Writable for the venue withdrawals.
+    pub liquidity_vault_authority: Pubkey,
+    pub insurance_vault: Pubkey,
+    pub insurance_vault_authority: Pubkey,
+    pub fee_vault: Pubkey,
+    pub fee_vault_authority: Pubkey,
+    pub token_program: Pubkey,
+    pub lending: Pubkey,
+    pub f_token_mint: Pubkey,
+    pub f_token_vault: Pubkey,
+    /// May not exist yet.
+    pub withdraw_intermediary_ata: Pubkey,
+    pub lending_admin: Pubkey,
+    pub supply_token_reserves_liquidity: Pubkey,
+    pub lending_supply_position_on_liquidity: Pubkey,
+    pub rate_model: Pubkey,
+    pub vault: Pubkey,
+    pub claim_account: Pubkey,
+    pub liquidity: Pubkey,
+    pub liquidity_program: Pubkey,
+    pub rewards_rate_model: Pubkey,
+    pub juplend_program: Pubkey,
+    pub associated_token_program: Pubkey,
+    pub system_program: Pubkey,
+}
+impl CloseBankJuplend {
+    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::integration::CLOSE_BANK_JUPLEND;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new(self.group, false),
+            AccountMeta::new(self.bank, false),
+            AccountMeta::new(self.admin, true),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+            AccountMeta::new_readonly(self.mint, false),
+            AccountMeta::new(self.admin_token_account, false),
+            AccountMeta::new(self.liquidity_vault, false),
+            AccountMeta::new(self.liquidity_vault_authority, false),
+            AccountMeta::new(self.insurance_vault, false),
+            AccountMeta::new_readonly(self.insurance_vault_authority, false),
+            AccountMeta::new(self.fee_vault, false),
+            AccountMeta::new_readonly(self.fee_vault_authority, false),
+            AccountMeta::new_readonly(self.token_program, false),
+            AccountMeta::new(self.lending, false),
+            AccountMeta::new(self.f_token_mint, false),
+            AccountMeta::new(self.f_token_vault, false),
+            AccountMeta::new(self.withdraw_intermediary_ata, false),
+            AccountMeta::new_readonly(self.lending_admin, false),
+            AccountMeta::new(self.supply_token_reserves_liquidity, false),
+            AccountMeta::new(self.lending_supply_position_on_liquidity, false),
+            AccountMeta::new_readonly(self.rate_model, false),
+            AccountMeta::new(self.vault, false),
+            AccountMeta::new(self.claim_account, false),
+            AccountMeta::new(self.liquidity, false),
+            AccountMeta::new_readonly(self.liquidity_program, false),
+            AccountMeta::new_readonly(self.rewards_rate_model, false),
+            AccountMeta::new_readonly(self.juplend_program, false),
+            AccountMeta::new_readonly(self.associated_token_program, false),
+            AccountMeta::new_readonly(self.system_program, false),
+        ]
+    }
+}
+impl ToAccountMetas for CloseBankJuplend {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (admin only) `close_bank` for a JupLend bank, withdrawing its seed position first.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank_juplend(accounts: &CloseBankJuplend, force_close: Option<bool>) -> Instruction {
+    close_bank_juplend_with_program_id(crate::ID, accounts, force_close)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank_juplend_with_program_id(
+    program_id: Pubkey,
+    accounts: &CloseBankJuplend,
+    force_close: Option<bool>,
+) -> Instruction {
+    let mut data = CloseBankJuplend::DISCRIMINATOR.to_vec();
+    force_close
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`juplend_deposit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JuplendDeposit {

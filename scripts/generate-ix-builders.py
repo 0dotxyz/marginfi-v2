@@ -160,11 +160,15 @@ def builder_module(name: str, existing_modules: dict[str, str]) -> str:
         return "archive"
     for venue in VENUES:
         is_venue_instruction = name.startswith((f"{venue}_", f"propagate_{venue}"))
-        if is_venue_instruction or name == f"lending_pool_add_bank_{venue}":
+        is_venue_bank_instruction = name in (
+            f"lending_pool_add_bank_{venue}",
+            f"close_bank_{venue}",
+        )
+        if is_venue_instruction or is_venue_bank_instruction:
             return venue
     if name.startswith("marginfi_account_"):
         return "account"
-    if name.startswith(("marginfi_group_", "lending_pool_")):
+    if name.startswith(("marginfi_group_", "lending_pool_")) or name == "close_bank":
         return "pool"
     return "admin"
 
@@ -237,7 +241,9 @@ def reads_remaining_accounts(name: str, program_lib: str, handlers: dict[str, st
     entrypoint = program_lib[re.search(rf"pub fn {name}\b", program_lib).start() :]
     entrypoint = entrypoint[: entrypoint.find("pub fn ", 7)]
     called = re.findall(r"(\w+)\(\s*ctx\b", entrypoint)
-    return any("remaining_accounts" in handlers.get(handler, "") for handler in called)
+    return any(
+        re.search(r"\bremaining_accounts\b", handlers.get(handler, "")) for handler in called
+    )
 
 
 def check_remaining_notes(instructions: list[dict[str, Any]]) -> None:
@@ -255,6 +261,17 @@ def check_remaining_notes(instructions: list[dict[str, Any]]) -> None:
             "REMAINING_NOTES has no entry for these instructions, whose handlers read remaining "
             "accounts: " + ", ".join(undocumented)
         )
+
+
+def flatten_accounts(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expands each nested accounts struct into its accounts, in program order."""
+    flat = []
+    for account in accounts:
+        if "accounts" in account:
+            flat += flatten_accounts(account["accounts"])
+        else:
+            flat.append(account)
+    return flat
 
 
 def pascal_case(name: str) -> str:
@@ -301,7 +318,7 @@ def account_meta(account: dict[str, Any]) -> str:
 def render_instruction(ix: dict[str, Any], constant: tuple[str, str]) -> list[str]:
     name = ix["name"]
     struct_name = pascal_case(name)
-    accounts = ix["accounts"]
+    accounts = flatten_accounts(ix["accounts"])
     args = ix["args"]
     has_optional_account = any(account.get("optional") for account in accounts)
     program_id_param = "program_id" if has_optional_account else "_program_id"

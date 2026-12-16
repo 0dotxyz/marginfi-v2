@@ -40,6 +40,272 @@ fn all_builders_match_anchor() {
     {
         let expected = Instruction {
             program_id: marginfi::ID,
+            accounts: marginfi::accounts::CloseBank {
+                group: key(100),
+                bank: key(101),
+                admin: key(102),
+                instruction_sysvar: key(103),
+                mint: key(104),
+                admin_token_account: key(105),
+                liquidity_vault: key(106),
+                liquidity_vault_authority: key(107),
+                insurance_vault: key(108),
+                insurance_vault_authority: key(109),
+                fee_vault: key(110),
+                fee_vault_authority: key(111),
+                token_program: key(112),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::CloseBank {
+                force_close: Some(true),
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::pool::close_bank(
+            &marginfi_type_crate::ix_builders::pool::CloseBank {
+                group: key(100),
+                bank: key(101),
+                admin: key(102),
+                instruction_sysvar: key(103),
+                mint: key(104),
+                admin_token_account: key(105),
+                liquidity_vault: key(106),
+                liquidity_vault_authority: key(107),
+                insurance_vault: key(108),
+                insurance_vault_authority: key(109),
+                fee_vault: key(110),
+                fee_vault_authority: key(111),
+                token_program: key(112),
+            },
+            Some(true),
+        );
+        assert_eq!(expected, actual, "close_bank optional_none=False");
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::CloseBankJuplend {
+                close: marginfi::accounts::CloseBank {
+                    group: key(100),
+                    bank: key(101),
+                    admin: key(102),
+                    instruction_sysvar: key(103),
+                    mint: key(104),
+                    admin_token_account: key(105),
+                    liquidity_vault: key(106),
+                    liquidity_vault_authority: key(107),
+                    insurance_vault: key(108),
+                    insurance_vault_authority: key(109),
+                    fee_vault: key(110),
+                    fee_vault_authority: key(111),
+                    token_program: key(112),
+                },
+                lending: key(113),
+                f_token_mint: key(114),
+                f_token_vault: key(115),
+                withdraw_intermediary_ata: key(116),
+                lending_admin: key(117),
+                supply_token_reserves_liquidity: key(118),
+                lending_supply_position_on_liquidity: key(119),
+                rate_model: key(120),
+                vault: key(121),
+                claim_account: key(122),
+                liquidity: key(123),
+                liquidity_program: key(124),
+                rewards_rate_model: key(125),
+                juplend_program: key(126),
+                associated_token_program: key(127),
+                system_program: key(128),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::CloseBankJuplend {
+                force_close: Some(true),
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::juplend::close_bank_juplend(
+            &marginfi_type_crate::ix_builders::juplend::CloseBankJuplend {
+                group: key(100),
+                bank: key(101),
+                admin: key(102),
+                instruction_sysvar: key(103),
+                mint: key(104),
+                admin_token_account: key(105),
+                liquidity_vault: key(106),
+                liquidity_vault_authority: key(107),
+                insurance_vault: key(108),
+                insurance_vault_authority: key(109),
+                fee_vault: key(110),
+                fee_vault_authority: key(111),
+                token_program: key(112),
+                lending: key(113),
+                f_token_mint: key(114),
+                f_token_vault: key(115),
+                withdraw_intermediary_ata: key(116),
+                lending_admin: key(117),
+                supply_token_reserves_liquidity: key(118),
+                lending_supply_position_on_liquidity: key(119),
+                rate_model: key(120),
+                vault: key(121),
+                claim_account: key(122),
+                liquidity: key(123),
+                liquidity_program: key(124),
+                rewards_rate_model: key(125),
+                juplend_program: key(126),
+                associated_token_program: key(127),
+                system_program: key(128),
+            },
+            Some(true),
+        );
+        assert_eq!(expected, actual, "close_bank_juplend optional_none=False");
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::CloseBankKamino {
+                close: marginfi::accounts::CloseBank {
+                    group: key(100),
+                    bank: key(101),
+                    admin: key(102),
+                    instruction_sysvar: key(103),
+                    mint: key(104),
+                    admin_token_account: key(105),
+                    liquidity_vault: key(106),
+                    liquidity_vault_authority: key(107),
+                    insurance_vault: key(108),
+                    insurance_vault_authority: key(109),
+                    fee_vault: key(110),
+                    fee_vault_authority: key(111),
+                    token_program: key(112),
+                },
+                obligation: key(113),
+                reserve: key(114),
+                lending_market: key(115),
+                lending_market_authority: key(116),
+                reserve_liquidity_supply: key(117),
+                reserve_collateral_mint: key(118),
+                reserve_source_collateral: key(119),
+                obligation_farm_user_state: Some(key(120)),
+                reserve_farm_state: Some(key(121)),
+                kamino_program: key(122),
+                farms_program: key(123),
+                collateral_token_program: key(124),
+                system_program: key(125),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::CloseBankKamino {
+                force_close: Some(true),
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::kamino::close_bank_kamino(
+            &marginfi_type_crate::ix_builders::kamino::CloseBankKamino {
+                group: key(100),
+                bank: key(101),
+                admin: key(102),
+                instruction_sysvar: key(103),
+                mint: key(104),
+                admin_token_account: key(105),
+                liquidity_vault: key(106),
+                liquidity_vault_authority: key(107),
+                insurance_vault: key(108),
+                insurance_vault_authority: key(109),
+                fee_vault: key(110),
+                fee_vault_authority: key(111),
+                token_program: key(112),
+                obligation: key(113),
+                reserve: key(114),
+                lending_market: key(115),
+                lending_market_authority: key(116),
+                reserve_liquidity_supply: key(117),
+                reserve_collateral_mint: key(118),
+                reserve_source_collateral: key(119),
+                obligation_farm_user_state: Some(key(120)),
+                reserve_farm_state: Some(key(121)),
+                kamino_program: key(122),
+                farms_program: key(123),
+                collateral_token_program: key(124),
+                system_program: key(125),
+            },
+            Some(true),
+        );
+        assert_eq!(expected, actual, "close_bank_kamino optional_none=False");
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::CloseBankKamino {
+                close: marginfi::accounts::CloseBank {
+                    group: key(100),
+                    bank: key(101),
+                    admin: key(102),
+                    instruction_sysvar: key(103),
+                    mint: key(104),
+                    admin_token_account: key(105),
+                    liquidity_vault: key(106),
+                    liquidity_vault_authority: key(107),
+                    insurance_vault: key(108),
+                    insurance_vault_authority: key(109),
+                    fee_vault: key(110),
+                    fee_vault_authority: key(111),
+                    token_program: key(112),
+                },
+                obligation: key(113),
+                reserve: key(114),
+                lending_market: key(115),
+                lending_market_authority: key(116),
+                reserve_liquidity_supply: key(117),
+                reserve_collateral_mint: key(118),
+                reserve_source_collateral: key(119),
+                obligation_farm_user_state: None,
+                reserve_farm_state: None,
+                kamino_program: key(122),
+                farms_program: key(123),
+                collateral_token_program: key(124),
+                system_program: key(125),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::CloseBankKamino {
+                force_close: Some(true),
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::kamino::close_bank_kamino(
+            &marginfi_type_crate::ix_builders::kamino::CloseBankKamino {
+                group: key(100),
+                bank: key(101),
+                admin: key(102),
+                instruction_sysvar: key(103),
+                mint: key(104),
+                admin_token_account: key(105),
+                liquidity_vault: key(106),
+                liquidity_vault_authority: key(107),
+                insurance_vault: key(108),
+                insurance_vault_authority: key(109),
+                fee_vault: key(110),
+                fee_vault_authority: key(111),
+                token_program: key(112),
+                obligation: key(113),
+                reserve: key(114),
+                lending_market: key(115),
+                lending_market_authority: key(116),
+                reserve_liquidity_supply: key(117),
+                reserve_collateral_mint: key(118),
+                reserve_source_collateral: key(119),
+                obligation_farm_user_state: None,
+                reserve_farm_state: None,
+                kamino_program: key(122),
+                farms_program: key(123),
+                collateral_token_program: key(124),
+                system_program: key(125),
+            },
+            Some(true),
+        );
+        assert_eq!(expected, actual, "close_bank_kamino optional_none=True");
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
             accounts: marginfi::accounts::ConfigGroupFee {
                 marginfi_group: key(100),
                 global_fee_admin: key(101),
@@ -2443,35 +2709,6 @@ fn all_builders_match_anchor() {
     {
         let expected = Instruction {
             program_id: marginfi::ID,
-            accounts: marginfi::accounts::LendingPoolCloseBank {
-                group: key(100),
-                bank: key(101),
-                admin: key(102),
-                instruction_sysvar: key(103),
-            }
-            .to_account_metas(None),
-            data: marginfi::instruction::LendingPoolCloseBank {
-                force_close: Some(true),
-            }
-            .data(),
-        };
-        let actual = marginfi_type_crate::ix_builders::pool::lending_pool_close_bank(
-            &marginfi_type_crate::ix_builders::pool::LendingPoolCloseBank {
-                group: key(100),
-                bank: key(101),
-                admin: key(102),
-                instruction_sysvar: key(103),
-            },
-            Some(true),
-        );
-        assert_eq!(
-            expected, actual,
-            "lending_pool_close_bank optional_none=False"
-        );
-    }
-    {
-        let expected = Instruction {
-            program_id: marginfi::ID,
             accounts: marginfi::accounts::LendingPoolCollectBankFees {
                 group: key(100),
                 bank: key(101),
@@ -4806,6 +5043,9 @@ fn all_idl_instructions_have_builders() {
     assert_eq!(names, builders);
     let tested: std::collections::BTreeSet<_> = [
         "admin_close_account",
+        "close_bank",
+        "close_bank_juplend",
+        "close_bank_kamino",
         "config_group_fee",
         "configure_bank_rate_limits",
         "configure_deleverage_withdrawal_limit",
@@ -4855,7 +5095,6 @@ fn all_idl_instructions_have_builders() {
         "lending_pool_clear_circuit_breaker",
         "lending_pool_clone_bank",
         "lending_pool_clone_emode",
-        "lending_pool_close_bank",
         "lending_pool_collect_bank_fees",
         "lending_pool_collect_bank_premium_fees",
         "lending_pool_configure_bank",

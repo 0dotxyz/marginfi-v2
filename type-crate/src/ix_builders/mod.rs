@@ -27,6 +27,9 @@ pub trait ToAccountMetas {
 /// Names of all generated instruction builders.
 pub const BUILDERS: &[&str] = &[
     "admin_close_account",
+    "close_bank",
+    "close_bank_juplend",
+    "close_bank_kamino",
     "config_group_fee",
     "configure_bank_rate_limits",
     "configure_deleverage_withdrawal_limit",
@@ -76,7 +79,6 @@ pub const BUILDERS: &[&str] = &[
     "lending_pool_clear_circuit_breaker",
     "lending_pool_clone_bank",
     "lending_pool_clone_emode",
-    "lending_pool_close_bank",
     "lending_pool_collect_bank_fees",
     "lending_pool_collect_bank_premium_fees",
     "lending_pool_configure_bank",

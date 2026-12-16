@@ -295,6 +295,7 @@ pub mod ix_discriminators {
         pub const END_REBALANCE: [u8; 8] = [47, 225, 163, 216, 213, 214, 225, 155];
         pub const LENDING_ACCOUNT_DEPOSIT: [u8; 8] = [171, 94, 235, 103, 82, 64, 212, 140];
         pub const ADMIN_CLOSE_ACCOUNT: [u8; 8] = [131, 60, 75, 215, 109, 34, 157, 26];
+        pub const CLOSE_BANK: [u8; 8] = [5, 98, 148, 223, 249, 112, 102, 111];
         pub const CONFIG_GROUP_FEE: [u8; 8] = [231, 205, 66, 242, 220, 87, 145, 38];
         pub const CONFIGURE_BANK_RATE_LIMITS: [u8; 8] = [175, 84, 85, 221, 206, 220, 110, 174];
         pub const CONFIGURE_DELEVERAGE_WITHDRAWAL_LIMIT: [u8; 8] =
@@ -325,7 +326,6 @@ pub mod ix_discriminators {
         pub const LENDING_POOL_CLEAR_CIRCUIT_BREAKER: [u8; 8] = [64, 73, 106, 46, 213, 86, 31, 48];
         pub const LENDING_POOL_CLONE_BANK: [u8; 8] = [214, 93, 17, 236, 177, 228, 78, 17];
         pub const LENDING_POOL_CLONE_EMODE: [u8; 8] = [146, 167, 94, 106, 184, 202, 15, 10];
-        pub const LENDING_POOL_CLOSE_BANK: [u8; 8] = [22, 115, 7, 130, 227, 85, 0, 47];
         pub const LENDING_POOL_COLLECT_BANK_FEES: [u8; 8] = [201, 5, 215, 116, 230, 92, 75, 150];
         pub const LENDING_POOL_COLLECT_BANK_PREMIUM_FEES: [u8; 8] =
             [193, 168, 164, 176, 80, 191, 33, 180];
@@ -426,6 +426,8 @@ pub mod ix_discriminators {
         pub const KAMINO_DEPOSIT: [u8; 8] = [237, 8, 188, 187, 115, 99, 49, 85];
         pub const DRIFT_DEPOSIT: [u8; 8] = [252, 63, 250, 201, 98, 55, 130, 12];
         pub const JUPLEND_DEPOSIT: [u8; 8] = [114, 11, 218, 81, 183, 165, 143, 255];
+        pub const CLOSE_BANK_JUPLEND: [u8; 8] = [138, 243, 146, 52, 180, 94, 41, 63];
+        pub const CLOSE_BANK_KAMINO: [u8; 8] = [162, 97, 203, 93, 255, 98, 100, 89];
         pub const DRIFT_CLAIM_BAD_DEBT: [u8; 8] = [163, 67, 144, 231, 119, 20, 220, 33];
         pub const DRIFT_HARVEST_REWARD: [u8; 8] = [167, 161, 240, 194, 138, 54, 87, 189];
         pub const DRIFT_INIT_USER: [u8; 8] = [29, 18, 236, 190, 29, 254, 114, 169];

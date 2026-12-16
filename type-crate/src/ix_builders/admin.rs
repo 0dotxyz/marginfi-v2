@@ -1062,7 +1062,7 @@ impl ToAccountMetas for PurgeDeleverageBalance {
 /// user anything. Only usable after all the debt has been settled on a bank in deleveraging
 /// mode, i.e. `TOKENLESS_REPAYMENTS_ALLOWED` and `TOKENLESS_REPAYMENTS_COMPLETE`. Used to clear
 /// abandoned lending positions in a now-worthless bank so it can be closed via
-/// `lending_pool_close_bank`.
+/// `close_bank`.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

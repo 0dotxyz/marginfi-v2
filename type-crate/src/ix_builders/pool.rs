@@ -11,6 +11,89 @@ use borsh::BorshSerialize;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
+/// Fixed accounts for [`close_bank`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseBank {
+    pub group: Pubkey,
+    pub bank: Pubkey,
+    pub admin: Pubkey,
+    pub instruction_sysvar: Pubkey,
+    pub mint: Pubkey,
+    pub admin_token_account: Pubkey,
+    pub liquidity_vault: Pubkey,
+    /// Writable for the venue withdrawals.
+    pub liquidity_vault_authority: Pubkey,
+    pub insurance_vault: Pubkey,
+    pub insurance_vault_authority: Pubkey,
+    pub fee_vault: Pubkey,
+    pub fee_vault_authority: Pubkey,
+    pub token_program: Pubkey,
+}
+impl CloseBank {
+    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::native::CLOSE_BANK;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new(self.group, false),
+            AccountMeta::new(self.bank, false),
+            AccountMeta::new(self.admin, true),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+            AccountMeta::new_readonly(self.mint, false),
+            AccountMeta::new(self.admin_token_account, false),
+            AccountMeta::new(self.liquidity_vault, false),
+            AccountMeta::new(self.liquidity_vault_authority, false),
+            AccountMeta::new(self.insurance_vault, false),
+            AccountMeta::new_readonly(self.insurance_vault_authority, false),
+            AccountMeta::new(self.fee_vault, false),
+            AccountMeta::new_readonly(self.fee_vault_authority, false),
+            AccountMeta::new_readonly(self.token_program, false),
+        ]
+    }
+}
+impl ToAccountMetas for CloseBank {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (admin only) Close a bank. Requires CLOSE_ENABLED_FLAG and zero positions/shares.
+///
+/// Pass `force_close = Some(true)` to bypass the CLOSE_ENABLED_FLAG and open-position checks
+/// (zero-shares/emissions are still required). Forcing a bank closed is **VERY DANGEROUS**.
+/// Only do it if a Bank was fundamentally broken in some way. The admin **MUST ENSURE** that:
+///
+/// * **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to
+/// guarantee this, a user can have a zero-share Balance, this could brick their account.)
+///
+/// Sweeps the three vaults to the admin's token account and closes them. Program fees and
+/// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
+/// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
+/// leaving the Drift user and its nominal init deposit on Drift.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank(accounts: &CloseBank, force_close: Option<bool>) -> Instruction {
+    close_bank_with_program_id(crate::ID, accounts, force_close)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank_with_program_id(
+    program_id: Pubkey,
+    accounts: &CloseBank,
+    force_close: Option<bool>,
+) -> Instruction {
+    let mut data = CloseBank::DISCRIMINATOR.to_vec();
+    force_close
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`init_bank_metadata`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitBankMetadata {
@@ -655,74 +738,6 @@ pub fn lending_pool_clone_emode_with_program_id(
     accounts: &LendingPoolCloneEmode,
 ) -> Instruction {
     let data = LendingPoolCloneEmode::DISCRIMINATOR.to_vec();
-    Instruction {
-        program_id,
-        accounts: accounts.to_account_metas_with_program_id(program_id),
-        data,
-    }
-}
-
-/// Fixed accounts for [`lending_pool_close_bank`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LendingPoolCloseBank {
-    pub group: Pubkey,
-    pub bank: Pubkey,
-    pub admin: Pubkey,
-    pub instruction_sysvar: Pubkey,
-}
-impl LendingPoolCloseBank {
-    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::native::LENDING_POOL_CLOSE_BANK;
-
-    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
-    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
-        vec![
-            AccountMeta::new(self.group, false),
-            AccountMeta::new(self.bank, false),
-            AccountMeta::new(self.admin, true),
-            AccountMeta::new_readonly(self.instruction_sysvar, false),
-        ]
-    }
-}
-impl ToAccountMetas for LendingPoolCloseBank {
-    fn to_account_metas(&self) -> Vec<AccountMeta> {
-        self.to_account_metas_with_program_id(crate::ID)
-    }
-}
-/// (admin only) Close a bank. Requires CLOSE_ENABLED_FLAG and zero positions/shares.
-///
-/// Pass `force_close = Some(true)` to bypass the CLOSE_ENABLED_FLAG and open-position checks
-/// (zero-shares/emissions are still required). Forcing a bank closed is **VERY DANGEROUS**.
-/// Only do it if a Bank was fundamentally broken in some way. The admin **MUST ENSURE** that:
-///
-/// * **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to
-/// guarantee this, a user can have a zero-share Balance, this could brick their account.)
-/// * fee and insurance vault balances are withdrawn (unless you don't care if they are lost
-/// **FOREVER**).
-/// * all three vault token-account balances are zero (or you don't care if anything remaining
-/// is lost **FOREVER**), including the liquidity vault
-/// * all three outstanding-fee fields are zero (or you don't care if anything remaining is lost
-/// **FOREVER**)
-///
-/// The returned instruction does not include remaining accounts.
-#[allow(clippy::too_many_arguments)]
-pub fn lending_pool_close_bank(
-    accounts: &LendingPoolCloseBank,
-    force_close: Option<bool>,
-) -> Instruction {
-    lending_pool_close_bank_with_program_id(crate::ID, accounts, force_close)
-}
-
-/// Builds the instruction for a program ID chosen at runtime.
-#[allow(clippy::too_many_arguments)]
-pub fn lending_pool_close_bank_with_program_id(
-    program_id: Pubkey,
-    accounts: &LendingPoolCloseBank,
-    force_close: Option<bool>,
-) -> Instruction {
-    let mut data = LendingPoolCloseBank::DISCRIMINATOR.to_vec();
-    force_close
-        .serialize(&mut data)
-        .expect("serializing into Vec cannot fail");
     Instruction {
         program_id,
         accounts: accounts.to_account_metas_with_program_id(program_id),

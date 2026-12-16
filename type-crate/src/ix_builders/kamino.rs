@@ -8,6 +8,112 @@ use borsh::BorshSerialize;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
+/// Fixed accounts for [`close_bank_kamino`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseBankKamino {
+    pub group: Pubkey,
+    pub bank: Pubkey,
+    pub admin: Pubkey,
+    pub instruction_sysvar: Pubkey,
+    pub mint: Pubkey,
+    pub admin_token_account: Pubkey,
+    pub liquidity_vault: Pubkey,
+    /// Writable for the venue withdrawals.
+    pub liquidity_vault_authority: Pubkey,
+    pub insurance_vault: Pubkey,
+    pub insurance_vault_authority: Pubkey,
+    pub fee_vault: Pubkey,
+    pub fee_vault_authority: Pubkey,
+    pub token_program: Pubkey,
+    /// May never have been initialized.
+    pub obligation: Pubkey,
+    pub reserve: Pubkey,
+    pub lending_market: Pubkey,
+    pub lending_market_authority: Pubkey,
+    pub reserve_liquidity_supply: Pubkey,
+    pub reserve_collateral_mint: Pubkey,
+    pub reserve_source_collateral: Pubkey,
+    pub obligation_farm_user_state: Option<Pubkey>,
+    pub reserve_farm_state: Option<Pubkey>,
+    pub kamino_program: Pubkey,
+    pub farms_program: Pubkey,
+    pub collateral_token_program: Pubkey,
+    pub system_program: Pubkey,
+}
+impl CloseBankKamino {
+    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::integration::CLOSE_BANK_KAMINO;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new(self.group, false),
+            AccountMeta::new(self.bank, false),
+            AccountMeta::new(self.admin, true),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+            AccountMeta::new_readonly(self.mint, false),
+            AccountMeta::new(self.admin_token_account, false),
+            AccountMeta::new(self.liquidity_vault, false),
+            AccountMeta::new(self.liquidity_vault_authority, false),
+            AccountMeta::new(self.insurance_vault, false),
+            AccountMeta::new_readonly(self.insurance_vault_authority, false),
+            AccountMeta::new(self.fee_vault, false),
+            AccountMeta::new_readonly(self.fee_vault_authority, false),
+            AccountMeta::new_readonly(self.token_program, false),
+            AccountMeta::new(self.obligation, false),
+            AccountMeta::new(self.reserve, false),
+            AccountMeta::new_readonly(self.lending_market, false),
+            AccountMeta::new_readonly(self.lending_market_authority, false),
+            AccountMeta::new(self.reserve_liquidity_supply, false),
+            AccountMeta::new(self.reserve_collateral_mint, false),
+            AccountMeta::new(self.reserve_source_collateral, false),
+            match self.obligation_farm_user_state {
+                Some(key) => AccountMeta::new(key, false),
+                None => AccountMeta::new_readonly(program_id, false),
+            },
+            match self.reserve_farm_state {
+                Some(key) => AccountMeta::new(key, false),
+                None => AccountMeta::new_readonly(program_id, false),
+            },
+            AccountMeta::new_readonly(self.kamino_program, false),
+            AccountMeta::new_readonly(self.farms_program, false),
+            AccountMeta::new_readonly(self.collateral_token_program, false),
+            AccountMeta::new_readonly(self.system_program, false),
+        ]
+    }
+}
+impl ToAccountMetas for CloseBankKamino {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (admin only) `close_bank` for a Kamino bank, withdrawing its seed position first. Harvest any
+/// farm rewards with `kamino_harvest_reward` first: they can't be harvested once the bank is
+/// closed.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank_kamino(accounts: &CloseBankKamino, force_close: Option<bool>) -> Instruction {
+    close_bank_kamino_with_program_id(crate::ID, accounts, force_close)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bank_kamino_with_program_id(
+    program_id: Pubkey,
+    accounts: &CloseBankKamino,
+    force_close: Option<bool>,
+) -> Instruction {
+    let mut data = CloseBankKamino::DISCRIMINATOR.to_vec();
+    force_close
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`kamino_deposit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KaminoDeposit {

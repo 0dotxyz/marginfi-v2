@@ -57,6 +57,8 @@ let mut ix = lending_account_deposit(
 
 Accounts structs are named after the instruction, not the program's Anchor `Accounts` struct. For
 example, the program's `PulseHealth` is `lending::LendingAccountPulseHealth` here.
+A nested Anchor accounts struct is flattened into its accounts, in order: `kamino::CloseBankKamino`
+starts with the `pool::CloseBank` accounts.
 
 The `*_with_program_id` variant accepts a runtime program ID. It constructs omitted optional
 accounts using that ID without changing any other account. PDA derivations also accept a program ID
