@@ -116,18 +116,17 @@ pub struct HealthCache {
     ///   otherwise. Errors from the pulse's maintenance and equity passes do not clear it; they are
     ///   recorded in `internal_liq_err` and `internal_bankruptcy_err`, and leave `MAINT_COMPUTED`
     ///   and `EQUITY_COMPUTED` clear.
-    /// * ORACLE OK = 4 - If 0, the initial-health pass valued an asset balance at zero because its
-    ///   oracle failed to load: a bad bank or oracle account was passed, or the oracle was stale.
+    /// * ORACLE OK = 4 - If 0, a health pass valued an asset balance at zero because its
+    ///   oracle could not be used, or a pulse's initial pass failed with an oracle error.
     ///   Check `internal_err` and `err_index` for details, the order in which accounts were passed,
     ///   that each balance has the correct banks/oracles, and that oracle cranks ran recently
     ///   enough. Writers other than `pulse_health` still succeed in this case when health is
-    ///   satisfactory without that balance. In a pulse it is also 0 when the initial pass failed
-    ///   with an oracle error; like ENGINE STATUS, it reflects only that pass. If set, no such
+    ///   satisfactory without that balance. Maintenance may also ignore an unusable oracle on
+    ///   zero-weight collateral. In a pulse, a maintenance or equity pass that fails outright is
+    ///   reported in its own error field and does not by itself clear this flag. If set, no such
     ///   error was ignored, but that does not prove every oracle is valid:
     ///   * the initial pass values some collateral at zero without checking its oracle (Paused or
     ///     ReduceOnly banks, Isolated-tier banks), so a broken oracle there never clears it
-    ///   * writers that compute only maintenance or equity health always set it, since an oracle
-    ///     error aborts those passes and the instruction
     ///   * the end of a liquidation or deleverage reads no oracle: it prices from each bank's
     ///     liquidation price cache
     /// * EMODE BOOSTED = 8 - If set, an emode or same-asset entry weights every collateral balance
@@ -143,8 +142,8 @@ pub struct HealthCache {
     /// also where a risk engine rejection (6009, `RiskEngineInitRejected`) appears when ENGINE
     /// STATUS is still set.
     pub mrgn_err: u32,
-    /// Each price corresponds to that index of Balances in the LendingAccount. Useful for debugging
-    /// or liquidator consumption, to determine how a user's position is priced internally.
+    /// Each price corresponds to the ordinal of an active balance in the LendingAccount. Useful
+    /// for debugging or liquidator consumption, to determine how a position is priced internally.
     /// * An f64 stored as bytes
     /// * Written by the initial-health pass, one balance at a time, and complete when
     ///   `INIT_COMPUTED` is set. Zero for writers that don't run that pass. If a `pulse_health`
@@ -153,11 +152,10 @@ pub struct HealthCache {
     /// * Zero for collateral the initial pass valued at zero without a price: a failed oracle (see
     ///   `ORACLE_OK`), a Paused or ReduceOnly bank, an Isolated-tier bank, or no borrow power
     pub prices: [[u8; 8]; MAX_LENDING_ACCOUNT_BALANCES],
-    /// The initial-health pass ignores asset oracle errors, valuing the balance at zero. If you see
-    /// a zero price and the `ORACLE_OK` flag is not set, check here to see what error was ignored
-    /// (the first one, at `err_index`). Other passes revert on oracle errors, so never write this.
+    /// The first ignored asset-oracle error across health passes, at `err_index`. Initial
+    /// health may ignore asset oracle errors; maintenance may do so for zero-weight collateral.
     pub internal_err: u32,
-    /// Index in `balances` where `internal_err` appeared
+    /// Active-balance index where `internal_err` appeared
     pub err_index: u8,
     /// The version of the program that wrote this cache (see `PROGRAM_VERSION`): 0 = none or
     /// invalid, 1 = 0.1.3, 2 = 0.1.4, 3 = 0.1.5 through 0.1.12, 4 = 0.1.13.
