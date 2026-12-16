@@ -766,7 +766,8 @@ pub mod marginfi {
     /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
     /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
     /// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
-    /// leaving the Drift user and its nominal init deposit on Drift.
+    /// leaving the Drift user and its entire position on Drift, including any backing for
+    /// destroyed shares.
     pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
         marginfi_group::close_bank(ctx, force_close)
     }
@@ -830,6 +831,17 @@ pub mod marginfi {
     /// blocking state flags. Rent is returned to the group's global fee wallet.
     pub fn admin_close_account(ctx: Context<AdminCloseAccount>) -> MarginfiResult {
         marginfi_account::admin_close_account(ctx)
+    }
+
+    /// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
+    /// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+    /// pool and seized deposits go to the global fee wallet.
+    /// Remaining accounts: one writable bank per active balance, in balance order, then the
+    /// seizure accounts of each isolated deposit (see the handler).
+    pub fn admin_close_bankrupt_account<'info>(
+        ctx: Context<'info, AdminCloseBankruptAccount<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::admin_close_bankrupt_account(ctx)
     }
 
     /// (Permissionless) Refresh the internal risk engine health cache. Useful for liquidators and

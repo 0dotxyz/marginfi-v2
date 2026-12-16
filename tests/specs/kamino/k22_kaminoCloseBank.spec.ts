@@ -42,6 +42,7 @@ import {
   deriveUserState,
 } from "../../utils/pdas";
 import { processBankrunTransaction } from "../../utils/tools";
+import { setBankAssetShares } from "../../utils/bank-share-fixtures";
 import { FARMS_PROGRAM_ID } from "../../utils/types";
 
 const SEED_AMOUNT = 500;
@@ -210,6 +211,14 @@ describe("k22: Close Kamino bank with its obligation", () => {
       groupAdmin.usdcAccount,
       null
     );
+    // A failed close must roll back the venue withdrawal while any shares are still owned.
+    await setBankAssetShares(bankrunContext, setup.bank, 10, 9);
+    const obligationBefore = await bankRunProvider.connection.getAccountInfo(setup.obligation);
+    await expectCloseFails(await setup.closeTx(), BANK_CANNOT_CLOSE);
+    const obligationAfter = await bankRunProvider.connection.getAccountInfo(setup.obligation);
+    assert.deepEqual(obligationAfter.data, obligationBefore.data);
+    // The seeded position represents the backing for shares purged from a bankrupt account.
+    await setBankAssetShares(bankrunContext, setup.bank, 10, 10);
 
     // Another obligation (not owned by Kamino) would skip the withdrawal and strand the seed.
     await expectCloseFails(

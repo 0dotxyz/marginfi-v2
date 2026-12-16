@@ -2711,6 +2711,95 @@ impl MarginfiAccountFixture {
             .await
     }
 
+    /// Banks of the account's active balances, in balance order: the remaining accounts
+    /// `admin_close_bankrupt_account` expects.
+    pub async fn active_balance_banks(&self) -> Vec<Pubkey> {
+        self.load()
+            .await
+            .lending_account
+            .balances
+            .iter()
+            .filter(|balance| balance.is_active())
+            .map(|balance| balance.bank_pk)
+            .collect()
+    }
+
+    /// Calls `admin_close_bankrupt_account` with `banks` as the remaining accounts. Signs as the
+    /// test payer (the default risk admin) unless `risk_admin` is given.
+    pub async fn try_admin_close_bankrupt_account(
+        &self,
+        global_fee_wallet: Pubkey,
+        banks: &[Pubkey],
+        risk_admin: Option<&Keypair>,
+    ) -> std::result::Result<(), BanksClientError> {
+        self.try_admin_close_bankrupt_account_with_seizures(
+            global_fee_wallet,
+            banks,
+            &[],
+            risk_admin,
+        )
+        .await
+    }
+
+    /// `try_admin_close_bankrupt_account` with `seizures` (see `isolated_seize_metas`) appended
+    /// after the banks.
+    pub async fn try_admin_close_bankrupt_account_with_seizures(
+        &self,
+        global_fee_wallet: Pubkey,
+        banks: &[Pubkey],
+        seizures: &[AccountMeta],
+        risk_admin: Option<&Keypair>,
+    ) -> std::result::Result<(), BanksClientError> {
+        let marginfi_account = self.load().await;
+        let (banks_client, payer, blockhash) = ctx_parts(&self.ctx).await;
+        let risk_admin_key = risk_admin.map_or(payer.pubkey(), |signer| signer.pubkey());
+
+        let mut accounts = marginfi::accounts::AdminCloseBankruptAccount {
+            group: marginfi_account.group,
+            marginfi_account: self.key,
+            risk_admin: risk_admin_key,
+            global_fee_wallet,
+            rebalance_fee_pool: self.rebalance_fee_pool_pda(),
+            system_program: system_program::ID,
+            instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+        }
+        .to_account_metas(Some(true));
+        accounts.extend(banks.iter().map(|bank| AccountMeta::new(*bank, false)));
+        accounts.extend_from_slice(seizures);
+
+        let ix = Instruction {
+            program_id: marginfi::ID,
+            accounts,
+            data: marginfi::instruction::AdminCloseBankruptAccount {}.data(),
+        };
+
+        let mut signers = vec![&payer];
+        if let Some(signer) = risk_admin {
+            signers.push(signer);
+        }
+        let tx =
+            Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &signers, blockhash);
+
+        banks_client
+            .process_transaction_with_preflight_and_commitment(tx, CommitmentLevel::Confirmed)
+            .await
+    }
+
+    /// The `admin_close_bankrupt_account` remaining accounts that seize an isolated deposit in
+    /// `bank` to `fee_ata` (the global fee wallet's ATA for its mint).
+    pub fn isolated_seize_metas(bank: &BankFixture, fee_ata: Pubkey) -> Vec<AccountMeta> {
+        let mut metas = vec![
+            AccountMeta::new(bank.get_vault(BankVaultType::Liquidity).0, false),
+            AccountMeta::new_readonly(bank.get_vault_authority(BankVaultType::Liquidity).0, false),
+            AccountMeta::new(fee_ata, false),
+            AccountMeta::new_readonly(bank.get_token_program(), false),
+        ];
+        if bank.mint.token_program == anchor_spl::token_2022::ID {
+            metas.push(AccountMeta::new_readonly(bank.mint.key, false));
+        }
+        metas
+    }
+
     pub async fn try_sync_indexer_flags(&self) -> std::result::Result<(), BanksClientError> {
         let mut ix = Instruction {
             program_id: marginfi::ID,
