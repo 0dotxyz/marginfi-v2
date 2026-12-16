@@ -80,6 +80,10 @@ fn cb_confidence_adjusted_deviation_bps(
 }
 
 fn cb_deviation_bps(delta: I80F48, reference: I80F48) -> u64 {
+    // save CU by skipping the checked div if delta is zero (common case)
+    if delta == I80F48::ZERO {
+        return 0;
+    }
     (delta * I80F48::from_num(10_000u64) / reference).to_num::<u64>()
 }
 
@@ -882,6 +886,7 @@ impl BankImpl for Bank {
             );
             let up_delta = (oracle.price - window_ref_price - confidence).max(I80F48::ZERO);
             let down_delta = (window_ref_price - oracle.price - confidence).max(I80F48::ZERO);
+            // At least one direction has zero deviation and skips division.
             let window_up_bps = cb_deviation_bps(up_delta, window_ref_price);
             let window_down_bps = cb_deviation_bps(down_delta, window_ref_price);
 
@@ -2387,6 +2392,33 @@ mod cb_tests {
         b.cb_reference_price = price(60).into();
         let err = b.cb_price_gate(obs(price(60))).unwrap_err();
         assert_eq!(err, error!(MarginfiError::CircuitBreakerPriceJump));
+    }
+
+    #[test]
+    fn price_gate_long_window_respects_confidence_in_both_directions() {
+        let mut b = make_cb_bank();
+        b.config.oracle_setup = OracleSetup::PythPushOracle;
+        b.cb_window_reference_price = price(100).into();
+        for (current, trips) in [
+            (98, false),
+            (102, false),
+            (121, false),
+            (122, true),
+            (59, false),
+            (58, true),
+        ] {
+            b.cb_reference_price = price(current).into();
+            assert_eq!(
+                b.cb_price_gate(OraclePriceWithConfidence {
+                    price: price(current),
+                    confidence: price(2),
+                    source_time: 0,
+                })
+                .is_err(),
+                trips,
+                "price {current}"
+            );
+        }
     }
 
     // Interest-freeze overlap (`cb_frozen_seconds`)
