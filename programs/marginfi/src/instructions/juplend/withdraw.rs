@@ -1,13 +1,12 @@
 use crate::{
     bank_signer, check,
-    constants::PROGRAM_VERSION,
     events::{AccountEventHeader, DeleverageWithdrawFlowEvent, LendingAccountWithdrawEvent},
     state::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            is_signer_authorized, run_cb_price_gate_skip_zero_weight, BankAccountWrapper,
-            LendingAccountImpl, MarginfiAccountImpl,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -105,7 +104,6 @@ pub fn juplend_withdraw<'info>(
                 &bank,
                 &clock,
                 ctx.remaining_accounts,
-                marginfi_account.get_flag(ACCOUNT_IN_DELEVERAGE),
             )?;
 
             // Validate price is non-zero during liquidation/deleverage to prevent exploits with stale oracles
@@ -284,7 +282,6 @@ pub fn juplend_withdraw<'info>(
         });
 
         let mut health_cache = HealthCache::zeroed();
-        health_cache.timestamp = clock.unix_timestamp;
 
         marginfi_account.lending_account.sort_balances();
         marginfi_account.sync_indexer_flags();
@@ -303,7 +300,6 @@ pub fn juplend_withdraw<'info>(
                 &mut Some(&mut health_cache),
                 &mut Some(&mut premium_scratch),
             )?;
-            health_cache.program_version = PROGRAM_VERSION;
 
             // Claim premium at the old rates and refresh every liability's premium rate
             // snapshot with the post-withdraw collateral mix.
@@ -337,8 +333,8 @@ pub fn juplend_withdraw<'info>(
                 bank.update_cache_price(price_for_cache)?;
             }
 
-            health_cache.set_engine_ok(true);
-            marginfi_account.set_health_cache(health_cache);
+            // No-op in a flashloan: end flashloan writes the cache instead.
+            commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
         } else {
             // Note: the caller can simply omit risk accounts since the risk check is ignored here,
             // in that case the cache doesn't update and this does nothing.

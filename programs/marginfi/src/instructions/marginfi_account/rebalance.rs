@@ -36,7 +36,6 @@
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
     check, check_eq,
-    constants::PROGRAM_VERSION,
     events::{
         AccountEventHeader, KeeperCloseRebalanceOrderEvent,
         MarginfiAccountCloseRebalanceOrderEvent, MarginfiAccountPlaceRebalanceOrderEvent,
@@ -54,7 +53,8 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
-            get_remaining_accounts_per_bank, LendingAccountImpl, MarginfiAccountImpl,
+            commit_health_cache, get_remaining_accounts_per_bank, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -85,8 +85,8 @@ use marginfi_type_crate::{
     types::{
         BalanceSide, Bank, HealthCache, MarginfiAccount, MarginfiGroup, OraclePriceType,
         RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank, WrappedI80F48,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
-        ORDER_BLOCKING_FLAGS,
+        ACCOUNT_DISABLED, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS,
+        MAX_REBALANCE_MOVES, ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -104,7 +104,6 @@ fn venue_multiplier<'info>(
         oracle_ais,
         clock,
         OraclePriceType::RealTime,
-        false,
     )?;
     Ok(priced.price_multiplier)
 }
@@ -291,7 +290,8 @@ pub struct PlaceRebalanceOrder<'info> {
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
 /// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
-/// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
+/// account was closed or disabled, or it holds no position in any allowed venue. Rent goes to
+/// `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
@@ -304,7 +304,8 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
             Some(mut marginfi_account) => {
                 check_order_close_state(&marginfi_account)?;
                 // The authority may close their own order anytime (unless the account is frozen);
-                // anyone else may close it only once it holds no position in any allowed venue.
+                // anyone else may close it only once the account is disabled or holds no position
+                // in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
                 if let Some(signer) = signer {
                     check!(
@@ -319,7 +320,9 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
                     .iter()
                     .any(|b| b.is_active() && allowed.contains(&b.bank_pk));
                 check!(
-                    by_authority || !has_allowed_position,
+                    by_authority
+                        || !has_allowed_position
+                        || marginfi_account.get_flag(ACCOUNT_DISABLED),
                     MarginfiError::LiquidatorOrderCloseNotAllowed
                 );
                 marginfi_account.decrement_active_orders()?;
@@ -457,7 +460,7 @@ pub struct UpdateRebalanceOrder<'info> {
 
 /// Transfer `amount` lamports out of a marginfi account's fee-pool PDA, which signs via its seeds.
 /// No-op for a zero amount.
-fn pay_from_fee_pool<'info>(
+pub(crate) fn pay_from_fee_pool<'info>(
     fee_pool: &SystemAccount<'info>,
     to: &AccountInfo<'info>,
     system_program: &Program<'info, System>,
@@ -1102,7 +1105,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = clock.unix_timestamp;
     let (value_moved, tip_pending, move_yield_indices) = {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
 
@@ -1175,8 +1177,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             &mut health_cache,
             clock.unix_timestamp as u64,
         )?;
-        health_cache.program_version = PROGRAM_VERSION;
-        health_cache.set_engine_ok(true);
 
         // Re-arm the circuit-breaker price gate the per-leg withdraws skipped while deferring: a
         // risk-carrying rebalance reverts if any post-move bank's live price has jumped past the
@@ -1255,7 +1255,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
-        account.set_health_cache(health_cache);
+        commit_health_cache(&mut account, health_cache, clock.unix_timestamp)?;
         account.liquidation_tagged_at = 0;
         account.unset_flag(ACCOUNT_IN_REBALANCE, false);
         account.lending_account.sort_balances();

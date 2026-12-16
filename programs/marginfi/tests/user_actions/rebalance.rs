@@ -13,9 +13,9 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, WrappedI80F48, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
-        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        BankConfig, BankConfigOpt, RequirementType, WrappedI80F48, ACCOUNT_DISABLED,
+        ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+        ACCOUNT_IN_RECEIVERSHIP, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -426,7 +426,11 @@ async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
     f.pin_clock(1_000).await;
     let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
     f.process(&ixs).await?;
-    assert_eq!(f.user.load().await.health_cache.timestamp, 1_000);
+    let cache = f.user.load().await.health_cache;
+    assert_eq!(cache.timestamp, 1_000);
+    assert!(cache.is_engine_ok());
+    assert!(cache.is_computed(RequirementType::Maintenance));
+    assert!(!cache.is_computed(RequirementType::Initial));
     Ok(())
 }
 
@@ -621,10 +625,6 @@ async fn rebalance_order_close_rejects_transient_state() -> anyhow::Result<()> {
     for (flag, error) in [
         (
             ACCOUNT_IN_RECEIVERSHIP,
-            MarginfiError::UnexpectedLiquidationState,
-        ),
-        (
-            ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
             MarginfiError::UnexpectedLiquidationState,
         ),
         (ACCOUNT_IN_FLASHLOAN, MarginfiError::AccountInFlashloan),
@@ -4391,6 +4391,25 @@ async fn rebalance_keeper_close_rejected_while_position_held() -> anyhow::Result
         res.unwrap_err(),
         MarginfiError::LiquidatorOrderCloseNotAllowed
     );
+    Ok(())
+}
+
+/// A disabled (e.g. bankrupted) account can never rebalance, so anyone may close its order even
+/// while it holds a position in an allowed venue.
+#[tokio::test]
+async fn rebalance_keeper_close_disabled_account() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let mut account = f.user.load().await;
+    account.account_flags = ACCOUNT_DISABLED;
+    f.user.set_account(&account).await?;
+
+    let close_ix = f
+        .user
+        .make_keeper_close_rebalance_order_ix(f.order_pda, f.keeper.pubkey())
+        .await;
+    f.process(&[close_ix]).await?;
+    assert_eq!(f.lamports_of(f.order_pda).await, 0, "order closed");
+    assert_eq!(f.user.load().await.active_orders, 0);
     Ok(())
 }
 

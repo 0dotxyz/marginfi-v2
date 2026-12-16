@@ -1,7 +1,9 @@
 use super::price::{OraclePriceFeedAdapter, PriceAdapter};
 use crate::{
     allocator::{heap_pos, heap_restore},
-    check, check_eq, debug, live, math_error,
+    check, check_eq,
+    constants::PROGRAM_VERSION,
+    debug, live, math_error,
     prelude::{MarginfiError, MarginfiResult},
     state::bank::BankImpl,
     state::premium::{
@@ -28,15 +30,64 @@ use marginfi_type_crate::{
         HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
         OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
         ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
-        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
-        ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 use std::{
     cmp::{max, min},
     collections::BTreeSet,
 };
+
+/// Stamps a health cache whose health computations all succeeded: sets `timestamp`,
+/// `program_version` and `ENGINE_OK`, and derives `ORACLE_OK` from `internal_err`. Call only after
+/// every health computation the instruction ran into `cache` has succeeded. `pulse_health`, which
+/// records engine failures instead of reverting, sets its flags itself.
+/// * Errors if no `*_COMPUTED` flag (set by `get_health_components`) is set: a cache that holds no
+///   computed components must never be stamped `ENGINE_OK`.
+///
+/// Use [`commit_health_cache`] to write the result; only the start and end of receivership, which
+/// write while the account is in receivership, call this directly.
+pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) -> MarginfiResult {
+    check!(
+        cache.is_computed(RequirementType::Initial)
+            || cache.is_computed(RequirementType::Maintenance)
+            || cache.is_computed(RequirementType::Equity),
+        MarginfiError::InternalLogicError,
+        "Health cache has no computed components"
+    );
+    cache.timestamp = now;
+    cache.program_version = PROGRAM_VERSION;
+    cache.set_engine_ok(true);
+    // A pass that succeeds can still have valued a stale asset oracle at zero; it records why.
+    cache.set_oracle_ok(cache.internal_err == 0);
+    Ok(())
+}
+
+/// Finalizes `cache` (see [`finalize_health_cache`]) and writes it to the account, clearing any
+/// receivership-start provenance. Every health cache writer except `pulse_health` and the start and
+/// end of receivership goes through here.
+/// * Inside a flashloan, does nothing: risk checks are skipped there, so the pass computed nothing.
+///   End flashloan clears the flag first and writes the cache for the final balances.
+/// * Errors inside receivership: replacing the start-of-receivership cache would make the end of
+///   the receivership fail, so fail at the write that would cause it instead.
+pub(crate) fn commit_health_cache(
+    marginfi_account: &mut MarginfiAccount,
+    mut cache: HealthCache,
+    now: i64,
+) -> MarginfiResult {
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
+        return Ok(());
+    }
+    check!(
+        !marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
+        MarginfiError::UnexpectedLiquidationState,
+        "Only the start and end of receivership may write the health cache during it"
+    );
+    finalize_health_cache(&mut cache, now)?;
+    marginfi_account.set_health_cache(cache);
+    Ok(())
+}
 
 /// Returns the number of remaining accounts required for a bank (bank account + oracle/venue accounts).
 ///
@@ -92,7 +143,6 @@ pub trait MarginfiAccountImpl {
     fn unset_flag(&mut self, flag: u64, msg: bool);
     fn get_flag(&self, flag: u64) -> bool;
     fn defers_health_to_end_instruction(&self) -> bool;
-    fn prices_through_pt_emergency(&self) -> bool;
     fn increment_active_orders(&mut self) -> MarginfiResult;
     fn decrement_active_orders(&mut self) -> MarginfiResult;
     fn can_be_closed(&self) -> bool;
@@ -340,7 +390,6 @@ fn run_cb_price_gate_scoped<'info>(
             oracle_ais,
             &clock,
             OraclePriceType::RealTime,
-            marginfi_account.prices_through_pt_emergency(),
         )?;
         bank.cb_price_gate(cache_price.cb_observation()?)?;
     }
@@ -434,11 +483,6 @@ impl MarginfiAccountImpl for MarginfiAccount {
         self.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE)
     }
 
-    /// Risk-admin unwinds (deleverage, risk-admin liquidation) price PT banks through an Exponent
-    /// emergency.
-    fn prices_through_pt_emergency(&self) -> bool {
-        self.get_flag(ACCOUNT_IN_DELEVERAGE | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION)
-    }
     fn increment_active_orders(&mut self) -> MarginfiResult {
         // Note: Sanity check, expected to be unreachable, as this vastly exceeds max theoretical
         // orders one account can open.
@@ -1207,8 +1251,6 @@ pub fn get_health_components<'info>(
         HealthPriceMode::Client(clock) => (false, None, clock),
     };
 
-    let ignore_pt_emergency = marginfi_account.prices_through_pt_emergency();
-
     let lending_account = &marginfi_account.lending_account;
 
     // =========================================================================
@@ -1307,12 +1349,8 @@ pub fn get_health_components<'info>(
                 let oracle_ais = &remaining_ais[oracle_ai_idx..end_idx];
 
                 // Create oracle adapter (heap allocation happens here)
-                let price_adapter_result = OraclePriceFeedAdapter::try_from_bank(
-                    &bank,
-                    oracle_ais,
-                    &clock,
-                    ignore_pt_emergency,
-                );
+                let price_adapter_result =
+                    OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
                 // Skip premium pricing when no rate can be computed or this leg cannot
                 // contribute to the mix.
@@ -1391,8 +1429,11 @@ pub fn get_health_components<'info>(
         if err_code != 0 && first_err_index == NO_INDEX_FOUND {
             first_err_index = position_index;
             if let Some(cache) = health_cache.as_mut() {
-                cache.err_index = position_index as u8;
-                cache.internal_err = err_code;
+                // Multiple health passes may share a cache; preserve the first ignored error.
+                if cache.internal_err == 0 {
+                    cache.err_index = position_index as u8;
+                    cache.internal_err = err_code;
+                }
             }
         }
 
@@ -1464,6 +1505,7 @@ pub fn get_health_components<'info>(
                 cache.liability_value_equity = total_liabilities.into();
             }
         }
+        cache.set_computed(requirement_type);
     }
 
     Ok((total_assets, total_liabilities))
@@ -1570,7 +1612,7 @@ pub fn get_tagged_account_health_components<'info>(
 
         let (asset_val, liab_val) = {
             let price_adapter_result =
-                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock, false);
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
@@ -1709,8 +1751,11 @@ pub fn check_account_bankrupt<'info>(
 
     let has_liabilities = equity_liabs > I80F48::ZERO;
     let below_bankruptcy_threshold = equity_assets < BANKRUPT_THRESHOLD;
-    let liabilities_exceed_assets = equity_liabs > equity_assets;
-    let is_bankrupt = has_liabilities && below_bankruptcy_threshold && liabilities_exceed_assets;
+    // Disabled accounts stay bankruptable: after one leg is settled, the remaining debt can drop
+    // below the leftover (sub-$0.10) collateral, and a disabled account can't repay it.
+    let is_bankrupt = has_liabilities
+        && below_bankruptcy_threshold
+        && (equity_liabs > equity_assets || marginfi_account.get_flag(ACCOUNT_DISABLED));
 
     if !is_bankrupt {
         return err!(MarginfiError::AccountNotBankrupt);
@@ -2757,7 +2802,7 @@ impl<'a> BankAccountWrapper<'a> {
     /// * A liability might still have dust asset shares. Pass what is leftover in
     ///   `insurance_fee_amount` so the shares are not orphaned but rather added to insurance.
     /// * Assets that still have a dust-liability will transform those dust shares into bad debt.
-    fn close_balance_internal(
+    pub(crate) fn close_balance_internal(
         &mut self,
         in_receivership: bool,
         insurance_fee_amount: I80F48,
@@ -3084,7 +3129,104 @@ mod test {
     use super::*;
     use bytemuck::Zeroable;
     use fixed_macro::types::I80F48;
-    use marginfi_type_crate::types::{basis_to_u32, ReconciledEmodeEntry};
+    use marginfi_type_crate::types::{basis_to_u32, ReconciledEmodeEntry, ENGINE_OK, ORACLE_OK};
+
+    #[test]
+    fn finalize_health_cache_sets_engine_and_oracle_ok_and_keeps_other_flags() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_emode_boosted(true);
+        cache.set_computed(RequirementType::Maintenance);
+        let flags_before = cache.flags;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert_eq!(cache.timestamp, 123);
+        assert_eq!(cache.program_version, PROGRAM_VERSION);
+        assert_eq!(cache.flags, flags_before | ENGINE_OK | ORACLE_OK);
+    }
+
+    #[test]
+    fn finalize_health_cache_clears_oracle_ok_after_an_ignored_oracle_error() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache.set_oracle_ok(true);
+        // Any nonzero code: a stale asset oracle the pass valued at zero.
+        cache.internal_err = 6007;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert!(cache.is_engine_ok());
+        assert!(!cache.is_oracle_ok());
+    }
+
+    #[test]
+    fn finalize_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut cache = HealthCache::zeroed();
+
+        assert!(finalize_health_cache(&mut cache, 123).is_err());
+        assert!(!cache.is_engine_ok());
+        assert_eq!(cache.timestamp, 0);
+    }
+
+    fn computed_cache() -> HealthCache {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache
+    }
+
+    #[test]
+    fn commit_health_cache_finalizes_writes_and_clears_receivership_origin() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut cache = computed_cache();
+        cache.set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+
+        commit_health_cache(&mut account, cache, 123).unwrap();
+
+        let written = account.health_cache;
+        assert_eq!(written.timestamp, 123);
+        assert_eq!(written.program_version, PROGRAM_VERSION);
+        assert!(written.is_engine_ok());
+        assert!(written.is_computed(RequirementType::Initial));
+        assert!(!written.has_receivership_origin(ReceivershipCacheOrigin::Liquidation));
+    }
+
+    #[test]
+    fn commit_health_cache_skips_the_write_in_a_flashloan() {
+        let mut account = MarginfiAccount::zeroed();
+        account.account_flags |= ACCOUNT_IN_FLASHLOAN;
+
+        // Even a cache with nothing computed is fine here: nothing is finalized or written.
+        commit_health_cache(&mut account, HealthCache::zeroed(), 123).unwrap();
+        commit_health_cache(&mut account, computed_cache(), 123).unwrap();
+
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_write_during_receivership() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut start_cache = computed_cache();
+        start_cache.timestamp = 7;
+        account
+            .set_receivership_start_health_cache(start_cache, ReceivershipCacheOrigin::Deleverage);
+        account.account_flags |= ACCOUNT_IN_RECEIVERSHIP;
+
+        assert!(commit_health_cache(&mut account, computed_cache(), 123).is_err());
+
+        // The start-of-receivership cache, and its provenance, survive.
+        assert_eq!(account.health_cache.timestamp, 7);
+        assert!(account
+            .health_cache
+            .has_receivership_origin(ReceivershipCacheOrigin::Deleverage));
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut account = MarginfiAccount::zeroed();
+
+        assert!(commit_health_cache(&mut account, HealthCache::zeroed(), 123).is_err());
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
 
     #[test]
     fn receivership_withdraw_uses_current_start_marker_for_the_asset_balance() {
@@ -3242,7 +3384,7 @@ mod test {
     }
 
     fn healthy_fixed_oracle_result(bank: &Bank) -> MarginfiResult<OraclePriceFeedAdapter> {
-        OraclePriceFeedAdapter::try_from_bank(bank, &[], &Clock::default(), false)
+        OraclePriceFeedAdapter::try_from_bank(bank, &[], &Clock::default())
     }
 
     struct OracleFailureCase {

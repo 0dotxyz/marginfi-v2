@@ -252,14 +252,19 @@ pub struct Bank {
     /// * 0 on banks that never activated premium.
     pub premium_activated_at: i64,
 
-    pub _padding_1: [[u64; 8]; 32],
+    /// Asset shares of balances purged by `admin_close_bankrupt_account`. They belong to nobody
+    /// but still count in `total_asset_shares`, which must keep matching the tokens behind them.
+    pub destroyed_asset_shares: WrappedI80F48,
+    pub _pad4: [u64; 6],
+    pub _padding_1: [[u64; 8]; 31],
 }
 
 impl Bank {
     pub const LEN: usize = std::mem::size_of::<Bank>();
     pub const DISCRIMINATOR: [u8; 8] = discriminators::BANK;
     /// Struct size of the PREVIOUS (v1) bank layout: the size of accounts created before
-    /// `_padding_1` existed, and a byte-identical prefix of the current layout.
+    /// `destroyed_asset_shares` and the padding after it existed, and a byte-identical prefix of
+    /// the current layout.
     pub const V1_LEN: usize = 1856;
 
     #[inline]

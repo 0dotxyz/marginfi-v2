@@ -11,7 +11,10 @@ use fixtures::{
 use marginfi::{assert_eq_with_tolerance, prelude::*, state::bank::BankImpl};
 use marginfi_type_crate::{
     constants::ZERO_AMOUNT_THRESHOLD,
-    types::{milli_to_u32, u32_to_milli, BankConfig, BankConfigOpt, BankVaultType, PremiumEntry},
+    types::{
+        milli_to_u32, u32_to_milli, BankConfig, BankConfigOpt, BankOperationalState, BankVaultType,
+        PremiumEntry, RequirementType,
+    },
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
@@ -174,7 +177,9 @@ async fn marginfi_account_withdraw_success(
     // Apply a small discount to account for conf discounts, etc.
     let disc: f64 = 0.95;
     assert!(health_cache.is_engine_ok());
+    assert!(health_cache.is_oracle_ok());
     assert!(health_cache.is_healthy());
+    assert!(health_cache.is_computed(RequirementType::Initial));
 
     let asset_value: I80F48 = health_cache.asset_value.into();
     let asset_value: f64 = asset_value.to_num();
@@ -463,6 +468,14 @@ async fn withdraw_ignores_unusable_oracle_of_zero_weight_collateral_without_prem
     account
         .try_bank_withdraw(healthy_token_key, healthy_bank, 1, None)
         .await?;
+    let cache = account.load().await.health_cache;
+    assert!(cache.is_engine_ok());
+    assert!(cache.is_computed(RequirementType::Initial));
+    assert!(!cache.is_oracle_ok());
+    assert_eq!(
+        cache.internal_err,
+        u32::from(MarginfiError::OracleMaxConfidenceExceeded)
+    );
 
     test_f
         .set_pyth_oracle_timestamp(zero_weight_feed, now - 3_600)
@@ -471,6 +484,28 @@ async fn withdraw_ignores_unusable_oracle_of_zero_weight_collateral_without_prem
     account
         .try_bank_withdraw(healthy_token_key, healthy_bank, 1, None)
         .await?;
+
+    // Initial health skips ReduceOnly collateral without reading its oracle; maintenance reads
+    // and soft-zeroes this stale zero-weight leg. Pulse must report the ignored maintenance error.
+    zero_weight_bank
+        .update_config(
+            BankConfigOpt {
+                operational_state: Some(BankOperationalState::ReduceOnly),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    account.try_lending_account_pulse_health().await?;
+    let cache = account.load().await.health_cache;
+    assert!(cache.is_engine_ok());
+    assert!(cache.is_computed(RequirementType::Initial));
+    assert!(cache.is_computed(RequirementType::Maintenance));
+    assert!(!cache.is_oracle_ok());
+    assert_eq!(
+        cache.internal_err,
+        u32::from(MarginfiError::PythPushStalePrice)
+    );
 
     let mut ix = account
         .make_bank_withdraw_ix(healthy_token_key, healthy_bank, 1, None)

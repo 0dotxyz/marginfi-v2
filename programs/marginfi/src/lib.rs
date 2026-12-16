@@ -389,6 +389,14 @@ pub mod marginfi {
         marginfi_account::close_liquidation_record(ctx)
     }
 
+    /// (permissionless) Close a liquidation record whose marginfi account no longer links to it
+    /// (closed, or re-created at the same address). Rent goes to the global fee wallet.
+    pub fn marginfi_account_close_orphan_liq_record(
+        ctx: Context<CloseOrphanLiquidationRecord>,
+    ) -> MarginfiResult {
+        marginfi_account::close_orphan_liquidation_record(ctx)
+    }
+
     /// (permissionless) Tag an unhealthy account, growing the allowed liquidation premium over
     /// time. Calling it on an account that is healthy again clears its existing tag.
     pub fn marginfi_account_tag_liq_record<'info>(
@@ -754,17 +762,32 @@ pub mod marginfi {
     ///
     /// * **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to
     ///   guarantee this, a user can have a zero-share Balance, this could brick their account.)
-    /// * fee and insurance vault balances are withdrawn (unless you don't care if they are lost
-    ///   **FOREVER**).
-    /// * all three vault token-account balances are zero (or you don't care if anything remaining
-    ///   is lost **FOREVER**), including the liquidity vault
-    /// * all three outstanding-fee fields are zero (or you don't care if anything remaining is lost
-    ///   **FOREVER**)
-    pub fn lending_pool_close_bank(
-        ctx: Context<LendingPoolCloseBank>,
+    ///
+    /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
+    /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
+    /// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
+    /// leaving the Drift user and its entire position on Drift, including any backing for
+    /// destroyed shares.
+    pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
+        marginfi_group::close_bank(ctx, force_close)
+    }
+
+    /// (admin only) `close_bank` for a Kamino bank, withdrawing its seed position first. Harvest any
+    /// farm rewards with `kamino_harvest_reward` first: they can't be harvested once the bank is
+    /// closed.
+    pub fn close_bank_kamino(
+        ctx: Context<CloseBankKamino>,
         force_close: Option<bool>,
     ) -> MarginfiResult {
-        marginfi_group::lending_pool_close_bank(ctx, force_close)
+        marginfi_group::close_bank_kamino(ctx, force_close)
+    }
+
+    /// (admin only) `close_bank` for a JupLend bank, withdrawing its seed position first.
+    pub fn close_bank_juplend(
+        ctx: Context<CloseBankJuplend>,
+        force_close: Option<bool>,
+    ) -> MarginfiResult {
+        marginfi_group::close_bank_juplend(ctx, force_close)
     }
 
     /// (account authority) Transfer all positions to a new account under a new authority. The old
@@ -808,6 +831,17 @@ pub mod marginfi {
     /// blocking state flags. Rent is returned to the group's global fee wallet.
     pub fn admin_close_account(ctx: Context<AdminCloseAccount>) -> MarginfiResult {
         marginfi_account::admin_close_account(ctx)
+    }
+
+    /// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
+    /// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+    /// pool and seized deposits go to the global fee wallet.
+    /// Remaining accounts: one writable bank per active balance, in balance order, then the
+    /// seizure accounts of each isolated deposit (see the handler).
+    pub fn admin_close_bankrupt_account<'info>(
+        ctx: Context<'info, AdminCloseBankruptAccount<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::admin_close_bankrupt_account(ctx)
     }
 
     /// (Permissionless) Refresh the internal risk engine health cache. Useful for liquidators and
@@ -1101,7 +1135,7 @@ pub mod marginfi {
     /// user anything. Only usable after all the debt has been settled on a bank in deleveraging
     /// mode, i.e. `TOKENLESS_REPAYMENTS_ALLOWED` and `TOKENLESS_REPAYMENTS_COMPLETE`. Used to clear
     /// abandoned lending positions in a now-worthless bank so it can be closed via
-    /// `lending_pool_close_bank`.
+    /// `close_bank`.
     pub fn purge_deleverage_balance(
         ctx: Context<LendingAccountPurgeDelevBalance>,
     ) -> MarginfiResult {
