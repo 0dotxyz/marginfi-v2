@@ -4142,9 +4142,11 @@ mod test {
             broken_same_asset_bank.config.operational_state = BankOperationalState::CircuitBroken;
             broken_same_asset_bank.cb_pre_break_state = pre_break_state as u8;
 
-            let (mut bank, balance, feed) = banded_collateral(pre_break_state);
-            bank.cache.liquidation_price_twap = I80F48!(100).into();
-            bank.cache.liquidation_price_twap_confidence = I80F48!(1).into();
+            let (mut bank, balance) = fixed_price_bank_and_asset_balance(I80F48::ONE, I80F48::ONE);
+            bank.config.operational_state = pre_break_state;
+            bank.cache.liquidation_price_rt = bank.config.fixed_price;
+            bank.cache.liquidation_price_twap = bank.config.fixed_price;
+            let feed = healthy_fixed_oracle_result(&bank);
             let mut broken_bank = bank;
             broken_bank.config.operational_state = BankOperationalState::CircuitBroken;
             broken_bank.cb_pre_break_state = pre_break_state as u8;
@@ -4172,10 +4174,23 @@ mod test {
             };
 
             for requirement_type in [RequirementType::Initial, RequirementType::Maintenance] {
+                let expected_value = if matches!(
+                    (pre_break_state, requirement_type),
+                    (
+                        BankOperationalState::Paused | BankOperationalState::ReduceOnly,
+                        RequirementType::Initial
+                    )
+                ) {
+                    I80F48::ZERO
+                } else {
+                    I80F48!(10)
+                };
                 assert_eq!(
                     broken_same_asset_bank.get_asset_weight(requirement_type, &reconciled),
                     same_asset_bank.get_asset_weight(requirement_type, &reconciled)
                 );
+                assert_eq!(live(&broken_bank, requirement_type).0, expected_value);
+                assert_eq!(cached(&broken_bank, requirement_type).0, expected_value);
                 assert_eq!(
                     live(&broken_bank, requirement_type),
                     live(&bank, requirement_type)
