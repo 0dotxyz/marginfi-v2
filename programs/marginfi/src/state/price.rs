@@ -66,6 +66,10 @@ impl OraclePriceWithMultiplier {
     /// (e.g. a manipulated Kamino/Drift reserve ratio) that shifts the effective risk price while
     /// the base stays flat. Confidence scales with the same multiplier to keep it price-relative.
     pub fn cb_observation(&self) -> MarginfiResult<OraclePriceWithConfidence> {
+        // Most banks have no multiplier and can early-return to save CU
+        if self.price_multiplier == I80F48::ONE {
+            return Ok(self.oracle_price);
+        }
         Ok(OraclePriceWithConfidence {
             price: self
                 .oracle_price
@@ -2784,6 +2788,7 @@ mod tests {
         .unwrap();
         assert_eq!(identity.price, base.price);
         assert_eq!(identity.confidence, base.confidence);
+        assert_eq!(identity.source_time, base.source_time);
     }
 
     fn test_account_info<'a>(

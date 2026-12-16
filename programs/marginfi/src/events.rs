@@ -1,3 +1,4 @@
+use crate::StakedSettingsEditConfigFast;
 use anchor_lang::prelude::*;
 use marginfi_type_crate::types::StakedSettingsEditConfig;
 use marginfi_type_crate::{
@@ -93,6 +94,12 @@ pub struct LendingPoolBankConfigureFrozenEvent {
 pub struct EditStakedSettingsEvent {
     pub group: Pubkey,
     pub settings: StakedSettingsEditConfig,
+}
+
+#[event]
+pub struct EditStakedSettingsFastEvent {
+    pub group: Pubkey,
+    pub settings: StakedSettingsEditConfigFast,
 }
 
 #[event]

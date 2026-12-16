@@ -40,6 +40,8 @@ pub const DEFAULT_LIQUIDATION_FEE: I80F48 = I80F48!(0.025);
 pub const MAX_LIQUIDATION_FEE_U32: u32 = u32::MAX / 2;
 
 pub const SECONDS_PER_YEAR: I80F48 = I80F48!(31_536_000);
+/// Maximum calculated lending or borrowing APR, expressed as a fraction (100,000%).
+pub const MAX_INTEREST_RATE_APR: I80F48 = I80F48!(1_000);
 pub const DAILY_RESET_INTERVAL: i64 = 24 * 60 * 60; // 24 hours
 pub const HOURLY_RESET_DURATION: u64 = 60 * 60; // 1 hour in seconds
 

@@ -390,6 +390,14 @@ pub mod marginfi {
         marginfi_account::close_liquidation_record(ctx)
     }
 
+    /// (permissionless) Close a liquidation record whose marginfi account no longer links to it
+    /// (closed, or re-created at the same address). Rent goes to the global fee wallet.
+    pub fn marginfi_account_close_orphan_liq_record(
+        ctx: Context<CloseOrphanLiquidationRecord>,
+    ) -> MarginfiResult {
+        marginfi_account::close_orphan_liquidation_record(ctx)
+    }
+
     /// (permissionless) Tag an unhealthy account, growing the allowed liquidation premium over
     /// time. Calling it on an account that is healthy again clears its existing tag.
     pub fn marginfi_account_tag_liq_record<'info>(
@@ -930,12 +938,21 @@ pub mod marginfi {
         marginfi_group::initialize_staked_settings(ctx, settings)
     }
 
-    /// (slow governance_admin only) Edit the staked collateral settings for the group.
+    /// (slow governance_admin only) Edit the staked collateral settings for the group, other than
+    /// the circuit breaker (see `edit_staked_settings_fast`).
     pub fn edit_staked_settings(
         ctx: Context<EditStakedSettings>,
         settings: StakedSettingsEditConfig,
     ) -> MarginfiResult {
         marginfi_group::edit_staked_settings(ctx, settings)
+    }
+
+    /// (admin only) Edit the circuit breaker settings that staked collateral banks inherit.
+    pub fn edit_staked_settings_fast(
+        ctx: Context<EditStakedSettingsFast>,
+        settings: StakedSettingsEditConfigFast,
+    ) -> MarginfiResult {
+        marginfi_group::edit_staked_settings_fast(ctx, settings)
     }
 
     /// (permissionless) Propagate updated staked settings to a staked collateral bank.
@@ -1331,10 +1348,10 @@ pub mod marginfi {
 use solana_security_txt::security_txt;
 #[cfg(not(feature = "no-entrypoint"))]
 security_txt! {
-    name: "marginfi v2",
-    project_url: "https://app.marginfi.com/",
-    contacts: "email:security@mrgn.group",
-    policy: "https://github.com/mrgnlabs/marginfi-v2/blob/main/SECURITY.md",
+    name: "Project 0",
+    project_url: "https://app.0.xyz",
+    contacts: "email:hello@0.xyz",
+    policy: "https://github.com/0dotxyz/marginfi-v2/blob/main/SECURITY.md",
     preferred_languages: "en",
-    source_code: "https://github.com/mrgnlabs/marginfi-v2"
+    source_code: "https://github.com/0dotxyz/marginfi-v2"
 }
