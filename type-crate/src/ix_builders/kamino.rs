@@ -426,7 +426,8 @@ impl ToAccountMetas for KaminoWithdraw {
 /// With bit 1 unset, callers must supply the necessary reserve and obligation refreshes.
 /// A separate Kamino price refresh may still be needed when bit 1 is set.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

@@ -1169,7 +1169,8 @@ impl ToAccountMetas for SuperAdminDeposit {
 /// (primary admin only) Deposit directly into a bank liquidity vault and raise
 /// `asset_share_value` proportionally. No marginfi account is involved.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1232,7 +1233,8 @@ impl ToAccountMetas for SuperAdminWithdraw {
 /// (primary admin only) Withdraw directly from a bank liquidity vault and lower
 /// `asset_share_value` proportionally. No marginfi account is involved.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

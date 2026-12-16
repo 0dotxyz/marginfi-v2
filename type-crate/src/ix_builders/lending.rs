@@ -46,7 +46,8 @@ impl ToAccountMetas for LendingAccountBorrow {
 /// enabled, `remaining_accounts` must include the borrowed bank's oracle group for USD
 /// pricing.
 ///
-/// Remaining accounts: the bank mint for Token-2022, then each active bank and its oracle accounts. Group rate limits can require the borrowed bank oracle group.
+/// Remaining accounts: the bank mint for Token-2022, then each active bank and its oracle accounts.
+/// Group rate limits can require the borrowed bank oracle group.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -155,7 +156,8 @@ impl ToAccountMetas for LendingAccountDeposit {
 /// (account authority) Deposit assets into a bank. Accrues interest, records deposit, and
 /// transfers tokens from the signer's token account to the bank's liquidity vault.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -217,7 +219,8 @@ impl ToAccountMetas for LendingAccountEndFlashloan {
 }
 /// (account authority) End a flash loan and run the health check.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -284,7 +287,9 @@ impl ToAccountMetas for LendingAccountLiquidate {
 /// * `liquidatee_accounts` - number of remaining accounts for the liquidatee
 /// * `liquidator_accounts` - number of remaining accounts for the liquidator
 ///
-/// Remaining accounts: the liability mint for Token-2022, the asset bank's oracle and integration accounts, the liability bank's, any transfer-hook accounts, the liquidator's health accounts, then the liquidatee's.
+/// Remaining accounts: the liability mint for Token-2022, the asset bank's oracle and integration
+/// accounts, the liability bank's, any transfer-hook accounts, the liquidator's health accounts,
+/// then the liquidatee's.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -358,7 +363,8 @@ impl ToAccountMetas for LendingAccountPulseHealth {
 /// * remaining accounts expected in the same order as borrow, etc. I.e., for each balance the
 /// user has, pass bank and oracle: <bank1, oracle1, bank2, oracle2>
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health checks.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health checks.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +425,8 @@ impl ToAccountMetas for LendingAccountRepay {
 /// (account authority, or any signer during receivership) Repay borrowed assets. Accrues
 /// interest, records repayment, and transfers tokens to the bank's liquidity vault.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -550,7 +557,8 @@ impl ToAccountMetas for LendingAccountWithdraw {
 /// receivership). If group rate limits are enabled, `remaining_accounts` must include the
 /// withdrawn bank's oracle group for USD pricing.
 ///
-/// Remaining accounts: the bank mint for Token-2022, then each active bank and its oracle accounts. Group rate limits can require the withdrawn bank oracle group.
+/// Remaining accounts: the bank mint for Token-2022, then each active bank and its oracle accounts.
+/// Group rate limits can require the withdrawn bank oracle group.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

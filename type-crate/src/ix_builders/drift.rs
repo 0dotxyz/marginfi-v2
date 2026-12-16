@@ -257,7 +257,8 @@ impl ToAccountMetas for DriftHarvestReward {
 /// Rewards are always sent to the global fee wallet's canonical ATA.
 /// The harvest spot market must be different from the bank's main drift spot market.
 ///
-/// Remaining accounts are forwarded to Drift's withdraw: oracle accounts, then the spot markets (writable), then the reward mint for Token-2022.
+/// Remaining accounts are forwarded to Drift's withdraw: oracle accounts, then the spot markets
+/// (writable), then the reward mint for Token-2022.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -481,7 +482,8 @@ impl ToAccountMetas for DriftWithdraw {
 /// `remaining_accounts`
 /// * withdraw_all - if true, withdraws entire position
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

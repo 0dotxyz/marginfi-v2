@@ -473,7 +473,8 @@ impl ToAccountMetas for MarginfiAccountTagLiqRecord {
 /// (permissionless) Tag an unhealthy account, growing the allowed liquidation premium over
 /// time. Calling it on an account that is healthy again clears its existing tag.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

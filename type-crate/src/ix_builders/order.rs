@@ -106,7 +106,8 @@ impl ToAccountMetas for MarginfiAccountEndExecuteOrder {
 /// * CPI is forbidden
 /// * Returns rent for ephemeral accounts created during `StartExecuteOrder`
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -360,7 +361,8 @@ impl ToAccountMetas for MarginfiAccountStartExecuteOrder {
 /// * Costs a small amount of rent, which is returned at the end of the tx, make sure you have
 /// enough SOL to start the tx.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

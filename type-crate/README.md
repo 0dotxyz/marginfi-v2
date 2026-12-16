@@ -151,5 +151,5 @@ both configurations, so `Zeroable::zeroed()` builds one either way.
 `anchor build -p marginfi -- --no-default-features --features custom-heap` refreshes the IDL, and
 `python3 scripts/generate-ix-builders.py` regenerates the builders from it. A release of the SDK needs
 both the Anchor parity tests and the separate non-Anchor serialization tests to pass. The IDL does not
-describe remaining-account layouts: the generator's `remaining_notes` holds them, and the generator
+describe remaining-account layouts: the generator's `REMAINING_NOTES` holds them, and the generator
 fails when a handler that reads remaining accounts has no note.

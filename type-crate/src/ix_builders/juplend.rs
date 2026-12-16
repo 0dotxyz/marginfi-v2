@@ -291,7 +291,8 @@ impl ToAccountMetas for JuplendWithdraw {
 /// * if group rate limits are enabled, include the withdrawn bank's oracle group in
 /// `remaining_accounts`
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

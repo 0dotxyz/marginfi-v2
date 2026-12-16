@@ -374,7 +374,8 @@ impl ToAccountMetas for SolendWithdraw {
 /// `remaining_accounts`
 /// * withdraw_all - withdraw entire position if true
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

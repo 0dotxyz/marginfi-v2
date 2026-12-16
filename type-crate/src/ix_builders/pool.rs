@@ -771,7 +771,8 @@ impl ToAccountMetas for LendingPoolCollectBankFees {
 /// (permissionless) Transfer accrued fees from the liquidity vault to insurance/fee/program
 /// vaults.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -831,7 +832,8 @@ impl ToAccountMetas for LendingPoolCollectBankPremiumFees {
 /// (permissionless) Sweep realized variable-borrow premium from the liquidity vault to the
 /// canonical ATA of `FeeState.premium_wallet` for the bank's mint.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1191,7 +1193,8 @@ impl ToAccountMetas for LendingPoolConfigureBankOracle {
 }
 /// (governance_admin only)
 ///
-/// Remaining accounts: the oracle and integration accounts of the new setup, in the order a health check takes them.
+/// Remaining accounts: the oracle and integration accounts of the new setup, in the order a health
+/// check takes them.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1585,7 +1588,8 @@ impl ToAccountMetas for LendingPoolHandleBankruptcy {
 /// Handle bad debt of a bankrupt marginfi account for a given bank. Covers bad debt from the
 /// insurance fund and socializes any remainder among depositors.
 ///
-/// Remaining accounts: the bank mint for Token-2022, then each active bank of the bankrupt account followed by its oracle and integration accounts.
+/// Remaining accounts: the bank mint for Token-2022, then each active bank of the bankrupt account
+/// followed by its oracle and integration accounts.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1685,7 +1689,8 @@ impl ToAccountMetas for LendingPoolPulseBankPriceCache {
 }
 /// (Permissionless) Refresh the cached oracle price for a bank.
 ///
-/// Remaining accounts: the bank's oracle and integration accounts from `pdas::bank_observation_keys`, without the bank itself.
+/// Remaining accounts: the bank's oracle and integration accounts from
+/// `pdas::bank_observation_keys`, without the bank itself.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1893,7 +1898,8 @@ impl ToAccountMetas for LendingPoolSetOraclePrice {
 }
 /// (governance_admin only)
 ///
-/// Remaining accounts: the oracle and integration accounts of the new setup, in the order a health check takes them.
+/// Remaining accounts: the oracle and integration accounts of the new setup, in the order a health
+/// check takes them.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -2017,7 +2023,8 @@ impl ToAccountMetas for LendingPoolWithdrawFees {
 }
 /// (admin only) Withdraw collected group fees from the fee vault.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -2076,7 +2083,8 @@ impl ToAccountMetas for LendingPoolWithdrawFeesPermissionless {
 }
 /// (permissionless) Withdraw group fees to the pre-configured `fees_destination_account`.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -2141,7 +2149,8 @@ impl ToAccountMetas for LendingPoolWithdrawInsurance {
 }
 /// (admin only) Withdraw from the insurance vault.
 ///
-/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint has a hook.
+/// Remaining accounts for Token-2022: the bank mint, then the transfer-hook accounts if the mint
+/// has a hook.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

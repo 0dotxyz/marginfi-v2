@@ -36,7 +36,8 @@ impl ToAccountMetas for EndDeleverage {
 }
 /// (risk_admin only) End forced deleverage. Validates health did not worsen.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -99,7 +100,8 @@ impl ToAccountMetas for EndLiquidation {
 /// (liquidation_receiver, set in start_liquidation) End receivership liquidation. Validates
 /// health improved and seized assets are within fee limits. Charges a flat SOL fee.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -156,7 +158,8 @@ impl ToAccountMetas for StartDeleverage {
 /// (risk_admin only) Begin forced deleverage on an account. Similar to start_liquidation but
 /// does not require the account to be unhealthy.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +217,8 @@ impl ToAccountMetas for StartLiquidation {
 /// (permissionless) Begin receivership liquidation on an unhealthy account. Snapshots health
 /// and marks the account in receivership. Must have `end_liquidation` as the last ix in the tx.
 ///
-/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the health check.
+/// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
+/// health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
