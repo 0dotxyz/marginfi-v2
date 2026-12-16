@@ -1,4 +1,3 @@
-use anchor_lang::{InstructionData, ToAccountMetas};
 use anchor_spl::token_2022::spl_token_2022::extension::{
     transfer_fee::TransferFeeConfig, BaseStateWithExtensions,
 };
@@ -11,6 +10,7 @@ use fixtures::{
 use marginfi::{assert_eq_with_tolerance, prelude::*, state::bank::BankImpl};
 use marginfi_type_crate::{
     constants::ZERO_AMOUNT_THRESHOLD,
+    ix_builders,
     types::{
         milli_to_u32, u32_to_milli, BankConfig, BankConfigOpt, BankOperationalState, BankVaultType,
         PremiumEntry, RequirementType,
@@ -18,9 +18,7 @@ use marginfi_type_crate::{
 };
 use pretty_assertions::assert_eq;
 use solana_program_test::*;
-use solana_sdk::{
-    clock::Clock, instruction::Instruction, signer::Signer, transaction::Transaction,
-};
+use solana_sdk::{clock::Clock, signer::Signer, transaction::Transaction};
 use test_case::test_case;
 
 #[test_case(0.03, 0.012, BankMint::Usdc)]
@@ -359,20 +357,15 @@ async fn group_rate_limit_keeps_zero_weight_withdraw_oracle_mandatory() -> anyho
     account.try_bank_deposit(sol.key, sol_bank, 5, None).await?;
     sol_bank.set_asset_weights_to_zero().await?;
 
-    let configure_rate_limits_ix = Instruction {
-        program_id: marginfi::ID,
-        accounts: marginfi::accounts::ConfigureGroupRateLimits {
+    let configure_rate_limits_ix = ix_builders::admin::configure_group_rate_limits(
+        &ix_builders::admin::ConfigureGroupRateLimits {
             marginfi_group: test_f.marginfi_group.key,
             admin: test_f.payer(),
             instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-        }
-        .to_account_metas(Some(true)),
-        data: marginfi::instruction::ConfigureGroupRateLimits {
-            hourly_max_outflow_usd: Some(1000),
-            daily_max_outflow_usd: None,
-        }
-        .data(),
-    };
+        },
+        Some(1000),
+        None,
+    );
     {
         let ctx = test_f.context.borrow_mut();
         let tx = Transaction::new_signed_with_payer(
@@ -749,14 +742,9 @@ async fn withdraw_dust_tolerance_is_in_native_units(
     btc_mint.mint_to(&user_token_f.key, 10.0).await;
 
     // Exact native amounts, bypassing the helpers' f64 UI conversion.
-    let mut deposit_ix = marginfi_account_f
-        .make_deposit_ix(user_token_f.key, &bank_f, 1.0, None)
+    let deposit_ix = marginfi_account_f
+        .make_deposit_ix_native(user_token_f.key, &bank_f, amount_native, None)
         .await;
-    deposit_ix.data = marginfi::instruction::LendingAccountDeposit {
-        amount: amount_native,
-        deposit_up_to_limit: None,
-    }
-    .data();
     send(&test_f, deposit_ix).await?;
 
     bank_f.set_asset_share_value(share_value).await;
@@ -774,14 +762,9 @@ async fn withdraw_dust_tolerance_is_in_native_units(
         .await;
     let vault_before = vault_f.balance().await;
 
-    let mut withdraw_ix = marginfi_account_f
-        .make_bank_withdraw_ix(user_token_f.key, &bank_f, 1.0, None)
+    let withdraw_ix = marginfi_account_f
+        .make_bank_withdraw_ix_native(user_token_f.key, &bank_f, amount_native, None)
         .await;
-    withdraw_ix.data = marginfi::instruction::LendingAccountWithdraw {
-        amount: amount_native,
-        withdraw_all: None,
-    }
-    .data();
     let res = send(&test_f, withdraw_ix).await;
 
     if !accepted {
