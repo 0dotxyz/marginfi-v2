@@ -22,6 +22,16 @@ use prelude::*;
 
 pub use id_crate::ID;
 
+// The type crate keeps its own copy of each network's program ID for clients built without Anchor.
+const _: () = {
+    let (program, sdk) = (ID.to_bytes(), marginfi_type_crate::ID.to_bytes());
+    let mut i = 0;
+    while i < program.len() {
+        assert!(program[i] == sdk[i]);
+        i += 1;
+    }
+};
+
 #[program]
 pub mod marginfi {
     use super::*;

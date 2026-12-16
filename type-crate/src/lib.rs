@@ -42,7 +42,7 @@ const _: () = assert!(
      `staging`, `stagingalt`, or `localnet`)."
 );
 
-// Keep these IDs synchronized with id-crate; the SDK has no dependency on the program crate.
+// These copy id-crate, which depends on Anchor. The program crate checks them at compile time.
 #[cfg(any(feature = "anchor", feature = "ix_builders", feature = "pdas"))]
 #[cfg(feature = "mainnet-beta")]
 solana_pubkey::declare_id!("MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA");
