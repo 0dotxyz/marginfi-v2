@@ -1754,8 +1754,14 @@ impl MarginfiAccountFixture {
         refresh_reserve: Option<bool>,
     ) -> Instruction {
         let authority = self.ctx.borrow().payer.pubkey();
-        self.kamino_deposit_ix(funding_account, bank, amount, refresh_reserve, authority)
-            .await
+        self.make_kamino_deposit_ix_internal(
+            funding_account,
+            bank,
+            amount,
+            refresh_reserve,
+            authority,
+        )
+        .await
     }
 
     pub async fn make_kamino_deposit_ix_with_authority(
@@ -1765,11 +1771,11 @@ impl MarginfiAccountFixture {
         amount: u64,
         authority: Pubkey,
     ) -> Instruction {
-        self.kamino_deposit_ix(funding_account, bank, amount, Some(false), authority)
+        self.make_kamino_deposit_ix_internal(funding_account, bank, amount, Some(false), authority)
             .await
     }
 
-    async fn kamino_deposit_ix(
+    async fn make_kamino_deposit_ix_internal(
         &self,
         funding_account: Pubkey,
         bank: &BankFixture,
@@ -1840,7 +1846,7 @@ impl MarginfiAccountFixture {
         flags: Option<u8>,
     ) -> Instruction {
         let authority = self.ctx.borrow().payer.pubkey();
-        self.kamino_withdraw_ix(destination_account, bank, amount, flags, authority)
+        self.make_kamino_withdraw_ix_internal(destination_account, bank, amount, flags, authority)
             .await
     }
 
@@ -1857,11 +1863,11 @@ impl MarginfiAccountFixture {
         } else {
             None
         };
-        self.kamino_withdraw_ix(destination_account, bank, amount, flags, authority)
+        self.make_kamino_withdraw_ix_internal(destination_account, bank, amount, flags, authority)
             .await
     }
 
-    async fn kamino_withdraw_ix(
+    async fn make_kamino_withdraw_ix_internal(
         &self,
         destination_account: Pubkey,
         bank: &BankFixture,

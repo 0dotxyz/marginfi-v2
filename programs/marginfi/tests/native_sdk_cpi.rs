@@ -1,49 +1,19 @@
 //! Exercises `programs/native-cpi-example`, an SBF program built with no anchor in its dependency
 //! graph, CPI-ing into marginfi through `marginfi_type_crate::ix_builders`.
 
-use anchor_lang::solana_program::system_program;
-use fixtures::{prelude::*, test::NATIVE_CPI_EXAMPLE_ID};
+use fixtures::{
+    native_cpi_example::{authority_pda, example_ix, require_example_program},
+    prelude::*,
+};
 use marginfi_type_crate::types::MarginfiAccount;
 use solana_program_test::{tokio, BanksClientError};
 use solana_sdk::{
-    instruction::{AccountMeta, Instruction, InstructionError},
-    pubkey::Pubkey,
+    instruction::{AccountMeta, InstructionError},
     signature::Keypair,
     signer::Signer,
     transaction::Transaction,
     transaction::TransactionError,
 };
-
-/// The `.so` comes from `scripts/build-workspace.sh`; `ProgramAccountNotFound` names neither.
-fn require_example_program() {
-    let path = std::path::PathBuf::from(std::env::var("SBF_OUT_DIR").unwrap_or_default())
-        .join("native_cpi_example.so");
-    assert!(
-        path.exists(),
-        "{} is missing; run scripts/build-workspace.sh first",
-        path.display()
-    );
-}
-
-fn authority_pda() -> Pubkey {
-    Pubkey::find_program_address(&[b"authority"], &NATIVE_CPI_EXAMPLE_ID).0
-}
-
-/// Accounts mirror the example program's documented order.
-fn example_ix(group: Pubkey, marginfi_account: Pubkey, fee_payer: Pubkey) -> Instruction {
-    Instruction {
-        program_id: NATIVE_CPI_EXAMPLE_ID,
-        accounts: vec![
-            AccountMeta::new_readonly(group, false),
-            AccountMeta::new(marginfi_account, true),
-            AccountMeta::new_readonly(authority_pda(), false),
-            AccountMeta::new(fee_payer, true),
-            AccountMeta::new_readonly(system_program::ID, false),
-            AccountMeta::new_readonly(marginfi::ID, false),
-        ],
-        data: vec![],
-    }
-}
 
 #[tokio::test]
 async fn native_program_creates_a_marginfi_account_via_cpi() -> anyhow::Result<()> {
