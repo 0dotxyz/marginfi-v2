@@ -18,6 +18,34 @@ fn all_builders_match_anchor() {
     {
         let expected = Instruction {
             program_id: marginfi::ID,
+            accounts: marginfi::accounts::AdminCloseBankruptAccount {
+                group: key(100),
+                marginfi_account: key(101),
+                risk_admin: key(102),
+                global_fee_wallet: key(103),
+                rebalance_fee_pool: key(104),
+                system_program: key(105),
+                instruction_sysvar: key(106),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::AdminCloseBankruptAccount {}.data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::admin::admin_close_bankrupt_account(
+            &marginfi_type_crate::ix_builders::admin::AdminCloseBankruptAccount {
+                group: key(100),
+                marginfi_account: key(101),
+                risk_admin: key(102),
+                global_fee_wallet: key(103),
+                rebalance_fee_pool: key(104),
+                system_program: key(105),
+                instruction_sysvar: key(106),
+            },
+        );
+        assert_eq!(expected, actual, "admin_close_bankrupt_account");
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
             accounts: marginfi::accounts::AdminCloseAccount {
                 group: key(100),
                 marginfi_account: key(101),
@@ -5043,6 +5071,7 @@ fn all_idl_instructions_have_builders() {
     assert_eq!(names, builders);
     let tested: std::collections::BTreeSet<_> = [
         "admin_close_account",
+        "admin_close_bankrupt_account",
         "close_bank",
         "close_bank_juplend",
         "close_bank_kamino",

@@ -68,7 +68,8 @@ impl ToAccountMetas for CloseBank {
 /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
 /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
 /// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
-/// leaving the Drift user and its nominal init deposit on Drift.
+/// leaving the Drift user and its entire position on Drift, including any backing for
+/// destroyed shares.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

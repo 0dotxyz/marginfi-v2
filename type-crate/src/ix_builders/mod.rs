@@ -27,6 +27,7 @@ pub trait ToAccountMetas {
 /// Names of all generated instruction builders.
 pub const BUILDERS: &[&str] = &[
     "admin_close_account",
+    "admin_close_bankrupt_account",
     "close_bank",
     "close_bank_juplend",
     "close_bank_kamino",

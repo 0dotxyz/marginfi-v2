@@ -40,6 +40,11 @@ NEW_SETUP_NOTE = (
 )
 REBALANCE_BLOCKS = "the same bank blocks as `marginfi_account_start_rebalance`, in the same order"
 REMAINING_NOTES = {
+    "admin_close_bankrupt_account": (
+        "Remaining accounts: one writable bank per active balance, in balance order; then for "
+        "each isolated deposit to seize, in balance order, the writable liquidity vault, vault "
+        "authority, writable global fee wallet ATA, token program, and mint for Token-2022."
+    ),
     "lending_account_borrow": (
         "Remaining accounts: the bank mint for Token-2022, then each active bank and its oracle "
         "accounts. Group rate limits can require the borrowed bank oracle group."

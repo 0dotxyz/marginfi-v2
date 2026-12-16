@@ -10,6 +10,68 @@ use borsh::BorshSerialize;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
+/// Fixed accounts for [`admin_close_bankrupt_account`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminCloseBankruptAccount {
+    pub group: Pubkey,
+    pub marginfi_account: Pubkey,
+    pub risk_admin: Pubkey,
+    pub global_fee_wallet: Pubkey,
+    pub rebalance_fee_pool: Pubkey,
+    pub system_program: Pubkey,
+    pub instruction_sysvar: Pubkey,
+}
+impl AdminCloseBankruptAccount {
+    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::native::ADMIN_CLOSE_BANKRUPT_ACCOUNT;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new_readonly(self.group, false),
+            AccountMeta::new(self.marginfi_account, false),
+            AccountMeta::new_readonly(self.risk_admin, true),
+            AccountMeta::new(self.global_fee_wallet, false),
+            AccountMeta::new(self.rebalance_fee_pool, false),
+            AccountMeta::new_readonly(self.system_program, false),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+        ]
+    }
+}
+impl ToAccountMetas for AdminCloseBankruptAccount {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
+/// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+/// pool and seized deposits go to the global fee wallet.
+/// Remaining accounts: one writable bank per active balance, in balance order, then the
+/// seizure accounts of each isolated deposit (see the handler).
+///
+/// Remaining accounts: one writable bank per active balance, in balance order; then for each
+/// isolated deposit to seize, in balance order, the writable liquidity vault, vault authority,
+/// writable global fee wallet ATA, token program, and mint for Token-2022.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn admin_close_bankrupt_account(accounts: &AdminCloseBankruptAccount) -> Instruction {
+    admin_close_bankrupt_account_with_program_id(crate::ID, accounts)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn admin_close_bankrupt_account_with_program_id(
+    program_id: Pubkey,
+    accounts: &AdminCloseBankruptAccount,
+) -> Instruction {
+    let data = AdminCloseBankruptAccount::DISCRIMINATOR.to_vec();
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`config_group_fee`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigGroupFee {

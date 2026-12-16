@@ -295,6 +295,7 @@ pub mod ix_discriminators {
         pub const END_REBALANCE: [u8; 8] = [47, 225, 163, 216, 213, 214, 225, 155];
         pub const LENDING_ACCOUNT_DEPOSIT: [u8; 8] = [171, 94, 235, 103, 82, 64, 212, 140];
         pub const ADMIN_CLOSE_ACCOUNT: [u8; 8] = [131, 60, 75, 215, 109, 34, 157, 26];
+        pub const ADMIN_CLOSE_BANKRUPT_ACCOUNT: [u8; 8] = [232, 166, 73, 122, 237, 85, 170, 9];
         pub const CLOSE_BANK: [u8; 8] = [5, 98, 148, 223, 249, 112, 102, 111];
         pub const CONFIG_GROUP_FEE: [u8; 8] = [231, 205, 66, 242, 220, 87, 145, 38];
         pub const CONFIGURE_BANK_RATE_LIMITS: [u8; 8] = [175, 84, 85, 221, 206, 220, 110, 174];

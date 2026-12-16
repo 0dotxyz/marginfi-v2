@@ -48,12 +48,13 @@ use crate::{
     },
     math_error,
     prelude::*,
+    state::marginfi_account::run_cb_price_gate_skip_zero_weight,
     state::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_maint_health,
-            commit_health_cache, get_remaining_accounts_per_bank, run_cb_price_gate,
-            LendingAccountImpl, MarginfiAccountImpl,
+            commit_health_cache, get_remaining_accounts_per_bank, LendingAccountImpl,
+            MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -84,8 +85,8 @@ use marginfi_type_crate::{
     types::{
         BalanceSide, Bank, HealthCache, MarginfiAccount, MarginfiGroup, OraclePriceType,
         RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank, WrappedI80F48,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
-        ORDER_BLOCKING_FLAGS,
+        ACCOUNT_DISABLED, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS,
+        MAX_REBALANCE_MOVES, ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -289,7 +290,8 @@ pub struct PlaceRebalanceOrder<'info> {
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
 /// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
-/// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
+/// account was closed or disabled, or it holds no position in any allowed venue. Rent goes to
+/// `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
@@ -302,7 +304,8 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
             Some(mut marginfi_account) => {
                 check_order_close_state(&marginfi_account)?;
                 // The authority may close their own order anytime (unless the account is frozen);
-                // anyone else may close it only once it holds no position in any allowed venue.
+                // anyone else may close it only once the account is disabled or holds no position
+                // in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
                 if let Some(signer) = signer {
                     check!(
@@ -317,7 +320,9 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
                     .iter()
                     .any(|b| b.is_active() && allowed.contains(&b.bank_pk));
                 check!(
-                    by_authority || !has_allowed_position,
+                    by_authority
+                        || !has_allowed_position
+                        || marginfi_account.get_flag(ACCOUNT_DISABLED),
                     MarginfiError::LiquidatorOrderCloseNotAllowed
                 );
                 marginfi_account.decrement_active_orders()?;
@@ -455,7 +460,7 @@ pub struct UpdateRebalanceOrder<'info> {
 
 /// Transfer `amount` lamports out of a marginfi account's fee-pool PDA, which signs via its seeds.
 /// No-op for a zero amount.
-fn pay_from_fee_pool<'info>(
+pub(crate) fn pay_from_fee_pool<'info>(
     fee_pool: &SystemAccount<'info>,
     to: &AccountInfo<'info>,
     system_program: &Program<'info, System>,
@@ -1164,9 +1169,10 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         // Per-withdraw health checks are skipped while ACCOUNT_IN_REBALANCE is set, so recompute
         // health once here over the post-move balance set. The bar is MAINTENANCE, so a move may
         // reduce initial-weighted collateral as long as the account stays non-liquidatable.
+        let group = ctx.accounts.group.load()?;
         check_rebalance_health_and_refresh_premium(
             &mut account,
-            &*ctx.accounts.group.load()?,
+            &group,
             health_obs,
             &mut health_cache,
             clock.unix_timestamp as u64,
@@ -1177,7 +1183,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         // breach threshold. A liability-free rebalance is price-independent (conservation is token
         // principal), so it skips the gate, matching the withdraw leg.
         if account.lending_account.has_liabilities() {
-            run_cb_price_gate(&account, health_obs)?;
+            run_cb_price_gate_skip_zero_weight(&account, &group, health_obs)?;
         }
 
         record.verify_others_unchanged(&account)?;

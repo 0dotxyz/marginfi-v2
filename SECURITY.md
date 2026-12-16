@@ -53,14 +53,14 @@ severely delayed. A valid finding in this tier promotes the account to Known Con
 
 Accounts which spam duplicate/invalid issues (see 2) are subject to be banned from the program.
 Accounts which break the rules (e.g. submit non-text attachments) are also subject to be banned from
-the program. Deposits are not returned upon ban. 
+the program. Deposits are not returned upon ban.
 
 You may transfer your role to a new email at any time unless banned. Send an email with the subject
 TRANSFER: [email_destination] from the email that currently holds your role. The old email loses the
 role.
 
 (1) Simultaneous means a single finding that is pending without a response from our team. Once any
-bounty is accepted/rejected/etc you may submit another finding. 
+bounty is accepted/rejected/etc you may submit another finding.
 
 (2) Spam includes e.g. submitting five or more invalid/duplicate bounties in a short timespan,
 sending submissions in non-English, sending reports with escalated severity (High/Critical) that are
@@ -482,14 +482,28 @@ The cranking party can, if they are greedy, "dodge" the socialization of the ban
 In practice, we do not recommend setting this flag on any production bank unless the goal is
 explicitly to perform no first-party risk management whatsoever.
 
-### Bankruptcy Orphans Worthless Balances
+### Bankrupt Accounts Are Closed by the Risk Admin
 
-Balances with no value (e.g. zero weight, Isolated positions) can be orphaned (becoming permanently
-inaccessible) if bankruptcy is performed on an account. This is by design: assets that have no
-collateral value should not block writing off bad debt, which is a high-priority task (when
-necessary, which is rare). In a future update, we expect to add a "forced withdraw" instruction to
-deal with e.g. forcing users to reclaim a zero-weight position. Users impacted by this edge case
-before the implementation of that ix would be reimbursed for orphaned positions OTC.
+Bankruptcy values Isolated deposits at zero, so they never block writing off bad debt. It leaves the
+account disabled with whatever balances remain. A disabled account stays bankruptable even if its
+remaining debt is below its leftover (sub-$0.10) collateral, since it can never repay. Anyone may
+close its orders and rebalance orders (which can never execute) and collect their rent, as with
+other stale orders. After 60 days of inactivity, the risk admin can close the account with
+`admin_close_bankrupt_account`:
+
+* Isolated deposits of at least one native unit are seized to the global fee wallet. Their owners
+  couldn't withdraw them from the disabled account anyway, and can be reimbursed OTC.
+* Other leftover deposits (worth under $0.10 in total at bankruptcy) are destroyed: their tokens
+  stay in the vault, tracked in `destroyed_asset_shares`. These shares keep earning interest and
+  counting toward deposit limits, and `lending_pool_close_bank` ignores them, so a bank can close
+  with their tokens still in the vault.
+* Leftover debt of any size is socialized among the bank's depositors without drawing on
+  insurance, which may kill the bank. The risk admin is expected to settle debt worth $0.10 or
+  more with `lending_pool_handle_bankruptcy` first, so insurance covers it.
+
+This is by design: the close only cleans up what bankruptcy leaves behind, so the account's rent
+can be reclaimed. Choosing what to settle before the close is the risk admin's responsibility, and
+issues arising from that choice are admin error outside the scope of the bounty program.
 
 ### Dodging Liquidation Possible by Spamming New Accounts With Transfers
 

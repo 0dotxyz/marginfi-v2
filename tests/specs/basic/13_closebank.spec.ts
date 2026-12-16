@@ -52,6 +52,7 @@ import {
 import { closeBank } from "../../utils/group-instructions";
 import { USER_ACCOUNT } from "../../utils/mocks";
 import { dumpAccBalances } from "../../utils/tools";
+import { setBankAssetShares } from "../../utils/bank-share-fixtures";
 
 let program: Program<Marginfi>;
 let provider: BankrunProvider;
@@ -360,6 +361,30 @@ describe("Close bank", () => {
     );
     // Minus the tx fee.
     assert.isAtLeast(lamportsAfter - lamportsBefore, rent - 10_000);
+  });
+
+  it("preserves owned shares and sweeps backing for destroyed shares before closing", async () => {
+    const bank = await addTokenABank(new BN(987617));
+    const vaults = [deriveLiquidityVault, deriveInsuranceVault, deriveFeeVault].map(
+      (derive) => derive(program.programId, bank)[0]
+    );
+    for (const [i, vault] of vaults.entries()) await donate(vault, i + 1);
+    await setBankAssetShares(bankrunContext, bank, 10, 9);
+    for (const force of [false, true]) {
+      await expectFailedTxWithError(
+        async () => groupAdmin.mrgnProgram.provider.sendAndConfirm(await closeBankTx(bank, force)),
+        "BankCannotClose",
+        6078
+      );
+    }
+    assert.equal(await getTokenBalance(provider, vaults[0]), 1);
+    await setBankAssetShares(bankrunContext, bank, 10, 10);
+    const before = await getTokenBalance(provider, groupAdmin.tokenAAccount);
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(await closeBankTx(bank));
+    assert.equal(await getTokenBalance(provider, groupAdmin.tokenAAccount) - before, 6);
+    for (const account of [bank, ...vaults]) {
+      assert.isNull(await provider.connection.getAccountInfo(account));
+    }
   });
 
   it("owed program fees or premium block the close until the liquidity vault is empty", async () => {
