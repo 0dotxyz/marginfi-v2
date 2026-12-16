@@ -5,7 +5,8 @@
 
 use marginfi_type_crate::types::{
     BankConfigFast, BankConfigGov, BankOperationalState, EmodeEntry, KaminoConfigCompact, OracleSetup, OrderTrigger, Pubkey,
-    RebalanceMove, RiskTier, SnapshotUpdateInput, StakedSettingsConfig, WrappedI80F48,
+    RebalanceMove, RiskTier, SnapshotUpdateInput, StakedSettingsConfig, StakedSettingsEditConfigFast,
+    WrappedI80F48,
 };
 
 fn wi(seed: u8) -> WrappedI80F48 {
@@ -189,6 +190,7 @@ pub fn encodings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let emode = sample_emode_entry();
     let wrapped = wi(200);
     let fast = BankConfigFast { deposit_limit: Some(0x1234), cb_window_max_down_bps: Some(0xabcd), ..Default::default() };
+    let staked_fast = StakedSettingsEditConfigFast { circuit_breaker_enabled: Some(true), cb_deviation_bps_tiers: Some([0x0102, 0x0304, 0x0506]), cb_window_seconds: Some(0x789a_bcde), ..Default::default() };
     let gov = BankConfigGov { asset_weight_init: Some(wi(3)), oracle_max_age: Some(0x5678), freeze_settings: Some(true), ..Default::default() };
     let rebalance = RebalanceMove { src_index: 3, dst_index: 5, _pad0: [6; 6], amount: wi(23) };
     let snapshot = SnapshotUpdateInput { snapshot_hour: 0x1234, price: 0x5678, native_apy: 0x9abc };
@@ -213,6 +215,12 @@ pub fn encodings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
             .u8(1).u64(0x1234) // deposit limit
             .bytes(&[0; 14]) // remaining optional fields before the last limit
             .u8(1).u16(0xabcd).done()),
+        ("StakedSettingsEditConfigFast", ser(&staked_fast), Expected::new()
+            .u8(1).u8(1) // breaker enabled
+            .u8(1).u16(0x0102).u16(0x0304).u16(0x0506) // deviation tiers
+            .bytes(&[0; 3]) // tier durations, escalation multiplier, and alpha
+            .u8(1).u32(0x789a_bcde) // window seconds
+            .bytes(&[0; 2]).done()), // window limits
         ("BankConfigGov", ser(&gov), Expected::new()
             .u8(1).i80f48(&wi(3)) // initial asset weight
             .bytes(&[0; 7]) // other weights, state, tier, tag, and confidence

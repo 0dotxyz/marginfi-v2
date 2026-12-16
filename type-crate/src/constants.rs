@@ -304,6 +304,7 @@ pub mod ix_discriminators {
         pub const EDIT_FEE_STATE_PREMIUM: [u8; 8] = [159, 148, 85, 109, 94, 212, 93, 233];
         pub const EDIT_GLOBAL_FEE_STATE: [u8; 8] = [52, 62, 35, 129, 93, 69, 165, 202];
         pub const EDIT_STAKED_SETTINGS: [u8; 8] = [11, 108, 215, 87, 240, 9, 66, 241];
+        pub const EDIT_STAKED_SETTINGS_FAST: [u8; 8] = [98, 161, 125, 229, 53, 50, 41, 92];
         pub const ENABLE_STAKED_ORACLE_ONRAMP: [u8; 8] = [114, 248, 244, 6, 74, 212, 222, 230];
         pub const INIT_BANK_METADATA: [u8; 8] = [94, 239, 50, 136, 137, 204, 254, 213];
         pub const INIT_GLOBAL_FEE_STATE: [u8; 8] = [82, 48, 247, 59, 220, 109, 231, 44];
@@ -367,6 +368,8 @@ pub mod ix_discriminators {
         pub const MARGINFI_ACCOUNT_CLOSE_LIQ_RECORD: [u8; 8] =
             [187, 222, 41, 134, 102, 10, 112, 147];
         pub const MARGINFI_ACCOUNT_CLOSE_ORDER: [u8; 8] = [212, 223, 79, 182, 172, 183, 205, 237];
+        pub const MARGINFI_ACCOUNT_CLOSE_ORPHAN_LIQ_RECORD: [u8; 8] =
+            [51, 203, 222, 241, 185, 146, 2, 69];
         pub const MARGINFI_ACCOUNT_CLOSE_REBALANCE_ORDER: [u8; 8] =
             [218, 239, 199, 221, 92, 158, 134, 62];
         pub const MARGINFI_ACCOUNT_INITIALIZE: [u8; 8] = [43, 78, 61, 255, 148, 52, 249, 154];

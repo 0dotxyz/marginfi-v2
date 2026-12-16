@@ -156,6 +156,59 @@ pub fn marginfi_account_close_liq_record_with_program_id(
     }
 }
 
+/// Fixed accounts for [`marginfi_account_close_orphan_liq_record`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarginfiAccountCloseOrphanLiqRecord {
+    /// May be closed, a re-created `MarginfiAccount`, or any other account.
+    pub marginfi_account: Pubkey,
+    pub liquidation_record: Pubkey,
+    pub fee_state: Pubkey,
+    pub global_fee_wallet: Pubkey,
+}
+impl MarginfiAccountCloseOrphanLiqRecord {
+    pub const DISCRIMINATOR: [u8; 8] =
+        ix_discriminators::native::MARGINFI_ACCOUNT_CLOSE_ORPHAN_LIQ_RECORD;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new_readonly(self.marginfi_account, false),
+            AccountMeta::new(self.liquidation_record, false),
+            AccountMeta::new_readonly(self.fee_state, false),
+            AccountMeta::new(self.global_fee_wallet, false),
+        ]
+    }
+}
+impl ToAccountMetas for MarginfiAccountCloseOrphanLiqRecord {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (permissionless) Close a liquidation record whose marginfi account no longer links to it
+/// (closed, or re-created at the same address). Rent goes to the global fee wallet.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_close_orphan_liq_record(
+    accounts: &MarginfiAccountCloseOrphanLiqRecord,
+) -> Instruction {
+    marginfi_account_close_orphan_liq_record_with_program_id(crate::ID, accounts)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_close_orphan_liq_record_with_program_id(
+    program_id: Pubkey,
+    accounts: &MarginfiAccountCloseOrphanLiqRecord,
+) -> Instruction {
+    let data = MarginfiAccountCloseOrphanLiqRecord::DISCRIMINATOR.to_vec();
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`marginfi_account_init_liq_record`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarginfiAccountInitLiqRecord {

@@ -201,3 +201,21 @@ pub struct StakedSettingsEditConfig {
     // SOL oracle, this is unlikely to ever come up. If SOL confidence is poor, we are in dire
     // straights!
 }
+
+/// Optional overrides for the circuit breaker settings that staked collateral banks inherit.
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Default)]
+pub struct StakedSettingsEditConfigFast {
+    pub circuit_breaker_enabled: Option<bool>,
+    pub cb_deviation_bps_tiers: Option<[u16; 3]>,
+    pub cb_tier_durations_seconds: Option<[u16; 3]>,
+    pub cb_escalation_window_mult: Option<u8>,
+    pub cb_ema_alpha_bps: Option<u16>,
+    pub cb_window_seconds: Option<u32>,
+    pub cb_window_max_up_bps: Option<u16>,
+    pub cb_window_max_down_bps: Option<u16>,
+}

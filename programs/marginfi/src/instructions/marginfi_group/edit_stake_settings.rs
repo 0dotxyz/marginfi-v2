@@ -6,7 +6,7 @@ use crate::state::staked_settings::StakedSettingsImpl;
 use crate::set_if_some;
 use crate::MarginfiError;
 use anchor_lang::prelude::*;
-pub use marginfi_type_crate::types::StakedSettingsEditConfig;
+pub use marginfi_type_crate::types::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
 use marginfi_type_crate::{
     constants::CIRCUIT_BREAKER_ENABLED,
     types::{MarginfiGroup, StakedSettings},
@@ -134,16 +134,4 @@ pub struct EditStakedSettingsFast<'info> {
     /// CHECK: instruction sysvar
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
-}
-
-#[derive(AnchorDeserialize, AnchorSerialize, Default)]
-pub struct StakedSettingsEditConfigFast {
-    pub circuit_breaker_enabled: Option<bool>,
-    pub cb_deviation_bps_tiers: Option<[u16; 3]>,
-    pub cb_tier_durations_seconds: Option<[u16; 3]>,
-    pub cb_escalation_window_mult: Option<u8>,
-    pub cb_ema_alpha_bps: Option<u16>,
-    pub cb_window_seconds: Option<u32>,
-    pub cb_window_max_up_bps: Option<u16>,
-    pub cb_window_max_down_bps: Option<u16>,
 }

@@ -3,7 +3,9 @@
 
 use super::ToAccountMetas;
 use crate::constants::ix_discriminators;
-use crate::types::{StakedSettingsConfig, StakedSettingsEditConfig, WrappedI80F48};
+use crate::types::{
+    StakedSettingsConfig, StakedSettingsEditConfig, StakedSettingsEditConfigFast, WrappedI80F48,
+};
 use borsh::BorshSerialize;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -498,7 +500,8 @@ impl ToAccountMetas for EditStakedSettings {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (slow governance_admin only) Edit the staked collateral settings for the group.
+/// (slow governance_admin only) Edit the staked collateral settings for the group, other than
+/// the circuit breaker (see `edit_staked_settings_fast`).
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -517,6 +520,61 @@ pub fn edit_staked_settings_with_program_id(
     settings: StakedSettingsEditConfig,
 ) -> Instruction {
     let mut data = EditStakedSettings::DISCRIMINATOR.to_vec();
+    settings
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
+/// Fixed accounts for [`edit_staked_settings_fast`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditStakedSettingsFast {
+    pub marginfi_group: Pubkey,
+    pub admin: Pubkey,
+    pub staked_settings: Pubkey,
+    pub instruction_sysvar: Pubkey,
+}
+impl EditStakedSettingsFast {
+    pub const DISCRIMINATOR: [u8; 8] = ix_discriminators::native::EDIT_STAKED_SETTINGS_FAST;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new_readonly(self.marginfi_group, false),
+            AccountMeta::new_readonly(self.admin, true),
+            AccountMeta::new(self.staked_settings, false),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+        ]
+    }
+}
+impl ToAccountMetas for EditStakedSettingsFast {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (admin only) Edit the circuit breaker settings that staked collateral banks inherit.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_staked_settings_fast(
+    accounts: &EditStakedSettingsFast,
+    settings: StakedSettingsEditConfigFast,
+) -> Instruction {
+    edit_staked_settings_fast_with_program_id(crate::ID, accounts, settings)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_staked_settings_fast_with_program_id(
+    program_id: Pubkey,
+    accounts: &EditStakedSettingsFast,
+    settings: StakedSettingsEditConfigFast,
+) -> Instruction {
+    let mut data = EditStakedSettingsFast::DISCRIMINATOR.to_vec();
     settings
         .serialize(&mut data)
         .expect("serializing into Vec cannot fail");

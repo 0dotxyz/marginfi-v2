@@ -699,6 +699,35 @@ fn all_builders_match_anchor() {
     {
         let expected = Instruction {
             program_id: marginfi::ID,
+            accounts: marginfi::accounts::EditStakedSettingsFast {
+                marginfi_group: key(100),
+                admin: key(101),
+                staked_settings: key(102),
+                instruction_sysvar: key(103),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::EditStakedSettingsFast {
+                settings: StakedSettingsEditConfigFast::default(),
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::admin::edit_staked_settings_fast(
+            &marginfi_type_crate::ix_builders::admin::EditStakedSettingsFast {
+                marginfi_group: key(100),
+                admin: key(101),
+                staked_settings: key(102),
+                instruction_sysvar: key(103),
+            },
+            StakedSettingsEditConfigFast::default(),
+        );
+        assert_eq!(
+            expected, actual,
+            "edit_staked_settings_fast optional_none=False"
+        );
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
             accounts: marginfi::accounts::EnableStakedOracleOnramp {
                 group: key(100),
                 governance_admin: key(101),
@@ -3241,6 +3270,32 @@ fn all_builders_match_anchor() {
     {
         let expected = Instruction {
             program_id: marginfi::ID,
+            accounts: marginfi::accounts::CloseOrphanLiquidationRecord {
+                marginfi_account: key(100),
+                liquidation_record: key(101),
+                fee_state: key(102),
+                global_fee_wallet: key(103),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::MarginfiAccountCloseOrphanLiqRecord {}.data(),
+        };
+        let actual =
+            marginfi_type_crate::ix_builders::account::marginfi_account_close_orphan_liq_record(
+                &marginfi_type_crate::ix_builders::account::MarginfiAccountCloseOrphanLiqRecord {
+                    marginfi_account: key(100),
+                    liquidation_record: key(101),
+                    fee_state: key(102),
+                    global_fee_wallet: key(103),
+                },
+            );
+        assert_eq!(
+            expected, actual,
+            "marginfi_account_close_orphan_liq_record optional_none=False"
+        );
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
             accounts: marginfi::accounts::CloseRebalanceOrder {
                 marginfi_account: key(100),
                 authority: Some(key(101)),
@@ -4764,6 +4819,7 @@ fn all_idl_instructions_have_builders() {
         "edit_fee_state_premium",
         "edit_global_fee_state",
         "edit_staked_settings",
+        "edit_staked_settings_fast",
         "enable_staked_oracle_onramp",
         "end_deleverage",
         "end_liquidation",
@@ -4827,6 +4883,7 @@ fn all_idl_instructions_have_builders() {
         "marginfi_account_close",
         "marginfi_account_close_liq_record",
         "marginfi_account_close_order",
+        "marginfi_account_close_orphan_liq_record",
         "marginfi_account_close_rebalance_order",
         "marginfi_account_end_execute_order",
         "marginfi_account_end_rebalance",
