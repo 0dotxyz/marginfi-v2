@@ -1,12 +1,10 @@
-// Shared by the anchor and anchor-free encoding tests. Instruction-argument types carry two
-// derives: `AnchorSerialize` (anchor's `anchor_derive_serde`) under `anchor`, and
-// `borsh::BorshSerialize` under `ix_builders` alone. Those are different proc macros, so the
-// encodings are compared here against one committed table rather than against each other.
+// Shared by the anchor and anchor-free encoding tests, which run two different derive macros.
+// Each test compares its derive's output with the hand-encoded bytes in `encodings`.
 
 use marginfi_type_crate::types::{
-    BankConfigFast, BankConfigGov, BankOperationalState, EmodeEntry, KaminoConfigCompact, OracleSetup, OrderTrigger, Pubkey,
-    RebalanceMove, RiskTier, SnapshotUpdateInput, StakedSettingsConfig, StakedSettingsEditConfigFast,
-    WrappedI80F48,
+    BankConfigFast, BankConfigGov, BankOperationalState, EmodeEntry, KaminoConfigCompact,
+    OracleSetup, OrderTrigger, Pubkey, RebalanceMove, RiskTier, SnapshotUpdateInput,
+    StakedSettingsConfig, StakedSettingsEditConfigFast, WrappedI80F48,
 };
 
 fn wi(seed: u8) -> WrappedI80F48 {
@@ -189,11 +187,34 @@ pub fn encodings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let trigger = sample_order_trigger();
     let emode = sample_emode_entry();
     let wrapped = wi(200);
-    let fast = BankConfigFast { deposit_limit: Some(0x1234), cb_window_max_down_bps: Some(0xabcd), ..Default::default() };
-    let staked_fast = StakedSettingsEditConfigFast { circuit_breaker_enabled: Some(true), cb_deviation_bps_tiers: Some([0x0102, 0x0304, 0x0506]), cb_window_seconds: Some(0x789a_bcde), ..Default::default() };
-    let gov = BankConfigGov { asset_weight_init: Some(wi(3)), oracle_max_age: Some(0x5678), freeze_settings: Some(true), ..Default::default() };
-    let rebalance = RebalanceMove { src_index: 3, dst_index: 5, _pad0: [6; 6], amount: wi(23) };
-    let snapshot = SnapshotUpdateInput { snapshot_hour: 0x1234, price: 0x5678, native_apy: 0x9abc };
+    let fast = BankConfigFast {
+        deposit_limit: Some(0x1234),
+        cb_window_max_down_bps: Some(0xabcd),
+        ..Default::default()
+    };
+    let staked_fast = StakedSettingsEditConfigFast {
+        circuit_breaker_enabled: Some(true),
+        cb_deviation_bps_tiers: Some([0x0102, 0x0304, 0x0506]),
+        cb_window_seconds: Some(0x789a_bcde),
+        ..Default::default()
+    };
+    let gov = BankConfigGov {
+        asset_weight_init: Some(wi(3)),
+        oracle_max_age: Some(0x5678),
+        freeze_settings: Some(true),
+        ..Default::default()
+    };
+    let rebalance = RebalanceMove {
+        src_index: 3,
+        dst_index: 5,
+        _pad0: [6; 6],
+        amount: wi(23),
+    };
+    let snapshot = SnapshotUpdateInput {
+        snapshot_hour: 0x1234,
+        price: 0x5678,
+        native_apy: 0x9abc,
+    };
     vec![
         (
             "KaminoConfigCompact",
@@ -211,24 +232,62 @@ pub fn encodings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
             expected_order_trigger(&trigger),
         ),
         ("EmodeEntry", ser(&emode), expected_emode_entry(&emode)),
-        ("BankConfigFast", ser(&fast), Expected::new()
-            .u8(1).u64(0x1234) // deposit limit
-            .bytes(&[0; 14]) // remaining optional fields before the last limit
-            .u8(1).u16(0xabcd).done()),
-        ("StakedSettingsEditConfigFast", ser(&staked_fast), Expected::new()
-            .u8(1).u8(1) // breaker enabled
-            .u8(1).u16(0x0102).u16(0x0304).u16(0x0506) // deviation tiers
-            .bytes(&[0; 3]) // tier durations, escalation multiplier, and alpha
-            .u8(1).u32(0x789a_bcde) // window seconds
-            .bytes(&[0; 2]).done()), // window limits
-        ("BankConfigGov", ser(&gov), Expected::new()
-            .u8(1).i80f48(&wi(3)) // initial asset weight
-            .bytes(&[0; 7]) // other weights, state, tier, tag, and confidence
-            .u8(1).u16(0x5678) // max age
-            .u8(0).u8(1).u8(1).done()), // tokenless repayments, freeze flag
-
-        ("RebalanceMove", ser(&rebalance), Expected::new().u8(3).u8(5).bytes(&[6; 6]).i80f48(&rebalance.amount).done()),
-        ("SnapshotUpdateInput", ser(&snapshot), Expected::new().u64(0x1234).u64(0x5678).u64(0x9abc).done()),
+        (
+            "BankConfigFast",
+            ser(&fast),
+            Expected::new()
+                .u8(1)
+                .u64(0x1234) // deposit limit
+                .bytes(&[0; 14]) // remaining optional fields before the last limit
+                .u8(1)
+                .u16(0xabcd)
+                .done(),
+        ),
+        (
+            "StakedSettingsEditConfigFast",
+            ser(&staked_fast),
+            Expected::new()
+                .u8(1)
+                .u8(1) // breaker enabled
+                .u8(1)
+                .u16(0x0102)
+                .u16(0x0304)
+                .u16(0x0506) // deviation tiers
+                .bytes(&[0; 3]) // tier durations, escalation multiplier, and alpha
+                .u8(1)
+                .u32(0x789a_bcde) // window seconds
+                .bytes(&[0; 2]) // window limits
+                .done(),
+        ),
+        (
+            "BankConfigGov",
+            ser(&gov),
+            Expected::new()
+                .u8(1)
+                .i80f48(&wi(3)) // initial asset weight
+                .bytes(&[0; 7]) // other weights, state, tier, tag, and confidence
+                .u8(1)
+                .u16(0x5678) // max age
+                .u8(0) // tokenless repayments
+                .u8(1)
+                .u8(1) // freeze flag
+                .done(),
+        ),
+        (
+            "RebalanceMove",
+            ser(&rebalance),
+            Expected::new()
+                .u8(3)
+                .u8(5)
+                .bytes(&[6; 6])
+                .i80f48(&rebalance.amount)
+                .done(),
+        ),
+        (
+            "SnapshotUpdateInput",
+            ser(&snapshot),
+            Expected::new().u64(0x1234).u64(0x5678).u64(0x9abc).done(),
+        ),
         (
             "WrappedI80F48",
             ser(&wrapped),

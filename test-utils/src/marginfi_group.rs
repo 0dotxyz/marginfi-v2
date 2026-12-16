@@ -89,9 +89,8 @@ impl MarginfiGroupFixture {
                     admin,
                     instruction_sysvar: solana_sdk::sysvar::instructions::ID,
                 },
-                // Payer is all admins in most test cases for simplicity, generally this is not
-                // true in production - the MS is the main admin and others are lower-impact
-                // wallets with a smaller threshold.
+                // The payer holds every admin role here. In production the multisig is the main
+                // admin and the other roles are lower-impact wallets with a smaller threshold.
                 Some(admin),
                 Some(admin),
                 Some(admin),

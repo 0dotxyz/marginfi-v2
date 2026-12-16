@@ -324,6 +324,19 @@ impl MintSnapshotRecords {
 #[cfg(feature = "anchor")]
 pub type MintSnapshotsArchive<'a, 'info> = super::Archive<'a, 'info, 300, MintSnapshotRecords>;
 
+/// One monitor snapshot update, paired positionally with a mint remaining account.
+#[cfg_attr(feature = "anchor", derive(AnchorSerialize, AnchorDeserialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotUpdateInput {
+    pub snapshot_hour: u64,
+    pub price: u64,
+    pub native_apy: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,17 +462,4 @@ mod tests {
         let loaded = MintSnapshotRecords::from_archive_account::<300>(&account, rec.mint).unwrap();
         assert_eq!(loaded, rec);
     }
-}
-
-/// One monitor snapshot update, paired positionally with a mint remaining account.
-#[cfg_attr(feature = "anchor", derive(AnchorSerialize, AnchorDeserialize))]
-#[cfg_attr(
-    all(not(feature = "anchor"), feature = "ix_builders"),
-    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
-)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SnapshotUpdateInput {
-    pub snapshot_hour: u64,
-    pub price: u64,
-    pub native_apy: u64,
 }

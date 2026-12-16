@@ -1,6 +1,5 @@
-//! The anchor half of the encoding check. This target builds the type crate with `anchor`, so
-//! `AnchorSerialize` is the derive under test; `type-crate/tests/borsh_arg_encoding.rs` asserts
-//! the same shapes with the `borsh::BorshSerialize` derive.
+//! Checks the `AnchorSerialize` derive, which this target gets from the type crate's `anchor`
+//! feature. `type-crate/tests/borsh_arg_encoding.rs` checks the `borsh::BorshSerialize` derive.
 
 include!("../../../type-crate/tests/fixtures/arg_encodings.rs");
 

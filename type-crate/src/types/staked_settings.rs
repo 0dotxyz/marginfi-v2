@@ -169,9 +169,8 @@ pub struct StakedSettingsConfig {
     pub total_asset_value_init_limit: u64,
 
     pub oracle_max_age: u16,
-    /// WARN: You almost certainly want "Collateral", using Isolated risk tier makes the asset
-    /// worthless as collateral, and is generally useful only when creating a staked collateral pool
-    /// for rewards purposes only.
+    /// WARN: You almost certainly want "Collateral". Isolated makes the asset worthless as
+    /// collateral, which suits a staked collateral pool created for rewards only.
     pub risk_tier: RiskTier,
 }
 
@@ -192,14 +191,11 @@ pub struct StakedSettingsEditConfig {
     pub total_asset_value_init_limit: Option<u64>,
 
     pub oracle_max_age: Option<u16>,
-    /// WARN: You almost certainly want "Collateral", using Isolated risk tier makes the asset
-    /// worthless as collateral, making all outstanding accounts eligible to be liquidated, and is
-    /// generally useful only when creating a staked collateral pool for rewards purposes only.
+    /// WARN: You almost certainly want "Collateral". Isolated makes the asset worthless as
+    /// collateral, making all outstanding accounts eligible to be liquidated.
     pub risk_tier: Option<RiskTier>,
-    // Note: we may want to make `oracleMaxConfidence` editable at some point, so it doesn't use the
-    // default max. Since staked collateral banks only trade SOL, which only uses the ever-popular
-    // SOL oracle, this is unlikely to ever come up. If SOL confidence is poor, we are in dire
-    // straights!
+    // `oracle_max_confidence` is not editable: staked banks price off the SOL oracle and use the
+    // default maximum.
 }
 
 /// Optional overrides for the circuit breaker settings that staked collateral banks inherit.

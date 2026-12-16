@@ -351,7 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observation_keys_cover_new_oracle_setups_in_program_order() {
+    fn observation_keys_follow_program_order() {
         use bytemuck::Zeroable;
         let mut bank = Bank::zeroed();
         bank.config.oracle_keys = [1, 2, 3, 4, 5].map(|n| Pubkey::new_from_array([n; 32]));

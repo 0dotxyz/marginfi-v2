@@ -6,11 +6,8 @@ use solana_cpi::invoke_signed;
 use solana_instruction::AccountMeta;
 use solana_program_error::ProgramError;
 
-/// Invokes `lending_account_deposit` with fixed accounts and an optional Token-2022 mint.
-///
-/// `fixed_account_infos` must match [`LendingAccountDeposit`] field order. If the mint has a
-/// transfer hook, append its resolved metas to the instruction and its matching `AccountInfo`
-/// values to `account_infos` after the mint and before the marginfi program account.
+/// Invokes `lending_account_deposit`. `fixed_account_infos` follow [`LendingAccountDeposit`]
+/// field order; a Token-2022 mint and then its transfer-hook accounts come after them.
 pub fn cpi_deposit<'a>(
     accounts: &LendingAccountDeposit,
     amount: u64,

@@ -12,9 +12,7 @@ pub mod ix_builders;
 #[cfg(feature = "pdas")]
 pub mod pdas;
 
-/// Builders address every instruction to [`ID`], which the SDK resolves from the network
-/// feature. Picking one is mandatory here so a client cannot ship instructions aimed at the
-/// wrong cluster's program.
+// Builders address every instruction to `ID`, which the network feature selects.
 #[cfg(all(
     feature = "ix_builders",
     not(any(

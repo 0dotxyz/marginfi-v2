@@ -1,6 +1,5 @@
-//! Runs with `ix_builders` and without `anchor`, so `borsh::BorshSerialize` is the derive under
-//! test. `programs/marginfi/tests/misc/anchor_arg_encoding.rs` asserts the same shapes with the
-//! `AnchorSerialize` derive, which is a different proc macro.
+//! Checks the `borsh::BorshSerialize` derive, which `ix_builders` uses without `anchor`.
+//! `programs/marginfi/tests/sdk_arg_encoding.rs` checks the `AnchorSerialize` derive.
 
 include!("fixtures/arg_encodings.rs");
 

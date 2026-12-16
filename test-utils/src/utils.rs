@@ -47,7 +47,7 @@ pub async fn load_and_deserialize<T: AccountDeserialize>(
     T::try_deserialize(&mut ai.data.as_slice()).unwrap()
 }
 
-/// The bank's oracle and integration accounts from `pdas::bank_observation_keys`, as read-only metas.
+/// The bank's keys from `pdas::bank_observation_keys`, as read-only metas.
 pub fn bank_observation_metas(bank: &Bank) -> Vec<AccountMeta> {
     bank_observation_keys(bank)
         .into_iter()
