@@ -1,7 +1,9 @@
 use super::price::{OraclePriceFeedAdapter, PriceAdapter};
 use crate::{
     allocator::{heap_pos, heap_restore},
-    check, check_eq, debug, live, math_error,
+    check, check_eq,
+    constants::PROGRAM_VERSION,
+    debug, live, math_error,
     prelude::{MarginfiError, MarginfiResult},
     state::bank::BankImpl,
     state::premium::{
@@ -10,7 +12,10 @@ use crate::{
     },
     utils::{is_integration_asset_tag, NumTraitsWithTolerance},
 };
-use anchor_lang::prelude::*;
+use anchor_lang::{
+    prelude::*,
+    solana_program::instruction::{get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT},
+};
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
@@ -24,15 +29,65 @@ use marginfi_type_crate::{
         u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, EmodeConfig, HealthCache,
         HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
         OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
-        ReconciledEmodeConfig, RequirementType, RiskTier, ScopePriceSelection, ACCOUNT_DISABLED,
-        ACCOUNT_FROZEN, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
+        ScopePriceSelection, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 use std::{
     cmp::{max, min},
     collections::BTreeSet,
 };
+
+/// Stamps a health cache whose health computations all succeeded: sets `timestamp`,
+/// `program_version` and `ENGINE_OK`, and derives `ORACLE_OK` from `internal_err`. Call only after
+/// every health computation the instruction ran into `cache` has succeeded. `pulse_health`, which
+/// records engine failures instead of reverting, sets its flags itself.
+/// * Errors if no `*_COMPUTED` flag (set by `get_health_components`) is set: a cache that holds no
+///   computed components must never be stamped `ENGINE_OK`.
+///
+/// Use [`commit_health_cache`] to write the result; only the start and end of receivership, which
+/// write while the account is in receivership, call this directly.
+pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) -> MarginfiResult {
+    check!(
+        cache.is_computed(RequirementType::Initial)
+            || cache.is_computed(RequirementType::Maintenance)
+            || cache.is_computed(RequirementType::Equity),
+        MarginfiError::InternalLogicError,
+        "Health cache has no computed components"
+    );
+    cache.timestamp = now;
+    cache.program_version = PROGRAM_VERSION;
+    cache.set_engine_ok(true);
+    // A pass that succeeds can still have valued a stale asset oracle at zero; it records why.
+    cache.set_oracle_ok(cache.internal_err == 0);
+    Ok(())
+}
+
+/// Finalizes `cache` (see [`finalize_health_cache`]) and writes it to the account, clearing any
+/// receivership-start provenance. Every health cache writer except `pulse_health` and the start and
+/// end of receivership goes through here.
+/// * Inside a flashloan, does nothing: risk checks are skipped there, so the pass computed nothing.
+///   End flashloan clears the flag first and writes the cache for the final balances.
+/// * Errors inside receivership: replacing the start-of-receivership cache would make the end of
+///   the receivership fail, so fail at the write that would cause it instead.
+pub(crate) fn commit_health_cache(
+    marginfi_account: &mut MarginfiAccount,
+    mut cache: HealthCache,
+    now: i64,
+) -> MarginfiResult {
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
+        return Ok(());
+    }
+    check!(
+        !marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
+        MarginfiError::UnexpectedLiquidationState,
+        "Only the start and end of receivership may write the health cache during it"
+    );
+    finalize_health_cache(&mut cache, now)?;
+    marginfi_account.set_health_cache(cache);
+    Ok(())
+}
 
 /// Returns the number of remaining accounts required for a bank (bank account + oracle/venue accounts).
 ///
@@ -95,7 +150,6 @@ pub trait MarginfiAccountImpl {
     fn unset_flag(&mut self, flag: u64, msg: bool);
     fn get_flag(&self, flag: u64) -> bool;
     fn defers_health_to_end_instruction(&self) -> bool;
-    fn prices_through_pt_emergency(&self) -> bool;
     fn increment_active_orders(&mut self) -> MarginfiResult;
     fn decrement_active_orders(&mut self) -> MarginfiResult;
     fn can_be_closed(&self) -> bool;
@@ -107,7 +161,8 @@ pub trait MarginfiAccountImpl {
 /// Returns `true` if the signer is authorized, `false` otherwise.
 ///
 /// Authorization rules (checked in order):
-/// 1. If `allow_rebalance` is true and the account is in a rebalance → `true`
+/// 1. If `allow_rebalance` is true and the account is in a rebalance → `true` only if the
+///    instruction is top-level (not a CPI)
 /// 2. If `allow_receivership` is true and the (NOT signer's) account is in receivership → `true`
 /// 3. If `allow_order_execution` is true and the account is in order execution → `true`
 /// 4. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
@@ -125,7 +180,9 @@ pub fn is_signer_authorized(
     // cannot authorize unrelated instructions; bounded by the rebalance start/end value-conservation
     // checks and the exclusive-ix allowlist (only withdraw/deposit + start/end may appear).
     if allow_rebalance && marginfi_account.get_flag(ACCOUNT_IN_REBALANCE) {
-        return true;
+        // Defense-in-depth: the allowlist permits only top-level instructions. If an otherwise
+        // allowed instruction were somehow reached by CPI, we would reject it here.
+        return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
     }
 
     if allow_receivership && marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
@@ -272,7 +329,6 @@ pub fn run_cb_price_gate<'info>(
                     oracle_ais,
                     &clock,
                     OraclePriceType::RealTime,
-                    marginfi_account.prices_through_pt_emergency(),
                 )?;
             bank.cb_price_gate(cache_price.cb_observation()?)?;
         }
@@ -323,11 +379,6 @@ impl MarginfiAccountImpl for MarginfiAccount {
         self.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE)
     }
 
-    /// Risk-admin unwinds (deleverage, risk-admin liquidation) price PT banks through an Exponent
-    /// emergency.
-    fn prices_through_pt_emergency(&self) -> bool {
-        self.get_flag(ACCOUNT_IN_DELEVERAGE | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION)
-    }
     fn increment_active_orders(&mut self) -> MarginfiResult {
         // Note: Sanity check, expected to be unreachable, as this vastly exceeds max theoretical
         // orders one account can open.
@@ -1117,8 +1168,6 @@ pub fn get_health_components<'info>(
         HealthPriceMode::Client(clock) => (false, None, clock),
     };
 
-    let ignore_pt_emergency = marginfi_account.prices_through_pt_emergency();
-
     let lending_account = &marginfi_account.lending_account;
 
     // =========================================================================
@@ -1217,12 +1266,8 @@ pub fn get_health_components<'info>(
             let oracle_ais = &remaining_ais[oracle_ai_idx..end_idx];
 
             // Create oracle adapter (heap allocation happens here)
-            let price_adapter_result = OraclePriceFeedAdapter::try_from_bank(
-                &bank,
-                oracle_ais,
-                &clock,
-                ignore_pt_emergency,
-            );
+            let price_adapter_result =
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
             // Premium weights use the unbiased price from the calc's own oracle read — no extra
             // adapter work (see the premium module docs).
@@ -1281,6 +1326,18 @@ pub fn get_health_components<'info>(
                 leg_unpriceable,
             )
         };
+
+        // Receivership start: mark slots whose collateral backs maintenance health (see
+        // `receivership_withdraw_allowed`).
+        if let Some(cache) = liq_cache.as_mut() {
+            if matches!(requirement_type, RequirementType::Maintenance)
+                && !balance.is_empty(BalanceSide::Assets)
+                && matches!(bank.config.risk_tier, RiskTier::Collateral)
+                && bank.get_asset_weight(requirement_type, &reconciled_emode_config) > I80F48::ZERO
+            {
+                cache.record_receivership_collateral(balance_index);
+            }
+        }
 
         if emode_possible && !balance.is_empty(BalanceSide::Assets) {
             collateral_seen = true;
@@ -1370,9 +1427,38 @@ pub fn get_health_components<'info>(
                 cache.liability_value_equity = total_liabilities.into();
             }
         }
+        cache.set_computed(requirement_type);
     }
 
     Ok((total_assets, total_liabilities))
+}
+
+/// Preserve the existing raw-initial-weight rule while allowing a balance that backed the
+/// account's maintenance health at the start of this receivership.
+pub fn receivership_withdraw_allowed(
+    account: &MarginfiAccount,
+    bank_key: &Pubkey,
+    bank: &Bank,
+) -> bool {
+    if !account.get_flag(ACCOUNT_IN_RECEIVERSHIP)
+        || I80F48::from(bank.config.asset_weight_init) != I80F48::ZERO
+    {
+        return true;
+    }
+    // Defence in depth: markers are rewritten at start and cleared at end, so the start origin is
+    // not strictly needed. Requiring it ties a marker to the cache start_receivership stamped.
+    // NOTE: any ordinary `set_health_cache` mid-receivership clears that origin, which would make
+    // marked zero-weight collateral unseizable again (fails closed).
+    let cache = &account.health_cache;
+    (cache.has_receivership_origin(ReceivershipCacheOrigin::Liquidation)
+        || cache.has_receivership_origin(ReceivershipCacheOrigin::Deleverage))
+        && account
+            .lending_account
+            .get_balance(bank_key)
+            .is_some_and(|balance| {
+                matches!(balance.get_side(), Some(BalanceSide::Assets))
+                    && balance.is_receivership_collateral()
+            })
 }
 
 /// Returns the total assets and liabilities restricted to the provided set of balance tags.
@@ -1448,7 +1534,7 @@ pub fn get_tagged_account_health_components<'info>(
 
         let (asset_val, liab_val) = {
             let price_adapter_result =
-                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock, false);
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
@@ -2322,7 +2408,8 @@ impl<'a> BankAccountWrapper<'a> {
                     liability_shares: I80F48::ZERO.into(),
                     premium_outstanding: I80F48::ZERO.into(),
                     last_update: Clock::get()?.unix_timestamp as u64,
-                    _padding: [0; 1],
+                    flags: 0,
+                    _padding: [0; 7],
                 };
 
                 Ok(Self {
@@ -2932,7 +3019,155 @@ mod test {
     use super::*;
     use bytemuck::Zeroable;
     use fixed_macro::types::I80F48;
-    use marginfi_type_crate::types::basis_to_u32;
+    use marginfi_type_crate::types::{basis_to_u32, ENGINE_OK, ORACLE_OK};
+
+    #[test]
+    fn finalize_health_cache_sets_engine_and_oracle_ok_and_keeps_other_flags() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_emode_boosted(true);
+        cache.set_computed(RequirementType::Maintenance);
+        let flags_before = cache.flags;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert_eq!(cache.timestamp, 123);
+        assert_eq!(cache.program_version, PROGRAM_VERSION);
+        assert_eq!(cache.flags, flags_before | ENGINE_OK | ORACLE_OK);
+    }
+
+    #[test]
+    fn finalize_health_cache_clears_oracle_ok_after_an_ignored_oracle_error() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache.set_oracle_ok(true);
+        // Any nonzero code: a stale asset oracle the pass valued at zero.
+        cache.internal_err = 6007;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert!(cache.is_engine_ok());
+        assert!(!cache.is_oracle_ok());
+    }
+
+    #[test]
+    fn finalize_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut cache = HealthCache::zeroed();
+
+        assert!(finalize_health_cache(&mut cache, 123).is_err());
+        assert!(!cache.is_engine_ok());
+        assert_eq!(cache.timestamp, 0);
+    }
+
+    fn computed_cache() -> HealthCache {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache
+    }
+
+    #[test]
+    fn commit_health_cache_finalizes_writes_and_clears_receivership_origin() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut cache = computed_cache();
+        cache.set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+
+        commit_health_cache(&mut account, cache, 123).unwrap();
+
+        let written = account.health_cache;
+        assert_eq!(written.timestamp, 123);
+        assert_eq!(written.program_version, PROGRAM_VERSION);
+        assert!(written.is_engine_ok());
+        assert!(written.is_computed(RequirementType::Initial));
+        assert!(!written.has_receivership_origin(ReceivershipCacheOrigin::Liquidation));
+    }
+
+    #[test]
+    fn commit_health_cache_skips_the_write_in_a_flashloan() {
+        let mut account = MarginfiAccount::zeroed();
+        account.account_flags |= ACCOUNT_IN_FLASHLOAN;
+
+        // Even a cache with nothing computed is fine here: nothing is finalized or written.
+        commit_health_cache(&mut account, HealthCache::zeroed(), 123).unwrap();
+        commit_health_cache(&mut account, computed_cache(), 123).unwrap();
+
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_write_during_receivership() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut start_cache = computed_cache();
+        start_cache.timestamp = 7;
+        account
+            .set_receivership_start_health_cache(start_cache, ReceivershipCacheOrigin::Deleverage);
+        account.account_flags |= ACCOUNT_IN_RECEIVERSHIP;
+
+        assert!(commit_health_cache(&mut account, computed_cache(), 123).is_err());
+
+        // The start-of-receivership cache, and its provenance, survive.
+        assert_eq!(account.health_cache.timestamp, 7);
+        assert!(account
+            .health_cache
+            .has_receivership_origin(ReceivershipCacheOrigin::Deleverage));
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut account = MarginfiAccount::zeroed();
+
+        assert!(commit_health_cache(&mut account, HealthCache::zeroed(), 123).is_err());
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn receivership_withdraw_uses_current_start_marker_for_the_asset_balance() {
+        let mut account = MarginfiAccount::zeroed();
+        let bank = Bank::zeroed();
+        let key = Pubkey::new_unique();
+        let other_key = Pubkey::new_unique();
+        let balance = &mut account.lending_account.balances[8];
+        balance.set_active(true);
+        balance.bank_pk = key;
+        balance.asset_shares = I80F48::ONE.into();
+        balance.flags = 2;
+        balance.set_receivership_collateral(true);
+
+        // A stale marker is ignored without the current receivership-start cache.
+        account.set_flag(ACCOUNT_IN_RECEIVERSHIP, false);
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+        account
+            .health_cache
+            .set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+        assert!(!receivership_withdraw_allowed(&account, &other_key, &bank));
+        account
+            .health_cache
+            .set_receivership_origin(ReceivershipCacheOrigin::Deleverage);
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+
+        // Sorting preserves the marker with the bank, and cleanup preserves unrelated bits.
+        account.lending_account.sort_balances();
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+        let balance = account
+            .lending_account
+            .balances
+            .iter_mut()
+            .find(|balance| balance.is_active() && balance.bank_pk == key)
+            .unwrap();
+        balance.set_receivership_collateral(false);
+        assert_eq!(balance.flags, 2);
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+
+        let balance = account
+            .lending_account
+            .balances
+            .iter_mut()
+            .find(|balance| balance.is_active() && balance.bank_pk == key)
+            .unwrap();
+        balance.set_receivership_collateral(true);
+        balance.close().unwrap();
+        assert!(!balance.is_receivership_collateral());
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+    }
 
     fn same_asset_eligible_bank(mint: Pubkey, oracle_key: Pubkey, liab_weight: I80F48) -> Bank {
         let mut bank = Bank::zeroed();

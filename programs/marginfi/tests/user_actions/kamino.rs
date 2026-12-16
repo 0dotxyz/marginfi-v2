@@ -418,8 +418,8 @@ async fn warp_clock_forward(setup: &KaminoBankSetup) -> anyhow::Result<()> {
     let clock = setup.test_f.get_clock().await;
     let next_slot = clock.slot + WARP_DAYS * SOLANA_SLOTS_PER_DAY;
     let next_timestamp = clock.unix_timestamp + (WARP_DAYS * 24 * 60 * 60) as i64;
-    // Kamino accrues interest using slots or timestamps depending on the reserve configuration.
-    setup.test_f.context.borrow_mut().warp_to_slot(next_slot)?;
+    // Kamino reads the Clock sysvar for slot- or time-based interest accrual. Advancing the
+    // sysvar directly avoids making program-test process 30 days of validator slots.
     setup.test_f.set_clock(next_slot, next_timestamp).await;
     Ok(())
 }
@@ -441,20 +441,24 @@ async fn send_kamino_ixs(
 }
 
 /// The circuit breaker tracks the multiplier-adjusted effective price on integration banks: for a
-/// Kamino bank the risk price is base_oracle_price x reserve_exchange_rate. Enabling the breaker
-/// must seed the reference at that adjusted price, not the raw base, or an integration bank with a
-/// non-unit multiplier would spuriously trip on its first observation.
+/// Kamino bank the risk price is base_oracle_price x reserve_exchange_rate. The first observation
+/// after enable must seed the reference at that adjusted price, not the raw base, or an
+/// integration bank with a non-unit multiplier would spuriously trip on its second.
 #[tokio::test]
-async fn kamino_cb_enable_seeds_multiplier_adjusted_reference() -> anyhow::Result<()> {
+async fn kamino_cb_first_observation_seeds_multiplier_adjusted_reference() -> anyhow::Result<()> {
     let setup = TestFixture::setup_kamino_bank(None).await;
     let (user, user_token) = setup.create_user_with_liquidity(500.0).await;
 
-    // Deposit then withdraw: the Kamino withdraw path warms the bank cache with the raw base price
-    // and the reserve exchange-rate multiplier (deposit only refreshes interest rates).
     setup
         .test_f
         .run_kamino_deposit(&setup.bank_f, &user, user_token.key, 100_000_000)
         .await?;
+    setup
+        .bank_f
+        .update_config(standard_cb_config(), None)
+        .await?;
+    // The Kamino withdraw path observes the raw base price and the reserve exchange-rate
+    // multiplier (deposit only refreshes interest rates), which seeds the breaker's reference.
     setup
         .test_f
         .run_kamino_withdraw(
@@ -479,14 +483,7 @@ async fn kamino_cb_enable_seeds_multiplier_adjusted_reference() -> anyhow::Resul
         "the Kamino reserve must produce a non-unit multiplier for this test to be meaningful"
     );
 
-    // Enable the breaker; the reference must be the effective (multiplier-adjusted) price.
-    setup
-        .bank_f
-        .update_config(standard_cb_config(), None)
-        .await?;
-
-    let enabled = setup.bank_f.load().await;
-    let seeded_ref: I80F48 = enabled.cb_reference_price.into();
+    let seeded_ref: I80F48 = warmed.cb_reference_price.into();
     assert_eq!(seeded_ref, raw_price * multiplier);
     Ok(())
 }
@@ -537,9 +534,9 @@ async fn kamino_emergency_mode_zeroes_init_value_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Kamino halting a whole market stops its own instructions but keeps serving `refresh_reserve`,
-/// so nothing upstream stops users borrowing against collateral parked there. The market account
-/// never reaches our health path, so a permissionless ix caches the flag on the bank.
+/// Kamino halting a whole market also rejects `refresh_reserve`, so the bank only stays priced while
+/// its reserve was refreshed in the current slot, as here. The market account never reaches our
+/// health path, so a permissionless ix caches the flag on the bank.
 #[tokio::test]
 async fn kamino_market_emergency_mode_zeroes_init_value_only() -> anyhow::Result<()> {
     let setup = TestFixture::setup_kamino_bank(None).await;

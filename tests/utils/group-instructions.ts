@@ -21,6 +21,7 @@ import {
   SINGLE_POOL_PROGRAM_ID,
   StakedSettingsConfig,
   StakedSettingsEdit,
+  StakedSettingsEditFast,
 } from "./types";
 import { TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { bigNumberToWrappedI80F48, WrappedI80F48 } from "@mrgnlabs/mrgn-common";
@@ -836,6 +837,30 @@ export const editStakedSettings = (
 };
 
 /**
+ * admin - optional, resolved from the group's `admin` when omitted
+ */
+export type EditStakedSettingsFastArgs = {
+  settingsKey: PublicKey;
+  settings: StakedSettingsEditFast;
+  admin?: PublicKey;
+};
+
+export const editStakedSettingsFast = (
+  program: Program<Marginfi>,
+  args: EditStakedSettingsFastArgs,
+) => {
+  const ix = program.methods
+    .editStakedSettingsFast(args.settings)
+    .accounts({
+      stakedSettings: args.settingsKey,
+    })
+    .accountsPartial({ admin: args.admin })
+    .instruction();
+
+  return ix;
+};
+
+/**
  * oracle - required only if settings updates the oracle key
  */
 export type PropagateStakedSettingsArgs = {
@@ -1231,15 +1256,21 @@ export type CloseBankArgs = {
   /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
   forceClose?: boolean;
   admin: PublicKey;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives whatever the vaults hold. */
+  adminTokenAccount: PublicKey;
 };
 
 export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
   const ix = program.methods
-    .lendingPoolCloseBank(args.forceClose ?? null)
+    .closeBank(args.forceClose ?? null)
     .accounts({
       // group: args.marginfiGroup,
       bank: args.bank,
       // admin: args.admin,
+      mint: args.mint,
+      adminTokenAccount: args.adminTokenAccount,
+      tokenProgram: TOKEN_PROGRAM_ID,
     })
     .instruction();
   return ix;

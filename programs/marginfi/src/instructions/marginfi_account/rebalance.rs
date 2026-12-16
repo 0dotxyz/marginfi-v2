@@ -36,7 +36,6 @@
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
     check, check_eq,
-    constants::PROGRAM_VERSION,
     events::{
         AccountEventHeader, KeeperCloseRebalanceOrderEvent,
         MarginfiAccountCloseRebalanceOrderEvent, MarginfiAccountPlaceRebalanceOrderEvent,
@@ -52,8 +51,9 @@ use crate::{
     state::{
         bank::BankImpl,
         marginfi_account::{
-            calc_value, check_account_maint_health, get_remaining_accounts_per_bank,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            account_not_frozen_for_authority, calc_value, check_account_maint_health,
+            commit_health_cache, get_remaining_accounts_per_bank, run_cb_price_gate,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -103,7 +103,6 @@ fn venue_multiplier<'info>(
         oracle_ais,
         clock,
         OraclePriceType::RealTime,
-        false,
     )?;
     Ok(priced.price_multiplier)
 }
@@ -289,7 +288,7 @@ pub struct PlaceRebalanceOrder<'info> {
 }
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
-/// mid-operation, see `check_order_close_state`). Permissionlessly, anyone may close a stale order once it can no longer act: the
+/// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
 /// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
@@ -302,9 +301,15 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
             None => (Pubkey::default(), Pubkey::default(), false),
             Some(mut marginfi_account) => {
                 check_order_close_state(&marginfi_account)?;
-                // The authority may close their own order anytime; anyone else may close it only
-                // once it holds no position in any allowed venue.
+                // The authority may close their own order anytime (unless the account is frozen);
+                // anyone else may close it only once it holds no position in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
+                if let Some(signer) = signer {
+                    check!(
+                        account_not_frozen_for_authority(&marginfi_account, signer),
+                        MarginfiError::AccountFrozen
+                    );
+                }
                 let allowed = &order.allowed_banks[..order.allowed_bank_count as usize];
                 let has_allowed_position = marginfi_account
                     .lending_account
@@ -431,7 +436,13 @@ pub fn update_rebalance_order(
 
 #[derive(Accounts)]
 pub struct UpdateRebalanceOrder<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -569,7 +580,13 @@ pub fn withdraw_rebalance_fee_pool(
 
 #[derive(Accounts)]
 pub struct WithdrawRebalanceFeePool<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -1083,7 +1100,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = clock.unix_timestamp;
     let (value_moved, tip_pending, move_yield_indices) = {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
 
@@ -1155,8 +1171,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
             &mut health_cache,
             clock.unix_timestamp as u64,
         )?;
-        health_cache.program_version = PROGRAM_VERSION;
-        health_cache.set_engine_ok(true);
 
         // Re-arm the circuit-breaker price gate the per-leg withdraws skipped while deferring: a
         // risk-carrying rebalance reverts if any post-move bank's live price has jumped past the
@@ -1235,7 +1249,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
-        account.set_health_cache(health_cache);
+        commit_health_cache(&mut account, health_cache, clock.unix_timestamp)?;
         account.liquidation_tagged_at = 0;
         account.unset_flag(ACCOUNT_IN_REBALANCE, false);
         account.lending_account.sort_balances();
@@ -1458,9 +1472,14 @@ pub fn settle_rebalance_tip<'info>(
     }
 
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
-    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)? {
-        None => (Pubkey::default(), Pubkey::default()),
+    // Loading the account is only for event metadata. A closed legacy-keypair account may have been
+    // recreated with unrelated data, so a load failure must not prevent settlement.
+    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)
+        .ok()
+        .flatten()
+    {
         Some(account) => (account.authority, account.group),
+        None => (Pubkey::default(), Pubkey::default()),
     };
     emit!(RebalanceTipSettledEvent {
         header: AccountEventHeader {

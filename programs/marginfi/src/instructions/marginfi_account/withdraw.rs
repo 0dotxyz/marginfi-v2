@@ -1,6 +1,5 @@
 use crate::{
     bank_signer, check,
-    constants::PROGRAM_VERSION,
     events::{AccountEventHeader, DeleverageWithdrawFlowEvent, LendingAccountWithdrawEvent},
     ix_utils::{get_discrim_hash, Hashable},
     prelude::*,
@@ -8,8 +7,8 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -93,7 +92,6 @@ pub fn lending_account_withdraw<'info>(
                 &bank,
                 &clock,
                 ctx.remaining_accounts,
-                marginfi_account.prices_through_pt_emergency(),
             )?;
 
             // Validate price is non-zero during liquidation/deleverage to prevent exploits
@@ -218,7 +216,6 @@ pub fn lending_account_withdraw<'info>(
     }
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = clock.unix_timestamp;
 
     marginfi_account.lending_account.sort_balances();
     marginfi_account.sync_indexer_flags();
@@ -242,10 +239,9 @@ pub fn lending_account_withdraw<'info>(
             &mut Some(&mut health_cache),
             &mut Some(&mut premium_scratch),
         )?;
-        health_cache.program_version = PROGRAM_VERSION;
 
-        health_cache.set_engine_ok(true);
-        marginfi_account.set_health_cache(health_cache);
+        // No-op in a flashloan: end flashloan writes the cache instead.
+        commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
 
         // Inline CB gate: a risk-carrying withdraw (account carries a liability) reverts if
         // any involved bank's live price has jumped past the breach threshold. A
@@ -319,15 +315,12 @@ pub struct LendingAccountWithdraw<'info> {
         has_one = liquidity_vault @ MarginfiError::InvalidLiquidityVault,
         constraint = is_marginfi_asset_tag(bank.load()?.config.asset_tag)
             @ MarginfiError::WrongAssetTagForStandardInstructions,
-        // We want to block withdraw of assets with no weight (e.g. isolated) otherwise the
-        // liquidator can just take all of them and the user gets nothing back, which is unfair. For
-        // assets with any nominal weight, e.g. 10%, caveat emptor
+        // Protect zero-weight assets unless the start-of-receivership health check counted them.
         constraint = {
             let a = marginfi_account.load()?;
             let b = bank.load()?;
-            let weight: I80F48 = b.config.asset_weight_init.into();
-            !(a.get_flag(ACCOUNT_IN_RECEIVERSHIP) && weight == I80F48::ZERO)
-        } @MarginfiError::LiquidationPremiumTooHigh
+            crate::state::marginfi_account::receivership_withdraw_allowed(&a, &bank.key(), &b)
+        } @ MarginfiError::ZeroWeightCollateralNotSeizable
     )]
     pub bank: AccountLoader<'info, Bank>,
 

@@ -1,10 +1,12 @@
 use anchor_lang::prelude::AccountMeta;
 use anchor_lang::solana_program::{instruction::Instruction, pubkey::Pubkey};
 use anchor_lang::{InstructionData, ToAccountMetas};
+use fixed::types::I80F48;
 use fixtures::{assert_custom_error, bank::BankFixture, prelude::*};
 use marginfi::prelude::*;
-use marginfi_type_crate::constants::{
-    INSURANCE_VAULT_AUTHORITY_SEED, INSURANCE_VAULT_SEED, LIQUIDITY_VAULT_SEED,
+use marginfi_type_crate::{
+    constants::{INSURANCE_VAULT_AUTHORITY_SEED, INSURANCE_VAULT_SEED, LIQUIDITY_VAULT_SEED},
+    types::RequirementType,
 };
 use pretty_assertions::assert_eq;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -44,6 +46,13 @@ async fn flashloan_success_1op() -> anyhow::Result<()> {
 
     // Fund SOL borrower
     let borrower_mfi_account_f = test_f.create_marginfi_account().await;
+    borrower_mfi_account_f
+        .try_lending_account_pulse_health()
+        .await?;
+    let cache_before = borrower_mfi_account_f.load().await.health_cache;
+    assert!(cache_before.is_engine_ok());
+    let clock = test_f.get_clock().await;
+    test_f.set_clock(clock.slot, clock.unix_timestamp + 1).await;
 
     let borrower_token_account_f_sol = test_f.sol_mint.create_empty_token_account().await;
     // Borrow SOL
@@ -65,7 +74,73 @@ async fn flashloan_success_1op() -> anyhow::Result<()> {
         .await;
 
     assert!(flash_loan_result.is_ok());
+    let cache_after = borrower_mfi_account_f.load().await.health_cache;
+    assert!(cache_after.is_engine_ok());
+    assert!(cache_after.is_oracle_ok());
+    assert!(cache_after.is_computed(RequirementType::Initial));
+    assert!(cache_after.is_healthy());
+    assert_eq!(cache_after.timestamp, clock.unix_timestamp + 1);
+    assert_eq!(I80F48::from(cache_after.asset_value), I80F48::ZERO);
+    assert_eq!(I80F48::from(cache_after.liability_value), I80F48::ZERO);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn flashloan_withdraw_refreshes_health_cache_at_end() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let user = test_f.create_marginfi_account().await;
+    let tokens = test_f.sol_mint.create_token_account_and_mint_to(10).await;
+    user.try_bank_deposit(tokens.key, sol_bank, 10, None)
+        .await?;
+    user.try_lending_account_pulse_health().await?;
+    let cache_before = user.load().await.health_cache;
+    assert!(cache_before.is_engine_ok());
+    let clock = test_f.get_clock().await;
+    test_f.set_clock(clock.slot, clock.unix_timestamp + 1).await;
+
+    let withdraw = user
+        .make_bank_withdraw_ix(tokens.key, sol_bank, 4, None)
+        .await;
+    let deposit = user.make_deposit_ix(tokens.key, sol_bank, 1, None).await;
+    user.try_flashloan(vec![withdraw, deposit], vec![], vec![], None)
+        .await?;
+
+    let cache_after = user.load().await.health_cache;
+    assert!(cache_after.is_engine_ok());
+    assert!(cache_after.is_oracle_ok());
+    assert!(cache_after.is_computed(RequirementType::Initial));
+    assert!(cache_after.is_healthy());
+    assert_eq!(cache_after.timestamp, clock.unix_timestamp + 1);
+    assert!(I80F48::from(cache_after.asset_value) > I80F48::ZERO);
+    assert!(I80F48::from(cache_after.asset_value) < I80F48::from(cache_before.asset_value));
+
+    // A subsequent full pulse should agree on initial health for the final balances.
+    user.try_lending_account_pulse_health().await?;
+    let pulsed_cache = user.load().await.health_cache;
+    assert_eq!(cache_after.asset_value, pulsed_cache.asset_value);
+    assert_eq!(cache_after.liability_value, pulsed_cache.liability_value);
+    assert_eq!(cache_after.prices, pulsed_cache.prices);
+    Ok(())
+}
+
+#[tokio::test]
+async fn flashloan_rejects_health_pulse() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let user = test_f.create_marginfi_account().await;
+    let group = user.load().await.group;
+    let pulse = Instruction {
+        program_id: marginfi::ID,
+        accounts: marginfi::accounts::PulseHealth {
+            marginfi_account: user.key,
+            group,
+        }
+        .to_account_metas(None),
+        data: marginfi::instruction::LendingAccountPulseHealth {}.data(),
+    };
+    let result = user.try_flashloan(vec![pulse], vec![], vec![], None).await;
+    assert_custom_error!(result.unwrap_err(), MarginfiError::AccountInFlashloan);
     Ok(())
 }
 
@@ -260,6 +335,40 @@ async fn flashloan_fail_missing_fe_ix() -> anyhow::Result<()> {
     let res = ctx.banks_client.process_transaction(tx).await;
 
     assert_custom_error!(res.unwrap_err(), MarginfiError::IllegalFlashloan);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn flashloan_fail_short_end_fl_data() -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
+    let marginfi_account_f = test_f.create_marginfi_account().await;
+    let start_ix = marginfi_account_f
+        .make_lending_account_start_flashloan_ix(1)
+        .await;
+    let end_ix = marginfi_account_f
+        .make_lending_account_end_flashloan_ix(vec![], vec![])
+        .await;
+
+    for data_len in 0..end_ix.data.len() {
+        let mut short_end_ix = end_ix.clone();
+        short_end_ix.data.truncate(data_len);
+
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[start_ix.clone(), short_end_ix],
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await?,
+        );
+        let res = ctx.banks_client.process_transaction(tx).await;
+
+        assert_custom_error!(res.unwrap_err(), MarginfiError::IllegalFlashloan);
+    }
+
+    marginfi_account_f
+        .try_flashloan(vec![], vec![], vec![], None)
+        .await?;
 
     Ok(())
 }
@@ -697,11 +806,11 @@ async fn seed_cb_reference_then_breach(
     test_f
         .set_pyth_oracle_price_native(PYTH_USDC_FEED, 1_000_000, 0, WARM_TIME)
         .await;
+    sol_bank.update_config(standard_cb_config(), None).await?;
     test_f
         .marginfi_group
         .try_pulse_bank_price_cache(sol_bank)
         .await?;
-    sol_bank.update_config(standard_cb_config(), None).await?;
 
     test_f.set_clock(WARM_SLOT + 10, WARM_TIME + 1).await;
     test_f
