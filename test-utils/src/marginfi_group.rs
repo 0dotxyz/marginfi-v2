@@ -10,12 +10,9 @@ use anchor_spl::associated_token::spl_associated_token_account::instruction::cre
 use anyhow::Result;
 use bytemuck::bytes_of;
 use fixed::types::I80F48;
-use marginfi::{
-    constants::{
-        INIT_BANK_ORIGINATION_FEE_DEFAULT, LIQUIDATION_BONUS_FEE_MINIMUM,
-        LIQUIDATION_FLAT_FEE_DEFAULT, ORDER_EXECUTION_MAX_FEE, ORDER_INIT_FLAT_FEE_DEFAULT,
-    },
-    instructions::marginfi_group::StakedSettingsEditConfigFast,
+use marginfi::constants::{
+    INIT_BANK_ORIGINATION_FEE_DEFAULT, LIQUIDATION_BONUS_FEE_MINIMUM, LIQUIDATION_FLAT_FEE_DEFAULT,
+    ORDER_EXECUTION_MAX_FEE, ORDER_INIT_FLAT_FEE_DEFAULT,
 };
 use marginfi_type_crate::constants::{
     FEE_STATE_SEED, PROTOCOL_FEE_FIXED_DEFAULT, PROTOCOL_FEE_RATE_DEFAULT,
@@ -26,7 +23,8 @@ use marginfi_type_crate::types::WrappedI80F48;
 use marginfi_type_crate::types::{
     Bank, BankConfig, BankConfigCompact, BankConfigFast, BankConfigGov, BankConfigOpt,
     BankVaultType, EmodeEntry, FeeState, InterestRateConfigOpt, MarginfiGroup, OracleSetup,
-    PremiumEntry, StakedSettings, StakedSettingsConfig, MAX_EMODE_ENTRIES,
+    PremiumEntry, StakedSettings, StakedSettingsConfig, StakedSettingsEditConfigFast,
+    MAX_EMODE_ENTRIES,
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::*;
@@ -2048,17 +2046,15 @@ impl MarginfiGroupFixture {
         signer: &Keypair,
         settings: StakedSettingsEditConfigFast,
     ) -> Result<(), BanksClientError> {
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::EditStakedSettingsFast {
+        let ix = ix_builders::admin::edit_staked_settings_fast(
+            &ix_builders::admin::EditStakedSettingsFast {
                 marginfi_group: self.key,
                 admin: signer.pubkey(),
                 staked_settings: self.staked_settings,
                 instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: EditStakedSettingsFast { settings }.data(),
-        };
+            },
+            settings,
+        );
 
         let ctx = self.ctx.borrow();
         let payer_pubkey = ctx.payer.pubkey();
