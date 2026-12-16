@@ -3,15 +3,14 @@ import { BankrunProvider } from "../../utils/litesvm";
 import { AccountMeta, PublicKey, Transaction } from "@solana/web3.js";
 import { Marginfi } from "../../../target/types/marginfi";
 import {
-  BANK_ACCOUNT_LEN,
   bankKeypairA,
   bankKeypairUsdc,
   bankrunContext,
   bankrunProgram,
   bankRunProvider,
   ecosystem,
+  globalFeeWallet,
   groupAdmin,
-  loadJsonFixture,
   marginfiGroup,
   oracles,
   users,
@@ -21,21 +20,103 @@ import {
   defaultBankConfig,
   ORACLE_SETUP_PYTH_PUSH,
 } from "../../utils/types";
-import { addBankWithSeed } from "../../utils/group-instructions";
+import {
+  addBankWithSeed,
+  collectBankFees,
+} from "../../utils/group-instructions";
 import {
   composeRemainingAccounts,
   depositIx,
   withdrawIx,
 } from "../../utils/user-instructions";
-import { deriveBankWithSeed } from "../../utils/pdas";
+import {
+  deriveBankWithSeed,
+  deriveFeeVault,
+  deriveInsuranceVault,
+  deriveLiquidityVault,
+} from "../../utils/pdas";
+import {
+  createAssociatedTokenAccountIdempotentInstruction,
+  createTransferInstruction,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
+import { bigNumberToWrappedI80F48 } from "@mrgnlabs/mrgn-common";
+import { bnToBigIntSafe } from "../../utils/bn-utils";
 import { assert } from "chai";
-import { assertBNEqual, expectFailedTxWithError } from "../../utils/genericTests";
+import {
+  assertBNEqual,
+  expectFailedTxWithError,
+  expectFailedTxWithMessage,
+  getTokenBalance,
+} from "../../utils/genericTests";
 import { closeBank } from "../../utils/group-instructions";
 import { USER_ACCOUNT } from "../../utils/mocks";
 import { dumpAccBalances } from "../../utils/tools";
 
 let program: Program<Marginfi>;
 let provider: BankrunProvider;
+
+// Byte offsets in the bank account, discriminator included.
+const FLAGS_OFFSET = 840;
+const TOTAL_ASSET_SHARES_OFFSET = 272;
+const PROGRAM_FEES_OUTSTANDING_OFFSET = 904;
+const PREMIUM_OUTSTANDING_OFFSET = 1736;
+
+const addTokenABank = async (seed: BN) => {
+  await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+    new Transaction().add(
+      await addBankWithSeed(groupAdmin.mrgnProgram, {
+        marginfiGroup: marginfiGroup.publicKey,
+        feePayer: groupAdmin.wallet.publicKey,
+        bankMint: ecosystem.tokenAMint.publicKey,
+        config: defaultBankConfig(),
+        seed,
+      })
+    )
+  );
+  return deriveBankWithSeed(
+    program.programId,
+    marginfiGroup.publicKey,
+    ecosystem.tokenAMint.publicKey,
+    seed
+  )[0];
+};
+
+/** Overwrites bank bytes at `offset` (the coder can't re-encode a bank). */
+const patchBank = async (
+  bank: PublicKey,
+  offset: number,
+  bytes: Uint8Array
+) => {
+  const info = await provider.connection.getAccountInfo(bank);
+  const data = Buffer.from(info.data);
+  data.set(bytes, offset);
+  bankrunContext.setAccount(bank, { ...info, data });
+};
+
+const closeBankTx = async (bank: PublicKey, forceClose?: boolean) =>
+  new Transaction().add(
+    await closeBank(groupAdmin.mrgnProgram, {
+      marginfiGroup: marginfiGroup.publicKey,
+      bank,
+      forceClose,
+      admin: groupAdmin.wallet.publicKey,
+      mint: ecosystem.tokenAMint.publicKey,
+      adminTokenAccount: groupAdmin.tokenAAccount,
+    })
+  );
+
+const donate = (vault: PublicKey, amount: number) =>
+  users[0].mrgnProgram.provider.sendAndConfirm(
+    new Transaction().add(
+      createTransferInstruction(
+        users[0].tokenAAccount,
+        vault,
+        users[0].wallet.publicKey,
+        amount
+      )
+    )
+  );
 
 describe("Close bank", () => {
   let bankKey: PublicKey;
@@ -111,12 +192,14 @@ describe("Close bank", () => {
               marginfiGroup: marginfiGroup.publicKey,
               bank: bankKey,
               admin: groupAdmin.wallet.publicKey,
+              mint: ecosystem.tokenAMint.publicKey,
+              adminTokenAccount: groupAdmin.tokenAAccount,
             })
           )
         );
       },
       "BankCannotClose",
-      6081
+      6078
     );
   });
 
@@ -160,6 +243,8 @@ describe("Close bank", () => {
           marginfiGroup: marginfiGroup.publicKey,
           bank: bankKey,
           admin: groupAdmin.wallet.publicKey,
+          mint: ecosystem.tokenAMint.publicKey,
+          adminTokenAccount: groupAdmin.tokenAAccount,
         })
       )
     );
@@ -172,21 +257,19 @@ describe("Close bank", () => {
     assert.isNull(info);
   });
 
-  // Uses a real mainnet fixture: the legacy staked bank Hco1P3dGRXz3ZGFvMkbDgghZQy47Tp7vp7koSYRvP6nm
-  // (MRGN3). It predates 0.1.4, so CLOSE_ENABLED_FLAG is unset and a normal close is rejected — but
-  // it holds zero shares/emissions, so it can be force-closed. The fixture's `group` field is
-  // re-pointed to the test group (whose admin is `groupAdmin`) during fixture prep.
+  // A legacy (pre-0.1.4) bank: CLOSE_ENABLED_FLAG unset, so a normal close is rejected, but it holds
+  // zero shares/emissions, so it can be force-closed. Simulated by clearing the flag on a new bank.
   describe("force_close", () => {
-    const FORCE_BANK = new PublicKey(
-      "Hco1P3dGRXz3ZGFvMkbDgghZQy47Tp7vp7koSYRvP6nm"
-    );
+    let FORCE_BANK: PublicKey;
 
-    before(() => {
-      const fixture = loadJsonFixture(
-        "tests/fixtures/mainnet_force_close_bank.json",
-        BANK_ACCOUNT_LEN
+    before(async () => {
+      FORCE_BANK = await addTokenABank(new BN(987614));
+      const { flags } = await program.account.bank.fetch(FORCE_BANK);
+      const cleared = Buffer.alloc(8);
+      cleared.writeBigUInt64LE(
+        bnToBigIntSafe(flags) & ~BigInt(CLOSE_ENABLED_FLAG)
       );
-      bankrunContext.setAccount(fixture.address, fixture.info);
+      await patchBank(FORCE_BANK, FLAGS_OFFSET, cleared);
     });
 
     it("rejects a normal close (CLOSE_ENABLED_FLAG unset)", async () => {
@@ -196,20 +279,29 @@ describe("Close bank", () => {
       await expectFailedTxWithError(
         async () => {
           await groupAdmin.mrgnProgram.provider.sendAndConfirm(
-            new Transaction().add(
-              await closeBank(groupAdmin.mrgnProgram, {
-                marginfiGroup: marginfiGroup.publicKey,
-                bank: FORCE_BANK,
-                admin: groupAdmin.wallet.publicKey,
-              })
-            )
+            await closeBankTx(FORCE_BANK)
           );
         },
         "BankCannotClose",
-        6081
+        6078
       );
 
       assert.isNotNull(await provider.connection.getAccountInfo(FORCE_BANK));
+    });
+
+    it("rejects force_close while the bank has shares", async () => {
+      const shares = (n: number) => bigNumberToWrappedI80F48(n).value;
+      await patchBank(FORCE_BANK, TOTAL_ASSET_SHARES_OFFSET, shares(1));
+      await expectFailedTxWithError(
+        async () => {
+          await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+            await closeBankTx(FORCE_BANK, true)
+          );
+        },
+        "BankCannotClose",
+        6078
+      );
+      await patchBank(FORCE_BANK, TOTAL_ASSET_SHARES_OFFSET, shares(0));
     });
 
     it("closes with force_close = true", async () => {
@@ -217,14 +309,7 @@ describe("Close bank", () => {
         marginfiGroup.publicKey
       );
       await groupAdmin.mrgnProgram.provider.sendAndConfirm(
-        new Transaction().add(
-          await closeBank(groupAdmin.mrgnProgram, {
-            marginfiGroup: marginfiGroup.publicKey,
-            bank: FORCE_BANK,
-            forceClose: true,
-            admin: groupAdmin.wallet.publicKey,
-          })
-        )
+        await closeBankTx(FORCE_BANK, true)
       );
       const groupAfter = await program.account.marginfiGroup.fetch(
         marginfiGroup.publicKey
@@ -232,5 +317,91 @@ describe("Close bank", () => {
       assert.equal(groupAfter.banks, groupBefore.banks - 1);
       assert.isNull(await provider.connection.getAccountInfo(FORCE_BANK));
     });
+  });
+
+  it("sweeps the vaults to the admin and closes them", async () => {
+    const bank = await addTokenABank(new BN(987615));
+    const vaults = [
+      deriveLiquidityVault,
+      deriveInsuranceVault,
+      deriveFeeVault,
+    ].map((derive) => derive(program.programId, bank)[0]);
+    for (const [i, vault] of vaults.entries()) {
+      await donate(vault, i + 1);
+    }
+    const accounts = [bank, ...vaults];
+    const rent = (
+      await Promise.all(
+        accounts.map((k) => provider.connection.getAccountInfo(k))
+      )
+    ).reduce((sum, info) => sum + info.lamports, 0);
+    const lamportsBefore = await provider.connection.getBalance(
+      groupAdmin.wallet.publicKey
+    );
+    const tokensBefore = await getTokenBalance(
+      provider,
+      groupAdmin.tokenAAccount
+    );
+
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      await closeBankTx(bank)
+    );
+
+    for (const k of accounts) {
+      assert.isNull(await provider.connection.getAccountInfo(k));
+    }
+    const tokensAfter = await getTokenBalance(
+      provider,
+      groupAdmin.tokenAAccount
+    );
+    assert.equal(tokensAfter - tokensBefore, 1 + 2 + 3);
+    const lamportsAfter = await provider.connection.getBalance(
+      groupAdmin.wallet.publicKey
+    );
+    // Minus the tx fee.
+    assert.isAtLeast(lamportsAfter - lamportsBefore, rent - 10_000);
+  });
+
+  it("owed program fees or premium block the close until the liquidity vault is empty", async () => {
+    const bank = await addTokenABank(new BN(987616));
+    const [liquidityVault] = deriveLiquidityVault(program.programId, bank);
+    const owed = (n: number) => bigNumberToWrappedI80F48(n).value;
+    const expectBlocked = () =>
+      expectFailedTxWithMessage(async () => {
+        await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+          await closeBankTx(bank)
+        );
+      }, "collect the program fees and premium before closing the bank");
+    await donate(liquidityVault, 3);
+
+    await patchBank(bank, PREMIUM_OUTSTANDING_OFFSET, owed(5));
+    await expectBlocked();
+    await patchBank(bank, PREMIUM_OUTSTANDING_OFFSET, owed(0));
+    await patchBank(bank, PROGRAM_FEES_OUTSTANDING_OFFSET, owed(5));
+    await expectBlocked();
+
+    // Collect pays min(owed, vault): 3 of the 5, emptying the vault.
+    const feeAta = getAssociatedTokenAddressSync(
+      ecosystem.tokenAMint.publicKey,
+      globalFeeWallet
+    );
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        createAssociatedTokenAccountIdempotentInstruction(
+          groupAdmin.wallet.publicKey,
+          feeAta,
+          globalFeeWallet,
+          ecosystem.tokenAMint.publicKey
+        ),
+        await collectBankFees(groupAdmin.mrgnProgram, { bank, feeAta })
+      )
+    );
+    assert.equal(await getTokenBalance(provider, liquidityVault), 0);
+
+    // 2 is still owed, but nothing is left to pay it with.
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      await closeBankTx(bank)
+    );
+    assert.isNull(await provider.connection.getAccountInfo(bank));
   });
 });
