@@ -1271,11 +1271,24 @@ impl ToAccountMetas for LendingPoolConfigureBankOracleScope {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (governance_admin only) Point a bank at a Scope feed entry. Picks `Scope`, `ScopeKamino`, or
-/// `ScopeJuplend` from the bank's asset tag; Kamino/JupLend banks pass their reserve/lending
-/// account after the feed in remaining accounts.
+/// (governance_admin only) Point a bank at a Scope feed entry (table on the handler in
+/// `marginfi_group`).
 /// * oracle - the feed's `OraclePrices` account
 /// * entry_index - which of the 512 entries in that account prices this bank
+/// * setup - `OracleSetup` as u8: `Scope` / `ScopeKamino` / `ScopeJuplend`, or a Scope-fed
+/// multiplier setup (`ScopeMSOL` / `ScopeLST` / `ScopePT`, or the `ScopeKamino*` /
+/// `ScopeJuplend*` mSOL / LST wrappers), which reads the Scope entry as its base price
+/// * pt_start_price - the PT linear-pricing start price, in (0, 1]; required for `ScopePT`
+/// and rejected for every other setup
+/// * smoothed_entry_index - optional entry for the time-weighted (initial margin) price, the
+/// `PythLazerEMA` of `entry_index` in the same feed (taken on trust like `entry_index`)
+///
+/// The 0.1.13 arguments `(oracle, entry_index)` keep their position; the rest were appended
+/// so an instruction encoded against the previous layout fails to decode instead of being
+/// misread.
+///
+/// Remaining accounts: the oracle and integration accounts of the new setup, in the order a health
+/// check takes them.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -1283,12 +1296,18 @@ pub fn lending_pool_configure_bank_oracle_scope(
     accounts: &LendingPoolConfigureBankOracleScope,
     oracle: Pubkey,
     entry_index: u16,
+    setup: u8,
+    pt_start_price: Option<WrappedI80F48>,
+    smoothed_entry_index: Option<u16>,
 ) -> Instruction {
     lending_pool_configure_bank_oracle_scope_with_program_id(
         crate::ID,
         accounts,
         oracle,
         entry_index,
+        setup,
+        pt_start_price,
+        smoothed_entry_index,
     )
 }
 
@@ -1299,12 +1318,24 @@ pub fn lending_pool_configure_bank_oracle_scope_with_program_id(
     accounts: &LendingPoolConfigureBankOracleScope,
     oracle: Pubkey,
     entry_index: u16,
+    setup: u8,
+    pt_start_price: Option<WrappedI80F48>,
+    smoothed_entry_index: Option<u16>,
 ) -> Instruction {
     let mut data = LendingPoolConfigureBankOracleScope::DISCRIMINATOR.to_vec();
     oracle
         .serialize(&mut data)
         .expect("serializing into Vec cannot fail");
     entry_index
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    setup
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    pt_start_price
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    smoothed_entry_index
         .serialize(&mut data)
         .expect("serializing into Vec cannot fail");
     Instruction {

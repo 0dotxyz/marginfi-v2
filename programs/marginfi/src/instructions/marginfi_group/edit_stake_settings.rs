@@ -1,3 +1,4 @@
+use crate::check;
 use crate::events::{EditStakedSettingsEvent, EditStakedSettingsFastEvent};
 use crate::ix_utils;
 use crate::state::staked_settings::StakedSettingsImpl;
@@ -6,7 +7,9 @@ use crate::state::staked_settings::StakedSettingsImpl;
 use crate::set_if_some;
 use crate::MarginfiError;
 use anchor_lang::prelude::*;
-pub use marginfi_type_crate::types::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
+pub use marginfi_type_crate::types::{
+    StakedBaseFeed, StakedSettingsEditConfig, StakedSettingsEditConfigFast, StakedSmoothedEntry,
+};
 use marginfi_type_crate::{
     constants::CIRCUIT_BREAKER_ENABLED,
     types::{MarginfiGroup, StakedSettings},
@@ -18,8 +21,18 @@ pub fn edit_staked_settings(
 ) -> Result<()> {
     ix_utils::check_no_durable_nonce(&ctx.accounts.instruction_sysvar)?;
     let mut staked_settings = ctx.accounts.staked_settings.load_mut()?;
+    let feed_before = (staked_settings.oracle, staked_settings.scope_base_feed());
 
     set_if_some!(staked_settings.oracle, settings.oracle);
+    match settings.base_feed {
+        Some(StakedBaseFeed::Pyth) => staked_settings.set_scope_base_feed(None),
+        Some(StakedBaseFeed::Scope { entry_index }) => {
+            staked_settings.set_scope_base_feed(Some(entry_index))
+        }
+        None => {}
+    }
+    let feed_changed = feed_before != (staked_settings.oracle, staked_settings.scope_base_feed());
+    apply_smoothed_entry(&mut staked_settings, settings.smoothed_entry, feed_changed)?;
 
     set_if_some!(
         staked_settings.asset_weight_init,
@@ -44,6 +57,40 @@ pub fn edit_staked_settings(
         settings
     });
 
+    Ok(())
+}
+
+/// Sets or clears the smoothed entry. Setting one requires a Scope base feed; which entry is the EMA
+/// rests with the admin, like the base entry (banks check it is readable when the settings are
+/// propagated), so it only has to be a nonzero entry other than the base entry. Switching the
+/// base feed to Pyth clears the entry; any other feed change (the Scope oracle account or its
+/// base entry) without an explicit `smoothed_entry` is rejected while one is set, so a stale entry
+/// never outlives the feed it was chosen for.
+fn apply_smoothed_entry(
+    staked_settings: &mut StakedSettings,
+    edit: Option<StakedSmoothedEntry>,
+    feed_changed: bool,
+) -> Result<()> {
+    match edit {
+        Some(StakedSmoothedEntry::Disabled) => staked_settings.set_scope_smoothed_entry(None),
+        Some(StakedSmoothedEntry::Scope { entry_index }) => {
+            let Some(base_entry) = staked_settings.scope_base_feed() else {
+                msg!("a smoothed entry needs a Scope base feed");
+                return err!(MarginfiError::InvalidOracleSetup);
+            };
+            check!(
+                entry_index != 0 && entry_index != base_entry,
+                MarginfiError::ScopeInvalidSmoothedEntry,
+                "the smoothed entry must be a nonzero entry other than the base entry"
+            );
+            staked_settings.set_scope_smoothed_entry(Some(entry_index));
+        }
+        None => check!(
+            !feed_changed || staked_settings.scope_smoothed_entry().is_none(),
+            MarginfiError::InvalidOracleSetup,
+            "set or disable `smoothed_entry` when changing the Scope oracle or base entry"
+        ),
+    }
     Ok(())
 }
 

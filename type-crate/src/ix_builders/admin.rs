@@ -564,6 +564,11 @@ impl ToAccountMetas for EditStakedSettings {
 }
 /// (slow governance_admin only) Edit the staked collateral settings for the group, other than
 /// the circuit breaker (see `edit_staked_settings_fast`).
+/// * `base_feed` - switch the SOL/USD source between the Pyth push oracle and a Scope entry;
+/// staked banks propagate as `StakedWithPythPush` / `StakedWithScope` accordingly
+/// * `smoothed_entry` - set (`Scope { entry_index }`) or disable the Scope smoothed entry.
+/// Switching `base_feed` to Pyth clears it; changing the Scope `oracle` / entry while one
+/// is set requires restating or disabling it.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]

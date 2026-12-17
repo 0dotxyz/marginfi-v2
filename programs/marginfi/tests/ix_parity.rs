@@ -3005,6 +3005,9 @@ fn all_builders_match_anchor() {
             data: marginfi::instruction::LendingPoolConfigureBankOracleScope {
                 oracle: key(20),
                 entry_index: 21u16,
+                setup: 22u8,
+                pt_start_price: Some(wi(23)),
+                smoothed_entry_index: Some(24u16),
             }
             .data(),
         };
@@ -3018,6 +3021,9 @@ fn all_builders_match_anchor() {
                 },
                 key(20),
                 21u16,
+                22u8,
+                Some(wi(23)),
+                Some(24u16),
             );
         assert_eq!(
             expected, actual,

@@ -311,7 +311,7 @@ pub fn bank_observation_keys(bank: &Bank) -> Vec<Pubkey> {
         OracleSetup::FixedKamino | OracleSetup::FixedDrift | OracleSetup::FixedJuplend => {
             vec![keys[1]]
         }
-        OracleSetup::StakedWithPythPush => {
+        OracleSetup::StakedWithPythPush | OracleSetup::StakedWithScope => {
             let onramp = if keys[3] != Pubkey::default() {
                 keys[3]
             } else if bank.integration_acc_1 != Pubkey::default() {
@@ -326,13 +326,22 @@ pub fn bank_observation_keys(bank: &Bank) -> Vec<Pubkey> {
         | OracleSetup::PythPushOracle
         | OracleSetup::SwitchboardPull
         | OracleSetup::Scope => vec![keys[0]],
-        OracleSetup::PythMSOL | OracleSetup::PythLST | OracleSetup::PTPyth => {
-            vec![keys[0], keys[1]]
-        }
+        // Pyth or Scope feed + Marinade State / SPL StakePool / Exponent vault
+        OracleSetup::PythMSOL
+        | OracleSetup::PythLST
+        | OracleSetup::PTPyth
+        | OracleSetup::ScopeMSOL
+        | OracleSetup::ScopeLST
+        | OracleSetup::ScopePT => vec![keys[0], keys[1]],
+        // Pyth or Scope feed + reserve/lending + Marinade State / SPL StakePool
         OracleSetup::KaminoMSOL
         | OracleSetup::JuplendMSOL
         | OracleSetup::KaminoLST
-        | OracleSetup::JuplendLST => vec![keys[0], keys[1], keys[2]],
+        | OracleSetup::JuplendLST
+        | OracleSetup::ScopeKaminoMSOL
+        | OracleSetup::ScopeJuplendMSOL
+        | OracleSetup::ScopeKaminoLST
+        | OracleSetup::ScopeJuplendLST => vec![keys[0], keys[1], keys[2]],
         OracleSetup::KaminoPythPush
         | OracleSetup::KaminoSwitchboardPull
         | OracleSetup::DriftPythPull
@@ -368,6 +377,22 @@ mod tests {
             (OracleSetup::JuplendMSOL, vec![keys[0], keys[1], keys[2]]),
             (OracleSetup::KaminoLST, vec![keys[0], keys[1], keys[2]]),
             (OracleSetup::JuplendLST, vec![keys[0], keys[1], keys[2]]),
+            (OracleSetup::ScopeMSOL, vec![keys[0], keys[1]]),
+            (OracleSetup::ScopeLST, vec![keys[0], keys[1]]),
+            (OracleSetup::ScopePT, vec![keys[0], keys[1]]),
+            (
+                OracleSetup::ScopeKaminoMSOL,
+                vec![keys[0], keys[1], keys[2]],
+            ),
+            (
+                OracleSetup::ScopeJuplendMSOL,
+                vec![keys[0], keys[1], keys[2]],
+            ),
+            (OracleSetup::ScopeKaminoLST, vec![keys[0], keys[1], keys[2]]),
+            (
+                OracleSetup::ScopeJuplendLST,
+                vec![keys[0], keys[1], keys[2]],
+            ),
         ] {
             bank.config.oracle_setup = setup;
             assert_eq!(bank_observation_keys(&bank), expected, "{setup:?}");

@@ -97,7 +97,11 @@ REMAINING_NOTES = {
         T22_TRANSFER_NOTE,
     ),
     **dict.fromkeys(
-        ["lending_pool_configure_bank_oracle", "lending_pool_set_oracle_price"],
+        [
+            "lending_pool_configure_bank_oracle",
+            "lending_pool_configure_bank_oracle_scope",
+            "lending_pool_set_oracle_price",
+        ],
         NEW_SETUP_NOTE,
     ),
     "lending_pool_handle_bankruptcy": (
