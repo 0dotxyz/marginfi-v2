@@ -211,10 +211,10 @@ describe("Deposit funds", () => {
       [account],
     );
 
-    // Four 300k balances and two 80k balances leave only 40k in the budget.
+    // Four 280k balances and four 60k balances leave only 40k in the budget.
     const stored = await banksClient.getAccount(account.publicKey);
     const data = Buffer.from(stored.data);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       const start = 8 + 32 + 32 + i * 104;
       data[start] = 1;
       Keypair.generate().publicKey.toBuffer().copy(data, start + 1);

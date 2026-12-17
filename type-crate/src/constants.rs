@@ -262,7 +262,7 @@ pub const MAX_COSTLY_POSITIONS: usize = 4;
 /// Estimated compute budget available to all active balances on an account.
 pub const POSITION_COST_BUDGET: u32 = 1_400_000;
 /// Applied to most regular P0 positions
-pub const POSITION_BASE_COST: u32 = 80_000;
+pub const POSITION_BASE_COST: u32 = 60_000;
 /// Applied to most integration positions
 pub const POSITION_SOMEWHAT_COSTLY_SURCHARGE: u32 = 120_000;
 /// Applied to Kamino, Jup and Staked positions

@@ -3021,14 +3021,14 @@ mod test {
     #[test]
     fn position_cost_classifies_bank_and_refreshes_only_cost_flags() {
         let mut bank = Bank::zeroed();
-        assert_eq!(position_cost(position_cost_flags(&bank)), 80_000);
+        assert_eq!(position_cost(position_cost_flags(&bank)), 60_000);
         for setup in [
             OracleSetup::PythLST,
             OracleSetup::PTPyth,
             OracleSetup::PythMSOL,
         ] {
             bank.config.oracle_setup = setup;
-            assert_eq!(position_cost(position_cost_flags(&bank)), 200_000);
+            assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
         }
         for tag in [
             ASSET_TAG_KAMINO,
@@ -3038,14 +3038,14 @@ mod test {
             ASSET_TAG_STAKED,
         ] {
             bank.config.asset_tag = tag;
-            // An integration with an expensive oracle still costs 300k, not 500k.
-            assert_eq!(position_cost(position_cost_flags(&bank)), 300_000);
+            // An integration with an expensive oracle still costs 280k, not 400k.
+            assert_eq!(position_cost(position_cost_flags(&bank)), 280_000);
         }
         bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
         let mut balance = Balance::empty_deactivated();
         balance.set_receivership_collateral(true);
         refresh_balance_cost_flags(&mut balance, &bank);
-        assert_eq!(position_cost(balance.flags), 320_000);
+        assert_eq!(position_cost(balance.flags), 300_000);
         assert!(balance.is_receivership_collateral());
         assert_ne!(balance.flags & BALANCE_COST_INITIALIZED, 0);
 
@@ -3053,7 +3053,7 @@ mod test {
         bank.config.oracle_setup = OracleSetup::Fixed;
         bank.update_flag(false, CIRCUIT_BREAKER_ENABLED);
         refresh_balance_cost_flags(&mut balance, &bank);
-        assert_eq!(position_cost(balance.flags), 80_000);
+        assert_eq!(position_cost(balance.flags), 60_000);
         assert!(balance.is_receivership_collateral());
         assert_eq!(
             balance.flags
@@ -3067,7 +3067,7 @@ mod test {
         let mut account = LendingAccount::zeroed();
         let mut bank = Bank::zeroed();
         for balance in account.balances.iter_mut().take(15) {
-            balance.active = 1; // Legacy uninitialized balances count 80k each.
+            balance.active = 1; // Legacy uninitialized balances count 60k each.
         }
         assert!(check_position_cost_budget(&account, &bank).is_ok());
 
@@ -3079,10 +3079,10 @@ mod test {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);
         }
-        assert!(check_position_cost_budget(&account, &bank).is_ok()); // exactly 1.4M
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 1.26M
         account.balances[6].active = 1;
         refresh_balance_cost_flags(&mut account.balances[6], &bank);
-        assert!(check_position_cost_budget(&account, &bank).is_err());
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.44M
 
         let existing_key = Pubkey::new_unique();
         account.balances[0].bank_pk = existing_key;
@@ -3100,27 +3100,23 @@ mod test {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);
         }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // exactly 1.4M
+        account.balances[4].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[4], &bank);
         bank.config.asset_tag = ASSET_TAG_DEFAULT;
         bank.config.oracle_setup = OracleSetup::Fixed;
-        for balance in account.balances.iter_mut().skip(4).take(2) {
-            balance.active = 1;
-            refresh_balance_cost_flags(balance, &bank);
-        }
-        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.44M
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.46M
 
         for balance in account.balances.iter_mut() {
             *balance = Balance::empty_deactivated();
         }
         bank.config.oracle_setup = OracleSetup::Fixed;
         bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
-        for balance in account.balances.iter_mut().take(13) {
+        for balance in account.balances.iter_mut().take(15) {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);
         }
-        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 14 x 100k
-        account.balances[13].active = 1;
-        refresh_balance_cost_flags(&mut account.balances[13], &bank);
-        assert!(check_position_cost_budget(&account, &bank).is_err());
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 16 x 80k
     }
 
     #[test]
