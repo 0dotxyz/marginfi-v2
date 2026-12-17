@@ -7,7 +7,7 @@ import {
   SystemProgram,
   Transaction,
 } from "@solana/web3.js";
-import { createMintToInstruction } from "@solana/spl-token";
+import { createMintToInstruction, createTransferInstruction } from "@solana/spl-token";
 import {
   bankrunContext,
   bankrunProgram,
@@ -35,10 +35,11 @@ import {
 } from "../../utils/user-instructions";
 import {
   addBankWithSeed,
+  closeBank,
   configureBankOracle,
   setFixedPrice,
 } from "../../utils/group-instructions";
-import { deriveBankWithSeed } from "../../utils/pdas";
+import { deriveBankWithSeed, deriveLiquidityVault } from "../../utils/pdas";
 import { assert } from "chai";
 import {
   assertBankrunTxFailed,
@@ -51,6 +52,7 @@ import {
 } from "@mrgnlabs/mrgn-common";
 import { logHealthCache, processBankrunTransaction } from "../../utils/tools";
 import { ProgramTestContext } from "../../utils/litesvm";
+import { setBankAssetShares } from "../../utils/bank-share-fixtures";
 import { refreshPullOraclesBankrun } from "../../utils/bankrun-oracles";
 import {
   CONF_INTERVAL_MULTIPLE_FLOAT,
@@ -223,6 +225,53 @@ describe("d15: Fixed Drift price bank", () => {
     );
     // UseSetOraclePrice
     assertBankrunTxFailed(result, 6132);
+  });
+
+  it("closes a Drift bank with destroyed shares, leaving its Drift position in place", async () => {
+    const seed = new BN(7743);
+    const mint = ecosystem.usdcMint.publicKey;
+    const [bank] = deriveBankWithSeed(bankrunProgram.programId, driftGroup.publicKey, mint, seed);
+    await processBankrunTransaction(ctx, new Transaction().add(
+      await makeAddDriftBankIx(groupAdmin.mrgnBankrunProgram, {
+        group: driftGroup.publicKey,
+        feePayer: groupAdmin.wallet.publicKey,
+        bankMint: mint,
+        integrationAcc1: usdcSpotMarket,
+        oracle: oracles.usdcOracle.publicKey,
+      }, { config: defaultDriftBankConfig(oracles.usdcOracle.publicKey), seed }),
+    ), [groupAdmin.wallet]);
+    await processBankrunTransaction(ctx, new Transaction().add(
+      ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+      await makeInitDriftUserIx(groupAdmin.mrgnBankrunProgram, {
+        feePayer: users[3].wallet.publicKey,
+        bank,
+        signerTokenAccount: users[3].usdcAccount,
+      }, { amount: USDC_INIT_DEPOSIT_AMOUNT }, 0),
+    ), [users[3].wallet]);
+
+    const driftUser = (await bankrunProgram.account.bank.fetch(bank)).integrationAcc2;
+    const positionBefore = await ctx.banksClient.getAccount(driftUser);
+    const [vault] = deriveLiquidityVault(bankrunProgram.programId, bank);
+    await processBankrunTransaction(ctx, new Transaction().add(
+      createTransferInstruction(users[3].usdcAccount, vault, users[3].wallet.publicKey, 7),
+    ), [users[3].wallet]);
+    const close = async (forceClose: boolean) => new Transaction().add(
+      await closeBank(groupAdmin.mrgnBankrunProgram, {
+        marginfiGroup: driftGroup.publicKey, bank, forceClose,
+        admin: groupAdmin.wallet.publicKey, mint, adminTokenAccount: groupAdmin.usdcAccount,
+      }),
+    );
+    await setBankAssetShares(ctx, bank, 10, 9);
+    const rejected = await processBankrunTransaction(ctx, await close(true), [groupAdmin.wallet], true);
+    assertBankrunTxFailed(rejected, 6078);
+    await setBankAssetShares(ctx, bank, 10, 10);
+    const before = await getTokenBalance(bankRunProvider, groupAdmin.usdcAccount);
+    await processBankrunTransaction(ctx, await close(false), [groupAdmin.wallet]);
+    assert.equal(await getTokenBalance(bankRunProvider, groupAdmin.usdcAccount) - before, 7);
+    assert.isNull(await ctx.banksClient.getAccount(bank));
+    assert.isNull(await ctx.banksClient.getAccount(vault));
+    const positionAfter = await ctx.banksClient.getAccount(driftUser);
+    assert.deepEqual(positionAfter.data, positionBefore.data);
   });
 
   it("(admin) add throwaway regular Token A bank + seed liquidity", async () => {

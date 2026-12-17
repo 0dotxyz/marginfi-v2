@@ -7,8 +7,8 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            commit_health_cache, is_signer_authorized, run_cb_price_gate, BankAccountWrapper,
-            LendingAccountImpl, MarginfiAccountImpl,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -268,6 +268,11 @@ pub fn kamino_withdraw<'info>(
             true,
         )?;
 
+        // Gate before the cache update can trip a halt on zero-weight collateral.
+        if marginfi_account.lending_account.has_liabilities() {
+            run_cb_price_gate_skip_zero_weight(&marginfi_account, &group, ctx.remaining_accounts)?;
+        }
+
         {
             let bank_loader = &ctx.accounts.bank;
             let mut bank = bank_loader.load_mut()?;
@@ -284,12 +289,6 @@ pub fn kamino_withdraw<'info>(
 
         // No-op in a flashloan: end flashloan writes the cache instead.
         commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
-
-        // Inline CB gate: a risk-carrying withdraw reverts if any involved bank's live price
-        // has jumped past the breach threshold; a liability-free withdraw skips it.
-        if marginfi_account.lending_account.has_liabilities() {
-            run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
-        }
     } else {
         // Note: the caller can simply omit risk accounts since the risk check is ignored here, in
         // that case the cache doesn't update and this does nothing.

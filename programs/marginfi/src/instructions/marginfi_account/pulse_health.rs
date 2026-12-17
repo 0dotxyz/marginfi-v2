@@ -154,6 +154,12 @@ pub fn lending_account_pulse_health<'info>(
         equity_flags_decisive = true;
     }
 
+    // Maintenance can also soft-zero an unusable oracle on zero-weight collateral. It runs after
+    // the initial pass, so include any ignored error it recorded in the final oracle status.
+    if health_cache.internal_err != 0 {
+        health_cache.set_oracle_ok(false);
+    }
+
     if liquidatable_flag_update == Some(0) {
         marginfi_account.liquidation_tagged_at = 0;
     }

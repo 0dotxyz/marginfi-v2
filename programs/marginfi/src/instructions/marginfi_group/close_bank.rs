@@ -21,15 +21,15 @@ use marginfi_type_crate::{
 };
 /// * force_close - (admin escape hatch) when `Some(true)`, skips the `CLOSE_ENABLED_FLAG` and
 ///   open-position checks. Intended for legacy pre-0.1.4 banks whose position count is
-///   non-authoritative. The zero-shares/zero-emissions checks are always enforced, so a bank still
-///   holding value can never be force-closed.
+///   non-authoritative. The zero owned shares/zero emissions checks are always enforced. Shares
+///   destroyed by `admin_close_bankrupt_account` belong to nobody and do not prevent closure.
 pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
     let asset_tag = ctx.accounts.bank.load()?.config.asset_tag;
     match asset_tag {
         ASSET_TAG_KAMINO => msg!("use close_bank_kamino"),
         ASSET_TAG_JUPLEND => msg!("use close_bank_juplend"),
         ASSET_TAG_SOLEND => msg!("closing Solend banks is not supported"),
-        // Drift too: the Drift user and its nominal init deposit stay on Drift.
+        // Drift too: its user and any position remain on Drift.
         _ => return sweep_and_close(ctx.accounts, force_close),
     }
     err!(MarginfiError::BankCannotClose)
@@ -60,8 +60,11 @@ pub(super) fn sweep_and_close(accounts: &CloseBank, force_close: Option<bool>) -
             "Only banks with no open positions can close"
         );
     }
+    // Destroyed shares belong to nobody, so they don't keep the bank open.
+    let owned_asset_shares =
+        I80F48::from(bank.total_asset_shares) - I80F48::from(bank.destroyed_asset_shares);
     check!(
-        I80F48::from(bank.total_asset_shares).is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
+        owned_asset_shares.is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD)
             && I80F48::from(bank.total_liability_shares)
                 .is_zero_with_tolerance(ZERO_AMOUNT_THRESHOLD),
         MarginfiError::BankCannotClose
@@ -81,7 +84,8 @@ pub(super) fn sweep_and_close(accounts: &CloseBank, force_close: Option<bool>) -
         "collect the program fees and premium before closing the bank"
     );
 
-    // With no shares left, whatever the vaults hold is surplus.
+    // No owned shares remain. Sweep all local vaults before Anchor closes the bank and discards
+    // its share accounting. Venue-specific close instructions redeem their positions first.
     let bank_key = accounts.bank.key();
     for (vault_type, vault, authority, authority_bump) in [
         (

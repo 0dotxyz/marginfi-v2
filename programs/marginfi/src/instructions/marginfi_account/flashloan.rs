@@ -7,15 +7,15 @@ use crate::{
     },
     prelude::*,
     state::marginfi_account::{
-        check_account_init_health_and_clear_tag, commit_health_cache, run_cb_price_gate,
-        LendingAccountImpl, MarginfiAccountImpl,
+        check_account_init_health_and_clear_tag, commit_health_cache,
+        run_cb_price_gate_skip_zero_weight, LendingAccountImpl, MarginfiAccountImpl,
     },
     state::premium::{MarginfiAccountPremiumImpl, PremiumScratch},
 };
 use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
 use marginfi_type_crate::{
-    constants::ix_discriminators::END_FLASHLOAN,
+    constants::ix_discriminators::native::END_FLASHLOAN,
     types::{
         HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
         ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
@@ -157,7 +157,7 @@ pub fn lending_account_end_flashloan<'info>(
     )?;
 
     if marginfi_account.lending_account.has_liabilities() {
-        run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+        run_cb_price_gate_skip_zero_weight(&marginfi_account, &group, ctx.remaining_accounts)?;
     }
 
     // The flashloan flag was cleared above, so this writes the cache for the final balances.

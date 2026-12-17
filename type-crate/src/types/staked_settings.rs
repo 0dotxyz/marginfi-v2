@@ -211,3 +211,100 @@ impl Default for StakedSettings {
         }
     }
 }
+
+/// Defaults applied to every staked collateral bank created under a group.
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Default)]
+pub struct StakedSettingsConfig {
+    pub oracle: Pubkey,
+
+    pub asset_weight_init: WrappedI80F48,
+    pub asset_weight_maint: WrappedI80F48,
+
+    pub deposit_limit: u64,
+    pub total_asset_value_init_limit: u64,
+
+    pub oracle_max_age: u16,
+    /// WARN: You almost certainly want "Collateral". Isolated makes the asset worthless as
+    /// collateral, which suits a staked collateral pool created for rewards only.
+    pub risk_tier: RiskTier,
+}
+
+/// Where staked banks read SOL/USD from: `Pyth` propagates them as `StakedWithPythPush`, `Scope`
+/// as `StakedWithScope`. Pair a switch with the matching `oracle` (Pyth push account or Scope
+/// `OraclePrices` account).
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StakedBaseFeed {
+    Pyth,
+    Scope { entry_index: u16 },
+}
+
+/// The time-weighted SOL/USD price staked banks use for initial margin. `Disabled` uses the spot
+/// price for both price types.
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StakedSmoothedEntry {
+    Disabled,
+    Scope { entry_index: u16 },
+}
+
+/// Optional overrides for an existing group's staked collateral defaults.
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Default)]
+pub struct StakedSettingsEditConfig {
+    pub oracle: Option<Pubkey>,
+
+    pub asset_weight_init: Option<WrappedI80F48>,
+    pub asset_weight_maint: Option<WrappedI80F48>,
+
+    pub deposit_limit: Option<u64>,
+    pub total_asset_value_init_limit: Option<u64>,
+
+    pub oracle_max_age: Option<u16>,
+    /// WARN: You almost certainly want "Collateral". Isolated makes the asset worthless as
+    /// collateral, making all outstanding accounts eligible to be liquidated.
+    pub risk_tier: Option<RiskTier>,
+    /// Switch the SOL/USD base feed between Pyth (`StakedWithPythPush`) and a Scope entry
+    /// (`StakedWithScope`). `None` leaves it unchanged.
+    pub base_feed: Option<StakedBaseFeed>,
+    /// Set or disable the Scope smoothed entry (a `PythLazerEMA` or `ScopeTwap*` slot of the base
+    /// feed entry). `None` leaves it unchanged.
+    pub smoothed_entry: Option<StakedSmoothedEntry>,
+    // `oracle_max_confidence` is not editable: staked banks price off the SOL oracle and use the
+    // default maximum.
+}
+
+/// Optional overrides for the circuit breaker settings that staked collateral banks inherit.
+#[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
+#[derive(Default)]
+pub struct StakedSettingsEditConfigFast {
+    pub circuit_breaker_enabled: Option<bool>,
+    pub cb_deviation_bps_tiers: Option<[u16; 3]>,
+    pub cb_tier_durations_seconds: Option<[u16; 3]>,
+    pub cb_escalation_window_mult: Option<u8>,
+    pub cb_ema_alpha_bps: Option<u16>,
+    pub cb_window_seconds: Option<u32>,
+    pub cb_window_max_up_bps: Option<u16>,
+    pub cb_window_max_down_bps: Option<u16>,
+}

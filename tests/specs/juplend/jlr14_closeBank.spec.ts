@@ -27,6 +27,7 @@ import { JUPLEND_STATE_KEYS } from "../../utils/juplend/test-state";
 import { defaultJuplendBankConfig } from "../../utils/juplend/types";
 import { closeBankJuplend } from "../../utils/juplend/user-instructions";
 import { processBankrunTransaction } from "../../utils/tools";
+import { setBankAssetShares } from "../../utils/bank-share-fixtures";
 
 const BANK_SEED = new BN(1401);
 const SEED_DEPOSIT = new BN(1_000_000);
@@ -98,6 +99,31 @@ describe("jlr14: Close JupLend bank with its position", () => {
       await getTokenBalance(bankRunProvider, addresses.fTokenVault),
       0,
     );
+    // A failed close must roll back redemption while any shares are still owned.
+    await setBankAssetShares(bankrunContext, addresses.bank, 10, 9);
+    const fTokensBefore = await getTokenBalance(bankRunProvider, addresses.fTokenVault);
+    const blocked = await processBankrunTransaction(
+      bankrunContext,
+      new Transaction().add(
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        await closeBankJuplend(groupAdmin.mrgnBankrunProgram, {
+          bank: addresses.bank,
+          mint,
+          adminTokenAccount: groupAdmin.usdcAccount,
+          pool,
+          fTokenVault: addresses.fTokenVault,
+          withdrawIntermediaryAta: addresses.withdrawIntermediaryAta,
+          claimAccount: addresses.claimAccount,
+        }),
+      ),
+      [groupAdmin.wallet],
+      true,
+    );
+    assertBankrunTxFailed(blocked, 6078);
+    assert.equal(await getTokenBalance(bankRunProvider, addresses.fTokenVault), fTokensBefore);
+    assert.isNull(await bankRunProvider.connection.getAccountInfo(addresses.withdrawIntermediaryAta));
+    // The seeded position represents the backing for shares purged from a bankrupt account.
+    await setBankAssetShares(bankrunContext, addresses.bank, 10, 10);
 
     const closed = [
       addresses.bank,
