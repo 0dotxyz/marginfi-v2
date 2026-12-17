@@ -57,16 +57,6 @@ pub enum BankCommand {
 pub fn dispatch(subcmd: BankCommand, global_options: &GlobalOptions) -> Result<()> {
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        match subcmd {
-            BankCommand::Get { .. }
-            | BankCommand::GetAll { .. }
-            | BankCommand::InspectPriceOracle { .. }
-            | BankCommand::DumpMetadata { .. } => (),
-            _ => super::get_consent(&subcmd, &profile)?,
-        }
-    }
-
     match subcmd {
         BankCommand::Get { bank } => {
             let bank_pk = bank

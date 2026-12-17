@@ -97,23 +97,6 @@ pub fn entry(opts: Opts) -> Result<()> {
     }
 }
 
-/// Prompt for an interactive confirmation. The user must type the active profile name to proceed.
-pub fn get_consent<T: std::fmt::Debug>(cmd: T, profile: &Profile) -> Result<()> {
-    let mut input = String::new();
-    println!("Command: {cmd:#?}");
-    println!("{profile:#?}");
-    println!(
-        "Type the name of the profile [{}] to continue",
-        profile.name
-    );
-    std::io::stdin().read_line(&mut input)?;
-    if input.trim() != profile.name {
-        println!("Aborting");
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
 /// Parse a bank pubkey from a CLI-supplied string. Symbol lookup is intentionally not supported.
 pub fn resolve_bank(input: &str) -> Result<Pubkey> {
     Pubkey::from_str(input).map_err(|_| anyhow::anyhow!("Invalid bank pubkey: {input}"))

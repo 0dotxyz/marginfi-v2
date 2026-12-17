@@ -202,13 +202,6 @@ pub enum AccountCommand {
 pub fn dispatch(subcmd: AccountCommand, global_options: &GlobalOptions) -> Result<()> {
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        match subcmd {
-            AccountCommand::Get { .. } | AccountCommand::List => (),
-            _ => super::get_consent(&subcmd, &profile)?,
-        }
-    }
-
     match subcmd {
         AccountCommand::List => processor::marginfi_account_list(profile, &config),
         AccountCommand::Use { account } => {

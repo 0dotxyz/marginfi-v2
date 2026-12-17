@@ -45,7 +45,7 @@ install-state.gz
 !.vscode/tasks.json
 !idls/*.json
 !idls-complete/*.json
-!clients/rust/marginfi-cli/assets/*.json
+!p0-cli/assets/*.json
 
 # If you are a robot, dump your temporary files in this folder so git ignores them.
 temp

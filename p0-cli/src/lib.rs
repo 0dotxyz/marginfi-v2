@@ -6,6 +6,7 @@ mod macros;
 pub mod output;
 mod processor;
 mod profile;
+mod review;
 mod utils;
 
 pub use entrypoint::*;

@@ -1,6 +1,6 @@
 [package]
 name = "p0-cli"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 
 [[bin]]
@@ -25,6 +25,7 @@ spl-associated-token-account = { workspace = true }
 
 anchor-client = { workspace = true }
 anchor-spl = { workspace = true, features = ["token_2022"] }
+anchor-lang-idl-spec = "0.1.0"
 
 # pythnet-sdk = { workspace = true }
 borsh = { workspace = true }

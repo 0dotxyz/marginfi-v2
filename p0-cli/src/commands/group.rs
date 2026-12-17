@@ -26,13 +26,6 @@ pub enum GroupCommand {
 pub fn dispatch(subcmd: GroupCommand, global_options: &GlobalOptions) -> Result<()> {
     let (profile, config) = super::load_profile_and_config(global_options)?;
 
-    if !global_options.skip_confirmation {
-        match subcmd {
-            GroupCommand::Get { .. } | GroupCommand::GetAll {} => (),
-            _ => super::get_consent(&subcmd, &profile)?,
-        }
-    }
-
     match subcmd {
         GroupCommand::Get { marginfi_group } => {
             processor::group_get(config, marginfi_group.or(profile.marginfi_group))
