@@ -313,8 +313,8 @@ impl Bank {
             return self.config.operational_state;
         }
 
-        match BankOperationalState::try_from_slice(&[self.cb_pre_break_state]) {
-            Ok(
+        match BankOperationalState::from_u8(self.cb_pre_break_state) {
+            Some(
                 state @ (BankOperationalState::KilledByBankruptcy
                 | BankOperationalState::Paused
                 | BankOperationalState::ReduceOnly
@@ -430,6 +430,21 @@ pub enum BankOperationalState {
 
 unsafe impl Zeroable for BankOperationalState {}
 unsafe impl Pod for BankOperationalState {}
+
+impl BankOperationalState {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Paused),
+            1 => Some(Self::Operational),
+            2 => Some(Self::ReduceOnly),
+            3 => Some(Self::KilledByBankruptcy),
+            4 => Some(Self::Uninitialized),
+            5 => Some(Self::ReduceOnlyWithBorrowingPower),
+            6 => Some(Self::CircuitBroken),
+            _ => None,
+        }
+    }
+}
 
 impl BankOperationalState {
     pub fn is_reduce_only(self) -> bool {
@@ -910,5 +925,24 @@ mod operational_state_tests {
                 BankOperationalState::Operational
             );
         }
+    }
+
+    #[test]
+    fn operational_state_from_u8_round_trips() {
+        for state in [
+            BankOperationalState::Paused,
+            BankOperationalState::Operational,
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::KilledByBankruptcy,
+            BankOperationalState::Uninitialized,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::CircuitBroken,
+        ] {
+            assert_eq!(BankOperationalState::from_u8(state as u8), Some(state));
+        }
+        assert_eq!(
+            BankOperationalState::from_u8(BankOperationalState::CircuitBroken as u8 + 1),
+            None
+        );
     }
 }
