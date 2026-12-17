@@ -1133,6 +1133,39 @@ pub fn get_health_components<'info>(
     price_mode: HealthPriceMode<'_>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
 ) -> MarginfiResult<(I80F48, I80F48)> {
+    get_health_components_with_spot(
+        marginfi_account,
+        group,
+        remaining_ais,
+        requirement_type,
+        health_cache,
+        price_mode,
+        premium_scratch,
+        &mut None,
+    )
+}
+
+/// Optionally calculate full Maintenance health alongside Initial health, reusing each bank's
+/// live oracle adapter. The independent Maintenance reconciliation matches a standalone pass.
+#[derive(Default)]
+struct SpotHealth {
+    assets: I80F48,
+    liabilities: I80F48,
+    error: Option<anchor_lang::error::Error>,
+    incomplete: bool,
+}
+
+#[inline(never)]
+fn get_health_components_with_spot<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+    requirement_type: RequirementType,
+    health_cache: &mut Option<&mut HealthCache>,
+    price_mode: HealthPriceMode<'_>,
+    premium_scratch: &mut Option<&mut PremiumScratch>,
+    spot_totals: &mut Option<&mut SpotHealth>,
+) -> MarginfiResult<(I80F48, I80F48)> {
     check!(
         !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN),
         MarginfiError::AccountInFlashloan
@@ -1145,6 +1178,11 @@ pub fn get_health_components<'info>(
         HealthPriceMode::Cached => (true, None, Clock::get()?),
         HealthPriceMode::Client(clock) => (false, None, clock),
     };
+    check!(
+        spot_totals.is_none()
+            || (!is_cached && matches!(requirement_type, RequirementType::Initial)),
+        MarginfiError::InternalLogicError
+    );
 
     let ignore_pt_emergency = marginfi_account.prices_through_pt_emergency();
 
@@ -1170,6 +1208,23 @@ pub fn get_health_components<'info>(
     )
     .reconcile();
     heap_restore(emode_checkpoint);
+
+    let maintenance_emode = if spot_totals.is_some() {
+        let checkpoint = heap_pos();
+        let config = EmodeConfigIterator::new(
+            lending_account,
+            remaining_ais,
+            false,
+            RequirementType::Maintenance,
+            same_asset_leverage_for_requirement(RequirementType::Maintenance, group),
+            None,
+        )
+        .reconcile();
+        heap_restore(checkpoint);
+        Some(config)
+    } else {
+        None
+    };
 
     // With an empty premium matrix every computable rate is 0 regardless of weights, so the
     // per-leg premium handling (incl. the ReduceOnly-leg derivation) is skipped entirely.
@@ -1302,6 +1357,55 @@ pub fn get_health_components<'info>(
                     position_index,
                     need_premium_price,
                 )?;
+            if let (Some(totals), Some(maintenance_emode)) =
+                (spot_totals.as_mut(), maintenance_emode.as_ref())
+            {
+                // Initial health can safely ignore unavailable collateral. Give that same
+                // unpriceable asset zero Maintenance credit too: this is a conservative lower
+                // bound, while preserving the existing ability to borrow against other assets.
+                let skipped_unpriceable_collateral = price_adapter_result.is_err()
+                    && asset_val == I80F48::ZERO
+                    && matches!(balance.get_side(), Some(BalanceSide::Assets));
+                totals.incomplete |= skipped_unpriceable_collateral;
+                if totals.error.is_none() && !skipped_unpriceable_collateral {
+                    // Defer a Maintenance error until after the Initial check, so an account
+                    // that fails both retains the original Initial rejection.
+                    let result = (|| -> MarginfiResult<()> {
+                        let (assets, liabilities, spot_price, _, _) =
+                            calc_weighted_value_for_balance(
+                                balance,
+                                &bank,
+                                &price_adapter_result,
+                                RequirementType::Maintenance,
+                                maintenance_emode,
+                                &mut None,
+                                position_index,
+                                false,
+                            )?;
+                        let premium = calc_premium_liab_value(
+                            balance,
+                            &bank,
+                            RequirementType::Maintenance,
+                            spot_price,
+                            clock.unix_timestamp as u64,
+                        )?;
+                        totals.assets = totals
+                            .assets
+                            .checked_add(assets)
+                            .ok_or_else(math_error!())?;
+                        totals.liabilities = totals
+                            .liabilities
+                            .checked_add(liabilities)
+                            .ok_or_else(math_error!())?
+                            .checked_add(premium)
+                            .ok_or_else(math_error!())?;
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        totals.error = Some(error);
+                    }
+                }
+            }
             (
                 asset_val,
                 liab_val,
@@ -1806,13 +1910,14 @@ fn check_account_health<'info>(
     reject_error: MarginfiError,
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
-) -> MarginfiResult {
+    spot_totals: &mut Option<&mut SpotHealth>,
+) -> MarginfiResult<(I80F48, I80F48)> {
     if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
         // Risk checks are skipped during flashloans
-        return Ok(());
+        return Ok((I80F48::ZERO, I80F48::ZERO));
     }
 
-    let (assets, liabs) = get_health_components(
+    let (assets, liabs) = get_health_components_with_spot(
         marginfi_account,
         group,
         remaining_ais,
@@ -1820,6 +1925,7 @@ fn check_account_health<'info>(
         health_cache,
         HealthPriceMode::Live { liq_cache: None },
         premium_scratch,
+        spot_totals,
     )?;
 
     let healthy = assets >= liabs;
@@ -1831,33 +1937,64 @@ fn check_account_health<'info>(
         return Err(error!(reject_error));
     }
 
-    check_account_risk_tiers(marginfi_account, remaining_ais)
+    check_account_risk_tiers(marginfi_account, remaining_ais)?;
+    Ok((assets, liabs))
 }
 
-/// Runs `check_account_init_health`, then clears the account's premium-growth tag if the account
-/// is also healthy at maintenance weights and real-time prices (the init pass uses EMA prices).
-/// If the maintenance pass errors, the tag stays and no error is returned. Inside a flashloan,
-/// where risk checks are skipped, the tag is left alone.
+/// Checks Initial health and, for risk-increasing owner actions with debt, requires Maintenance
+/// health at spot to be at least Initial health at EMA. The same Maintenance pass clears a
+/// liquidation tag when appropriate. Liquidators opt out of the spread gate; for them, an
+/// unavailable Maintenance price still leaves the tag in place without blocking liquidation.
 pub fn check_account_init_health_and_clear_tag<'info>(
     marginfi_account: &mut MarginfiAccount,
     group: &MarginfiGroup,
     remaining_ais: &'info [AccountInfo<'info>],
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    enforce_spot_health: bool,
 ) -> MarginfiResult {
-    check_account_init_health(
+    let enforce = enforce_spot_health
+        && marginfi_account.lending_account.has_liabilities()
+        && !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN);
+    let mut spot_totals = SpotHealth::default();
+    let mut collect_spot = if enforce {
+        Some(&mut spot_totals)
+    } else {
+        None
+    };
+    let (initial_assets, initial_liabs) = check_account_health(
         marginfi_account,
         group,
         remaining_ais,
+        RequirementType::Initial,
+        MarginfiError::RiskEngineInitRejected,
         health_cache,
         premium_scratch,
+        &mut collect_spot,
     )?;
-    if marginfi_account.liquidation_tagged_at == 0
-        || marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN)
-    {
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
         return Ok(());
     }
-    if let Ok((assets, liabs)) = get_health_components(
+    if !enforce && marginfi_account.liquidation_tagged_at == 0 {
+        return Ok(());
+    }
+    if enforce {
+        if let Some(error) = spot_totals.error {
+            return Err(error);
+        }
+        let (assets, liabs) = (spot_totals.assets, spot_totals.liabilities);
+        let initial_health = initial_assets
+            .checked_sub(initial_liabs)
+            .ok_or_else(math_error!())?;
+        let maintenance_health = assets.checked_sub(liabs).ok_or_else(math_error!())?;
+        check!(
+            maintenance_health >= initial_health,
+            MarginfiError::OracleMaxSpotEmaSpreadExceeded
+        );
+        if !spot_totals.incomplete && assets > liabs {
+            marginfi_account.liquidation_tagged_at = 0;
+        }
+    } else if let Ok((assets, liabs)) = get_health_components(
         marginfi_account,
         group,
         remaining_ais,
@@ -1889,7 +2026,9 @@ pub fn check_account_init_health<'info>(
         MarginfiError::RiskEngineInitRejected,
         health_cache,
         premium_scratch,
+        &mut None,
     )
+    .map(|_| ())
 }
 
 /// Maintenance health check: like [`check_account_init_health`] but against the MAINTENANCE
@@ -1911,7 +2050,9 @@ pub fn check_account_maint_health<'info>(
         MarginfiError::WorseHealthPostExecution,
         health_cache,
         premium_scratch,
+        &mut None,
     )
+    .map(|_| ())
 }
 
 /// Post-liquidation invariant using the heap-reuse health calculator.

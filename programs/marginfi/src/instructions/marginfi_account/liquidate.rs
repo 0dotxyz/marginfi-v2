@@ -717,6 +717,7 @@ fn check_liquidator_health_and_refresh_premium<'info>(
         liquidator_remaining_accounts,
         &mut None,
         &mut Some(&mut premium_scratch),
+        false,
     )?;
     liquidator_marginfi_account.update_premium_snapshots(group, &premium_scratch, now, true)?;
 

@@ -94,6 +94,22 @@ For health calculations, the protocol applies a price bias:
 
 This ensures health calculations are conservative even when oracle prices are uncertain.
 
+### Account-wide spot and EMA health
+
+After a borrow, withdrawal, or flashloan that leaves an account with debt, the account must pass
+Initial health at EMA prices and its Maintenance health at spot prices must be at least its Initial
+health. Both are the full account values, including their respective weights, confidence bands,
+e-mode, and projected liability premiums. Gains and losses on different balances can offset each
+other. A healthy account can still be rejected if its spot Maintenance health is lower than its
+EMA Initial health. There is no separate spread tolerance or per-position spread limit.
+
+This check runs a live Maintenance valuation. If an unavailable collateral oracle was already
+skipped by Initial health, that collateral also receives zero Maintenance credit; this is a
+conservative lower bound rather than a full Maintenance valuation. Other Maintenance pricing
+errors fail the action. Repays and deposits do not run this check. Withdrawals with no remaining
+debt skip it. Liquidation is not subject to the check, although ending a flashloan with debt is.
+Order execution and rebalance have their own checks and do not use this one.
+
 ## Risk Tiers
 
 | Tier | Value | Effect |
