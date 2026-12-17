@@ -77,8 +77,8 @@ pub trait RebalanceRecordImpl {
     /// Record every referenced bank's start underlying-token amount and order tag + the declared
     /// moves, and snapshot every non-empty active balance NOT in the referenced set, so
     /// `end_rebalance` can reconcile the moves against real token deltas, prove conservation, and
-    /// prove untouched balances kept side and shares. The referenced set is the order's whole
-    /// allowlist, so a bank no move touches is still recorded and must return a zero net delta.
+    /// prove untouched balances kept side and shares. The referenced set is every allowlisted bank
+    /// that takes part, so a bank no move touches is still recorded and must show a zero net delta.
     fn initialize(
         &mut self,
         order: Pubkey,

@@ -1202,8 +1202,8 @@ impl MarginfiAccountFixture {
         )
     }
 
-    /// Build `start_rebalance`. `ref_banks` are the order's allowlisted banks in index order, each
-    /// going in `remaining_accounts` as `[bank] [token_reserve?] [rewards] [oracles]`.
+    /// Build `start_rebalance`. `ref_banks` are all allowed banks in remaining-account order, each
+    /// as `[bank] [token_reserve?] [rewards] [oracles]`. Move indices skip emergency venues.
     pub async fn make_rebalance_start_ix(
         &self,
         ref_banks: Vec<RebalanceBankMeta>,
@@ -1235,7 +1235,7 @@ impl MarginfiAccountFixture {
         ix
     }
 
-    /// Build `end_rebalance`. After the referenced-bank blocks (same order as start), the post-move
+    /// Build `end_rebalance`. After the participating bank blocks recorded at start, the post-move
     /// health observation set is appended: all referenced banks, minus any in `emptied` (fully drained
     /// sources that are no longer active balances).
     pub async fn make_rebalance_end_ix(

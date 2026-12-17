@@ -103,9 +103,10 @@ impl ToAccountMetas for MarginfiAccountEndRebalance {
 /// conservation, untouched balances, and health; the order persists. The keeper tip is escrowed
 /// into the record and paid later via `settle_rebalance_tip`.
 ///
-/// Remaining accounts: the same bank blocks as `marginfi_account_start_rebalance`, in the same
-/// order, then each active bank followed by its oracle and integration accounts, for the health
-/// check.
+/// Remaining accounts: the participating bank blocks recorded by
+/// `marginfi_account_start_rebalance`, in the same order (excluding banks whose venues were in
+/// emergency at start), then each active bank followed by its oracle and integration accounts, for
+/// the health check.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -258,8 +259,9 @@ impl ToAccountMetas for MarginfiAccountSettleRebalanceTip {
 /// (defeats cross-tx rate manipulation); otherwise refunds the tip to the fee pool. Closes the
 /// record, returning its rent to the recorded keeper.
 ///
-/// Remaining accounts: the same bank blocks as `marginfi_account_start_rebalance`, in the same
-/// order, without the reward accounts.
+/// Remaining accounts: the participating bank blocks recorded by
+/// `marginfi_account_start_rebalance`, in the same order (excluding banks whose venues were in
+/// emergency at start), without the reward accounts.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
@@ -322,9 +324,10 @@ impl ToAccountMetas for MarginfiAccountStartRebalance {
 /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
 /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden.
 ///
-/// Remaining accounts: one block per bank in the order's allowlist; `moves` refer to blocks by
-/// index. Each block is the bank, then JupLend's `TokenReserve` for JupLend banks, then the venue's
-/// reward accounts, then the bank's oracle and integration accounts.
+/// Remaining accounts: one block per bank in the order's allowlist. `moves` index the ordered
+/// blocks after excluding banks whose venues are in emergency. Each block is the bank, then
+/// JupLend's `TokenReserve` for JupLend banks, then the venue's reward accounts, then the bank's
+/// oracle and integration accounts.
 ///
 /// The returned instruction does not include remaining accounts.
 #[allow(clippy::too_many_arguments)]
