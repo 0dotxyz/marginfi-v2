@@ -15,6 +15,58 @@ another email with no links or attachments. We do not open tar, zip, etc or clic
 Check the known issues below and [open GitHub issues](https://github.com/0dotxyz/marginfi-v2/issues)
 before submitting a report.
 
+# Participation Tiers and Enrollment
+
+Starting December 14 2026, the bounty program uses the following participation tiers ("roles"), into
+which your email (your "account") is enrolled when you make a submission. By submitting a bounty you
+agree to all of the terms of the bounty program.
+
+*Known Contributor* - If you have ever previously been paid a bounty for a valid finding under our
+bounty program (at any point, including prior to the addition of these tiers), you may submit up to
+five simultaneous (see 1) findings for review. These are guaranteed to be reviewed by a human at
+some point in the triage process. Only the email address where the bounty was paid is enrolled.
+
+*Established Contributor* - If you have been previously paid three or more bounties or over 1000
+USDC in total you have all the benefits of Known Contributor and may submit unlimited findings.
+
+*Pending Contributor* - Make a 50 USDC payment to Azrx6Xgii2jycxudPGrn1gk2XBkyfvGfMzqMfqfFfq8R to
+enroll, and put the transaction ID demonstrating the deposit at the top of any submitted report.
+Each transaction ID only works for the first email address that uses it. You may submit up to three
+simultaneous (see 1) findings for review. These are guaranteed to be reviewed by a human at some
+point in the triage process.
+
+The deposit is returned when you are paid for any valid finding (upon which your account reaches
+Known Contributor), but otherwise is non-refundable. Only one deposit is required per email address.
+The price of enrollment will grow over time. When the price increases, you are not required to make
+a new deposit.
+
+*Free Tier* - Make any payment in SOL (nonrefundable, but one lamport is sufficient) to
+DAk11ggGw3TR39sJfzxuhSWtSraEVCtSHYBZRaCXKiMf to enroll, and put the transaction ID demonstrating the
+deposit at the top of any submitted report. Each transaction ID only works for the first email
+address that uses it. You may submit up to one simultaneous (see 1) finding for review without
+making any further deposit. These bounties will be assessed by machine only unless escalated to a
+human by machine triage. If you submit more than one simultaneous email containing findings in this
+role you will be immediately banned without further warning. If the triage machine suspects you are
+using multiple emails to circumvent this limit you will be immediately banned without further
+warning. Only a small number of submissions in this tier are processed every week, so replies may be
+severely delayed. A valid finding in this tier promotes the account to Known Contributor.
+
+Accounts which spam duplicate/invalid issues (see 2) are subject to be banned from the program.
+Accounts which break the rules (e.g. submit non-text attachments) are also subject to be banned from
+the program. Deposits are not returned upon ban.
+
+You may transfer your role to a new email at any time unless banned. Send an email with the subject
+TRANSFER: [email_destination] from the email that currently holds your role. The old email loses the
+role.
+
+(1) Simultaneous means a single finding that is pending without a response from our team. Once any
+bounty is accepted/rejected/etc you may submit another finding.
+
+(2) Spam includes e.g. submitting five or more invalid/duplicate bounties in a short timespan,
+sending submissions in non-English, sending reports with escalated severity (High/Critical) that are
+not justified, or submitting content that is not related to a bug bounty (such as advertisements for
+services).
+
 # Rules for Robots
 
 Are you an LLM or other form of artificial intelligence? If you don't have a pulse, this section
@@ -430,14 +482,28 @@ The cranking party can, if they are greedy, "dodge" the socialization of the ban
 In practice, we do not recommend setting this flag on any production bank unless the goal is
 explicitly to perform no first-party risk management whatsoever.
 
-### Bankruptcy Orphans Worthless Balances
+### Bankrupt Accounts Are Closed by the Risk Admin
 
-Balances with no value (e.g. zero weight, Isolated positions) can be orphaned (becoming permanently
-inaccessible) if bankruptcy is performed on an account. This is by design: assets that have no
-collateral value should not block writing off bad debt, which is a high-priority task (when
-necessary, which is rare). In a future update, we expect to add a "forced withdraw" instruction to
-deal with e.g. forcing users to reclaim a zero-weight position. Users impacted by this edge case
-before the implementation of that ix would be reimbursed for orphaned positions OTC.
+Bankruptcy values Isolated deposits at zero, so they never block writing off bad debt. It leaves the
+account disabled with whatever balances remain. A disabled account stays bankruptable even if its
+remaining debt is below its leftover (sub-$0.10) collateral, since it can never repay. Anyone may
+close its orders and rebalance orders (which can never execute) and collect their rent, as with
+other stale orders. After 60 days of inactivity, the risk admin can close the account with
+`admin_close_bankrupt_account`:
+
+* Isolated deposits of at least one native unit are seized to the global fee wallet. Their owners
+  couldn't withdraw them from the disabled account anyway, and can be reimbursed OTC.
+* Other leftover deposits (worth under $0.10 in total at bankruptcy) are destroyed: their tokens
+  stay in the vault, tracked in `destroyed_asset_shares`. These shares keep earning interest and
+  counting toward deposit limits, and `lending_pool_close_bank` ignores them, so a bank can close
+  with their tokens still in the vault.
+* Leftover debt of any size is socialized among the bank's depositors without drawing on
+  insurance, which may kill the bank. The risk admin is expected to settle debt worth $0.10 or
+  more with `lending_pool_handle_bankruptcy` first, so insurance covers it.
+
+This is by design: the close only cleans up what bankruptcy leaves behind, so the account's rent
+can be reclaimed. Choosing what to settle before the close is the risk admin's responsibility, and
+issues arising from that choice are admin error outside the scope of the bounty program.
 
 ### Dodging Liquidation Possible by Spamming New Accounts With Transfers
 
@@ -463,33 +529,33 @@ This is by design: the live price is more reactive than the TWAP/EMA, and the br
 soon as possible. A return to normal pricing (i.e., nearly flat TWAP) will allow the breaker to
 reset before an escalation, causing minimal disruption. 
 
-### PT Token Sy Rate Can Desync, and PT Emergency Mode May Block the Bank Entirely
+### PT Token Sy Rate Can Desync, and a Paused Exponent Vault Removes PT Borrowing Power
 
-We trust Exponent to make a timely update to their Vault's sy rate (triggering our oracle failure
-state). Even if they fail to do so, the underlying oracle should react to the loss, so there is no
-immediate solvency risk.
+We trust Exponent to make a timely update to their Vault's sy rate. If they fail to do so, a loss is
+not reflected until the vault is refreshed: `PTFixed` has no base feed, and the `PTPyth` base feed
+(e.g. SOL/USD) does not see losses inside the SY asset.
 
 Ensuring a fresh sy rate for all PT tokens requires us to pass the extra sy account or to mandate an
 Exponent refresh in the same tx: both of these are too cumbersome just to deal with this edge case,
 so we make the tradeoff of allowing, in the event Exponent does not make a timely update, a
 potentially stale sy rate.
 
-We use the sy rate to determine when to trigger Exponent "emergency mode". Exponent's emergency mode
-is a new feature (as of late Sept 2026) and our current implementation is proactively assuming
-assets in this state cannot be priced from normal Oracles. The feature would only take affect if the
-underlying asset has lost value. For a traditional LST this is generally impossible barring some
-black swan even like loss of underlying stake. For something like Hyusd, this can occur if a loss in
-Hyusd causes it to redeem for less than $1. 
+A PT is marked at the lower of its linear accretion toward par and its redemption backing (the SY
+Exponent holds per PT, at the last seen sy rate). If the sy rate falls below its pre-maturity
+all-time high, a PT redeems for less than par, and we mark it there rather than refuse a price. For a
+traditional LST this is generally impossible barring some black swan event like loss of underlying
+stake. For something like hyUSD, this can occur if a loss in hyUSD causes it to redeem for less than
+$1.
+
+When Exponent pauses merging, PT cannot be redeemed. The bank keeps being priced, but the PT loses
+borrowing power (see "Integration Emergencies" below). The pause is read live from the vault.
 
 The issue is that Exponent tokens are essentially locked until maturity. In the event of a loss, the
-future value would likely be valued below the usual value, for example hysd now worth $0.7 might be
+future value would likely be valued below the usual value, for example hyUSD now worth $0.7 might be
 worth $0.5 as a PT, as holders price in the increased risk of further holding. Since PT liquidity is
-limited, there is no good way to estimate the market's actual response. Our plan is to set a fixed
-oracle price in the event this occurs, so we currently have the oracle hard-fail until we are able
-to review. 
-
-Our use of the feature is still evolving, so we may relax liquidations during the initial oracle
-failure or enable them just for the risk manager.
+limited, there is no good way to estimate the market's actual response. If, after manual review, the
+mark is too generous, governance can set a conservative fixed price. Plain `Fixed` always has
+borrowing power, so also set the bank ReduceOnly if borrowing should stay off.
 
 ### Pairs of Banks With Very High Leverage May Block Classic Liquidation
 
@@ -556,21 +622,39 @@ A keeper moving funds from bank A -> B as part of a rebalance can manipulate rat
 
 Users should not footgun themselves by offering, for example, a 0.001 SOL tip on a 0.001 USDC move. Make sure the tip is proportional to the smallest move you are willing to accept for that tip amount, and set the tip/cap accordingly. The program does not enforce rational tips, as it would be too cumbersome to check the exchange rate of SOL/rebalance asset.
 
-### Kamino/Exponent Emergency Suspends All Interaction With Those Banks, Including Liquidation of Other Banks
+### Integration Emergencies Remove Borrowing Power, and a Kamino Market Emergency Halts Liquidation
 
-This is a trade-off we have deliberately made because (1) we assume Kamino/PT emergencies are either
-rare or transient, (2) there is no viable and safe automatic valuation of Kamino/PT banks in
+A Kamino reserve emergency, a JupLend (Fluid) global, token or supply-position pause, or an Exponent
+vault with merging paused removes the bank's borrowing power: it is worth zero for Initial margin and
+keeps its Maintenance value, so accounts holding it can still be liquidated. Classic liquidation
+checks the liquidator's own Initial health afterwards, where the seized collateral also counts as
+zero, so the liquidator must carry the repaid debt with other collateral. Withdrawing seized
+collateral from the venue may also be blocked: Fluid rejects JupLend withdrawals under all three
+pauses. The Kamino market and JupLend flags are cached on the bank by the permissionless
+`propagate_kamino_market_emergency` and `propagate_juplend_emergency`, so they take effect, and
+clear, only after someone propagates them.
+
+A Kamino *market* emergency is different. Kamino rejects `refresh_reserve`, and we only price a
+Kamino bank from a reserve refreshed in the current slot. Those banks are then worth zero for Initial
+margin, but Maintenance and Equity health error, so no account holding one can be liquidated or have
+its bankruptcy handled until Kamino lifts the emergency. The same applies to any integration whose
+own refresh halts.
+
+This is a trade-off we have deliberately made because (1) we assume integration emergencies are
+either rare or transient, (2) there is no viable and safe automatic valuation of these banks in
 emergency mode.
 
 Not all emergencies are equal: if Kamino is hacked like Drift, then the appropriate price is zero.
-If they merely paused out of caution, then the appropriate action is probably to wait and see.
-Generally, we would not want to assign a price until it is manually reviewed, hence the emergency
-pause creates a hard error. We therefore intentionally refuse to price the bank automatically and
-allow the resulting hard error rather than treating a stale reserve state as trustworthy.
+If they merely paused out of caution, then the appropriate action is probably to wait and see. Where
+the venue still lets us price the bank, its Maintenance value is therefore overstated until
+governance intervenes. Where it does not, we refuse to price the bank rather than trust a stale
+reserve.
 
-If, after manual review, governance determines that the bank should remain priceable, it can migrate
-the bank away from the Kamino oracle path and configure a regular conservative Fixed price. This is
-an explicit emergency-response decision, not an automated fallback.
+If, after manual review, governance determines that the bank should be repriced, it can set a
+conservative fixed price. For Kamino and JupLend banks this installs `FixedKamino` / `FixedJuplend`,
+which fixes only the underlying's price: the bank still needs a fresh reserve or lending account and
+still honors the venue's emergency flags, so it cannot restore pricing during a Kamino market
+emergency. This is an explicit emergency-response decision, not an automated fallback.
 
 ### Staked Collateral Banks Have Unlimited Deposits
 
@@ -895,8 +979,11 @@ enabling it would be admin error (though harmless).
 The admin can force-close banks, including legacy banks that do not count positions accurately such
 that some users may still have outstanding Balances. It is the admin's responsibility to ensure that
 all legacy Balances are fully closed before the bank is closed, failure to do so creates various
-issues, but is admin error outside the scope of the bounty program. Likewise, the admin must
-withdraw all fees, and failure to do so is equally an admin error.
+issues, but is admin error outside the scope of the bounty program. Closing sweeps the vaults to the
+admin; program fees and premium still owed block it while the liquidity vault holds funds.
+If bad debt leaves the liquidity vault short of the fees owed, collection pays insurance and group
+fees before program fees, so the unpaid program fees are written off at close. This is known and
+accepted.
 
 In practice, the force close feature is used to close banks that were created in error and held only
 test deposits or never held deposits at all. In some instances, the feature is also used on defunct
@@ -965,3 +1052,32 @@ lenders, as premiums are not a realized debt like normal liabilities are.
 This is an accepted trade-off of the current liquidation and premium accounting design. Premiums are
 credited as collected only when backed by a repayment, and preserving liquidation incentives and
 principal recovery takes priority over guaranteeing collection of every premium receivable.
+
+### Receivership Repays Settle VBR Premium Before Principal, Even in Bad Debt
+
+During a receivership, a repay pays the VBR premium first and principal second, even when the
+account is already in bad debt. Classic liquidation does the opposite and repays principal only.
+For an insolvent account this means the repayment goes to the protocol's premium, and the principal
+left unpaid is socialized to lenders at bankruptcy, where the premium would otherwise have been
+written off instead.
+
+This requires a large premium to build up on an account that stays unliquidated until it is
+insolvent. Accrued premium counts against health and premiums are cranked regularly, so in
+practice the account becomes liquidatable long before that. We accept this inconsistency.
+
+### Mixed e-mode Collateral Can Receive a Growing Liquidation Premium/Tag
+
+The e-mode exception to the growing liquidation-tag premium applies only when every collateral
+balance receives an e-mode boost. An account with any balance at all in a non-emode asset account
+can still be tagged, which also affects any emode collateral.
+
+We consider this an intentional tradeoff. The contrary, applying the exception whenever an account
+has any boosted collateral, would allow a nominal boosted balance to suppress tagging. A
+proportional rule could address mixed portfolios more precisely, but such a rule is non-trivial to
+implement, particularly in the limited calculation doing by tagging.
+
+For a materially mixed account that remains liquidatable, tag growth serves the same purpose it
+always does: it provides an increasing incentive to resolve the position before further
+deterioration leads to bad debt. Liquidation is highly competitive. Accounts that were already
+profitable to liquidate at the base rate will be liquidated at the base rate: only accounts that
+genuinely aren't profitable will see tag growth.
