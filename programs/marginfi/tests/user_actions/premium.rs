@@ -1842,6 +1842,111 @@ async fn premium_borrow_rejected_when_collateral_oracle_stale() -> anyhow::Resul
     Ok(())
 }
 
+/// A stale oracle on collateral with no non-zero pair rate against the debt cannot change the
+/// premium rate (it is 0 whatever the prices), so it must not block a premium-active borrow:
+/// the stale leg is soft-skipped exactly as it would be without premium. Once the same
+/// collateral is tagged into a pair, the outage blocks the borrow again.
+#[tokio::test]
+async fn premium_borrow_allowed_when_stale_collateral_has_no_pair() -> anyhow::Result<()> {
+    use marginfi::errors::MarginfiError;
+
+    let test_f = TestFixture::new(Some(TestSettings {
+        banks: vec![
+            TestBankSetting {
+                mint: BankMint::Usdc,
+                config: Some(BankConfig {
+                    interest_rate_config: zero_interest_config(),
+                    ..*DEFAULT_USDC_TEST_BANK_CONFIG
+                }),
+            },
+            TestBankSetting {
+                mint: BankMint::Sol,
+                config: Some(BankConfig {
+                    asset_weight_init: I80F48!(1).into(),
+                    ..*DEFAULT_SOL_TEST_BANK_CONFIG
+                }),
+            },
+            TestBankSetting {
+                mint: BankMint::SolEquivalent,
+                config: Some(BankConfig {
+                    asset_weight_init: I80F48!(1).into(),
+                    ..*DEFAULT_SOL_EQUIVALENT_TEST_BANK_CONFIG
+                }),
+            },
+        ],
+        protocol_fees: false,
+    }))
+    .await;
+    advance_clock(&test_f, 1_700_000_000).await;
+
+    let group_f = &test_f.marginfi_group;
+    let usdc_bank_f = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank_f = test_f.get_bank(&BankMint::Sol);
+    let sol_eq_bank_f = test_f.get_bank(&BankMint::SolEquivalent);
+
+    // The pair exists and USDC is premium-active, but SOL and SolEq stay untagged.
+    group_f
+        .try_configure_group_premium(entry(TAG_SOL, TAG_STABLE, 1.0))
+        .await?;
+    group_f
+        .try_configure_bank_premium(usdc_bank_f, TAG_STABLE, true)
+        .await?;
+
+    let lender = test_f.create_marginfi_account().await;
+    let lender_usdc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(100_000)
+        .await;
+    lender
+        .try_bank_deposit(lender_usdc.key, usdc_bank_f, 100_000, None)
+        .await?;
+
+    let borrower = test_f.create_marginfi_account().await;
+    let borrower_sol = test_f
+        .sol_mint
+        .create_token_account_and_mint_to(1_000)
+        .await;
+    borrower
+        .try_bank_deposit(borrower_sol.key, sol_bank_f, 999, None)
+        .await?;
+    let borrower_sol_eq = test_f
+        .sol_equivalent_mint
+        .create_token_account_and_mint_to(1_000)
+        .await;
+    borrower
+        .try_bank_deposit(borrower_sol_eq.key, sol_eq_bank_f, 999, None)
+        .await?;
+
+    // The SOL oracle goes stale; SolEq alone covers the borrow.
+    advance_clock_with_feeds(&test_f, 3_600, &[PYTH_USDC_FEED, PYTH_SOL_EQUIVALENT_FEED]).await;
+
+    let borrower_usdc = test_f.usdc_mint.create_empty_token_account().await;
+    borrower
+        .try_bank_borrow(borrower_usdc.key, usdc_bank_f, 100)
+        .await?;
+    let account = borrower.load().await;
+    let rate = snapshot_percent(usdc_balance(&account, &usdc_bank_f.key));
+    assert_eq!(
+        rate, 0.0,
+        "no collateral has a non-zero pair: rate must stay 0"
+    );
+
+    // Tag the still-stale SOL into the pair: now the outage can skew the rate, so it blocks.
+    group_f
+        .try_configure_bank_premium(sol_bank_f, TAG_SOL, true)
+        .await?;
+    let res = borrower
+        .try_bank_borrow(borrower_usdc.key, usdc_bank_f, 100)
+        .await;
+    assert!(
+        res.is_err(),
+        "stale tagged collateral must block the borrow"
+    );
+    assert_custom_error!(res.unwrap_err(), MarginfiError::PremiumSnapshotUnavailable);
+
+    Ok(())
+}
+
 /// Clearing a liability without closing the balance (exact-amount repay, liquidation flips)
 /// must clear the rate snapshot too: a re-borrow on the still-active balance would otherwise
 /// accrue premium across the entire debt-free gap at the stale rate.
