@@ -519,6 +519,13 @@ mod tests {
             I80F48::from_num(0.6),
             I80F48::from_num(1e-7)
         );
+        // An Initial reconciliation also carries the Maintenance weight, for the spot/EMA spread
+        // check
+        assert_eq_with_tolerance!(
+            reconciled.entries[0].maint_asset_weight,
+            I80F48::from_num(0.75),
+            I80F48::from_num(1e-7)
+        );
 
         let reconciled = reconcile_emode_configs(
             vec![config1, config2, config3],
@@ -529,6 +536,11 @@ mod tests {
         assert_eq!(reconciled.entries[0].collateral_bank_emode_tag, 101);
         assert_eq_with_tolerance!(
             reconciled.entries[0].asset_weight,
+            I80F48::from_num(0.75),
+            I80F48::from_num(1e-7)
+        );
+        assert_eq_with_tolerance!(
+            reconciled.entries[0].maint_asset_weight,
             I80F48::from_num(0.75),
             I80F48::from_num(1e-7)
         );

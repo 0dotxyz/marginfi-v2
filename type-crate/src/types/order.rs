@@ -36,15 +36,21 @@ pub enum OrderTrigger {
     StopLoss {
         threshold: WrappedI80F48,
         max_slippage: u32,
+        /// See `Order::max_spread`
+        max_spread: u32,
     },
     TakeProfit {
         threshold: WrappedI80F48,
         max_slippage: u32,
+        /// See `Order::max_spread`
+        max_spread: u32,
     },
     Both {
         stop_loss: WrappedI80F48,
         take_profit: WrappedI80F48,
         max_slippage: u32,
+        /// See `Order::max_spread`
+        max_spread: u32,
     },
 }
 
@@ -63,7 +69,16 @@ pub struct Order {
     pub created_at: i64,
     /// * a %, as u32, out of 100%, e.g. 50% = .5 * u32::MAX
     pub max_slippage: u32,
-    pub pad0: [u8; 4],
+    /// The most an executor may gain from the gap between spot prices and EMAs, as a share of the
+    /// order's net value at the EMA: collateral whose spot is above its EMA, or debt whose spot is
+    /// below its EMA (principal and accrued premium). Execution fails while the gap is larger.
+    /// Only the spot/EMA gap counts: order values are also confidence-biased (collateral at the
+    /// EMA minus 2.12 times its confidence, debt plus it), and the executor may keep that band on
+    /// what it trades as well.
+    /// * a %, as u32, out of 100%, e.g. 50% = .5 * u32::MAX
+    /// * 0 uses `DEFAULT_ORDER_MAX_SPREAD` (~2%). Reads 0 for orders created before this field
+    ///   existed (it was previously padding; same 4 bytes, so layout-compatible).
+    pub max_spread: u32,
 
     /// Active tags (currently 2). Remaining capacity is stored in padding for layout compatibility.
     /// Padding byte `ORDER_TAG_PADDING - 1` stores the tag count for forward compatibility. (u16 *

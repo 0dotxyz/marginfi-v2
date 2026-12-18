@@ -7,7 +7,7 @@ use crate::{
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
             commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
-            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -288,6 +288,7 @@ pub fn drift_withdraw<'info>(
                 ctx.remaining_accounts,
                 &mut Some(&mut health_cache),
                 &mut Some(&mut premium_scratch),
+                SpotEmaSpreadCheck::EnforceWeights,
             )?;
 
             // Claim premium at the old rates and refresh every liability's premium rate

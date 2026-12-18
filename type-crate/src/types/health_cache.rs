@@ -16,6 +16,7 @@ pub const DELEVERAGE_START: u32 = 32;
 pub const INIT_COMPUTED: u32 = 64;
 pub const MAINT_COMPUTED: u32 = 128;
 pub const EQUITY_COMPUTED: u32 = 256;
+pub const SPOT_EMA_SPREAD_EXCEEDED: u32 = 512;
 const RECEIVERSHIP_START_MASK: u32 = LIQUIDATION_START | DELEVERAGE_START;
 
 /// The operation that produced the health cache at the start of receivership.
@@ -136,7 +137,12 @@ pub struct HealthCache {
     /// * INIT COMPUTED = 64 - `asset_value`, `liability_value` and `prices` were computed.
     /// * MAINT COMPUTED = 128 - `asset_value_maint` and `liability_value_maint` were computed.
     /// * EQUITY COMPUTED = 256 - `asset_value_equity` and `liability_value_equity` were computed.
-    /// * 512, 1024, etc - reserved for future use
+    /// * SPOT EMA SPREAD EXCEEDED = 512 - Set by a health pulse when a position's spot price is
+    ///   further from its EMA than the position's weights allow. While it is set, a borrow, or a
+    ///   withdraw or the end of a flashloan that leaves the account with debt, fails with
+    ///   `OracleMaxSpotEmaSpreadExceeded` even when Initial health is positive. Only written by a
+    ///   health pulse.
+    /// * 1024, 2048, etc - reserved for future use
     pub flags: u32,
     /// Only written by `pulse_health`: the error code of its initial-health pass, if any. This is
     /// also where a risk engine rejection (6009, `RiskEngineInitRejected`) appears when ENGINE
@@ -229,6 +235,20 @@ impl HealthCache {
             self.flags |= ENGINE_OK;
         } else {
             self.flags &= !ENGINE_OK;
+        }
+    }
+
+    /// True if the last health pulse found a position whose spot price is further from its EMA
+    /// than the position's weights allow
+    pub fn is_spot_ema_spread_exceeded(&self) -> bool {
+        self.flags & SPOT_EMA_SPREAD_EXCEEDED != 0
+    }
+
+    pub fn set_spot_ema_spread_exceeded(&mut self, exceeded: bool) {
+        if exceeded {
+            self.flags |= SPOT_EMA_SPREAD_EXCEEDED;
+        } else {
+            self.flags &= !SPOT_EMA_SPREAD_EXCEEDED;
         }
     }
 

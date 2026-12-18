@@ -11,7 +11,7 @@ use crate::state::{
         check_post_liquidation_condition_and_get_account_health,
         check_pre_liquidation_condition_and_get_account_health, get_remaining_accounts_per_bank,
         is_signer_authorized, run_cb_price_gate_skip_zero_weight, LendingAccountImpl,
-        MarginfiAccountImpl,
+        MarginfiAccountImpl, SpotEmaSpreadCheck,
     },
     premium::{
         max_premium_rate_for_liability_tag, BalancePremiumImpl, MarginfiAccountPremiumImpl,
@@ -739,6 +739,7 @@ fn check_liquidator_health_and_refresh_premium<'info>(
         liquidator_remaining_accounts,
         &mut None,
         &mut Some(&mut premium_scratch),
+        SpotEmaSpreadCheck::Skip,
     )?;
     liquidator_marginfi_account.update_premium_snapshots(group, &premium_scratch, now, true)?;
 

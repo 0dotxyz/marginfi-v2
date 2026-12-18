@@ -613,6 +613,7 @@ async fn close_bankrupt_account_with_open_order() -> anyhow::Result<()> {
             OrderTrigger::TakeProfit {
                 threshold: WrappedI80F48::from(I80F48!(1_000_000)),
                 max_slippage: 0,
+                max_spread: 0,
             },
         )
         .await?;

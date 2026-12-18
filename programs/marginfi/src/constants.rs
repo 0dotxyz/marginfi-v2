@@ -120,6 +120,12 @@ pub const ORDER_INIT_FLAT_FEE_DEFAULT: u32 = 100_000;
 pub const MAX_BPS: u32 = u32::MAX;
 /// Maximum slippage allowed for any Order , encoded as a u32 percent (see `MAX_BPS`). Set to ~10%.
 pub const MAX_ORDER_SLIPPAGE: u32 = u32::MAX / 10;
+/// Maximum spot/EMA spread tolerance allowed for any Order, encoded as a u32 percent (see
+/// `MAX_BPS`). Set to ~10%.
+pub const MAX_ORDER_SPREAD: u32 = u32::MAX / 10;
+/// Spot/EMA spread tolerance used by an Order that stores 0 (legacy orders, and new orders that
+/// leave it unset), encoded as a u32 percent (see `MAX_BPS`). Set to ~2%.
+pub const DEFAULT_ORDER_MAX_SPREAD: u32 = u32::MAX / 50;
 
 pub const MIN_PYTH_PUSH_VERIFICATION_LEVEL: VerificationLevel = VerificationLevel::Full;
 

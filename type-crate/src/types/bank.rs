@@ -368,6 +368,37 @@ impl Bank {
         asset_weight
     }
 
+    /// The Maintenance weight `get_asset_weight` would give, read from a config reconciled for
+    /// any requirement type: the most favorable of the bank's maintenance weight and the
+    /// reconciled e-mode and same-asset maintenance weights. Where a reconciliation could not
+    /// derive a maintenance e-mode weight it is zero, which only understates the result.
+    pub fn get_maint_asset_weight(
+        &self,
+        reconciled_emode_config: &ReconciledEmodeConfig,
+    ) -> I80F48 {
+        let mut asset_weight = self
+            .config
+            .get_weight(RequirementType::Maintenance, BalanceSide::Assets);
+
+        if let Some(emode_entry) = reconciled_emode_config.find_with_tag(self.emode.emode_tag) {
+            asset_weight = max(asset_weight, emode_entry.maint_asset_weight);
+        }
+
+        let same_asset = &reconciled_emode_config.same_asset;
+        if same_asset.is_enabled()
+            && self.mint == same_asset.mint
+            && self.config.oracle_keys[0] == same_asset.oracle_key
+            && self.config.oracle_setup.feed_family() == same_asset.feed_family
+            && I80F48::from(self.config.fixed_price) == same_asset.fixed_price
+            && self.flags & BANK_SAME_ASSET_EMODE_ELIGIBLE != 0
+            && matches!(self.config.risk_tier, RiskTier::Collateral)
+        {
+            asset_weight = max(asset_weight, same_asset.maint_asset_weight);
+        }
+
+        asset_weight
+    }
+
     // To be removed once SVSP update is rolled out (likely in 1.10)
     pub fn on_ramp_transition(&self) -> OnRampTransition {
         if self.flags & STAKED_ORACLE_PRICE_USES_ONRAMP != 0 {

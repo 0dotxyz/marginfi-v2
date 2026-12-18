@@ -11,6 +11,7 @@ use crate::math_error;
 use crate::state::marginfi_account::{
     account_not_frozen_for_authority, commit_health_cache, get_health_components,
     get_tagged_account_health_components, is_signer_authorized, run_cb_price_gate,
+    SpotEmaSpreadCheck,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
 use crate::{
@@ -139,6 +140,8 @@ pub fn place_order(
         stop_loss: order.stop_loss,
         take_profit: order.take_profit,
         tags,
+        max_slippage: order.max_slippage,
+        max_spread: order.max_spread,
     });
 
     Ok(())
@@ -287,6 +290,7 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
             &marginfi_account,
             ctx.remaining_accounts,
             &order.tags,
+            Some(order.effective_max_spread()),
         )?;
 
     check!(
@@ -379,6 +383,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
             &mut Some(&mut health_cache),
             HealthPriceMode::Live { liq_cache: None },
             &mut Some(&mut premium_scratch),
+            SpotEmaSpreadCheck::Skip,
         )?;
 
         let account_health = assets.checked_sub(liabs).ok_or_else(math_error!())?;
@@ -392,6 +397,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 &marginfi_account,
                 ctx.remaining_accounts,
                 &order.tags,
+                Some(order.effective_max_spread()),
             )?,
             is_healthy,
         )
@@ -565,6 +571,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         equity_after_usd: net.into(),
         closure_recipient: ctx.accounts.fee_recipient.key(),
         order_lamports_returned: order_loader.to_account_info().lamports(),
+        max_spread: order.effective_max_spread(),
     });
 
     Ok(())

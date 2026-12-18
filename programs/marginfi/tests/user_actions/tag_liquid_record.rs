@@ -721,6 +721,7 @@ async fn setup_tagged_order_account(
             OrderTrigger::StopLoss {
                 threshold: WrappedI80F48::from(I80F48!(15)),
                 max_slippage: centi_to_u32(I80F48!(0.05)),
+                max_spread: 0,
             },
         )
         .await?;

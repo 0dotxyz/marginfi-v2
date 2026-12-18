@@ -1,5 +1,8 @@
 use crate::{
-    check, check_eq, constants::MAX_ORDER_SLIPPAGE, errors::MarginfiError, prelude::MarginfiResult,
+    check, check_eq,
+    constants::{DEFAULT_ORDER_MAX_SPREAD, MAX_ORDER_SLIPPAGE, MAX_ORDER_SPREAD},
+    errors::MarginfiError,
+    prelude::MarginfiResult,
     state::marginfi_account::LendingAccountImpl,
 };
 use anchor_lang::prelude::*;
@@ -21,9 +24,20 @@ pub trait OrderImpl {
         bump: u8,
         current_timestamp: i64,
     ) -> MarginfiResult;
+
+    /// `max_spread`, with 0 read as `DEFAULT_ORDER_MAX_SPREAD`
+    fn effective_max_spread(&self) -> u32;
 }
 
 impl OrderImpl for Order {
+    fn effective_max_spread(&self) -> u32 {
+        if self.max_spread == 0 {
+            DEFAULT_ORDER_MAX_SPREAD
+        } else {
+            self.max_spread
+        }
+    }
+
     fn initialize(
         &mut self,
         marginfi_account: Pubkey,
@@ -37,10 +51,12 @@ impl OrderImpl for Order {
             OrderTrigger::StopLoss {
                 threshold,
                 max_slippage,
+                max_spread,
             } => {
                 self.trigger = OrderTriggerType::StopLoss;
                 self.stop_loss = threshold;
                 self.max_slippage = max_slippage;
+                self.max_spread = max_spread;
                 self.take_profit = WrappedI80F48::default();
                 // Threshold must be > 0
                 let val: I80F48 = self.stop_loss.into();
@@ -52,10 +68,12 @@ impl OrderImpl for Order {
             OrderTrigger::TakeProfit {
                 threshold,
                 max_slippage,
+                max_spread,
             } => {
                 self.trigger = OrderTriggerType::TakeProfit;
                 self.take_profit = threshold;
                 self.max_slippage = max_slippage;
+                self.max_spread = max_spread;
                 self.stop_loss = WrappedI80F48::default();
                 // Threshold must be > 0
                 let val: I80F48 = self.take_profit.into();
@@ -68,11 +86,13 @@ impl OrderImpl for Order {
                 stop_loss,
                 take_profit,
                 max_slippage,
+                max_spread,
             } => {
                 self.trigger = OrderTriggerType::Both;
                 self.stop_loss = stop_loss;
                 self.take_profit = take_profit;
                 self.max_slippage = max_slippage;
+                self.max_spread = max_spread;
                 // Both thresholds must be > 0 && tp > sl
                 let sl: I80F48 = self.stop_loss.into();
                 let tp: I80F48 = self.take_profit.into();
@@ -89,6 +109,12 @@ impl OrderImpl for Order {
         check!(
             self.max_slippage <= MAX_ORDER_SLIPPAGE,
             MarginfiError::SlippageTooHigh
+        );
+        // 0 is allowed and uses DEFAULT_ORDER_MAX_SPREAD: an order that tolerates no gap at all
+        // could rarely execute.
+        check!(
+            self.max_spread <= MAX_ORDER_SPREAD,
+            MarginfiError::OrderSpreadTooHigh
         );
 
         self.tags = tags;

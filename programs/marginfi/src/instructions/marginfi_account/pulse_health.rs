@@ -14,7 +14,7 @@ use crate::{
     state::marginfi_account::{
         check_account_bankrupt, check_account_init_health,
         check_pre_liquidation_condition_and_get_account_health,
-        compute_has_isolated_liability_flag,
+        compute_has_isolated_liability_flag, SpotEmaSpreadCheck,
     },
     state::premium::{MarginfiAccountPremiumImpl, PremiumScratch},
     MarginfiError, MarginfiResult,
@@ -53,6 +53,7 @@ pub fn lending_account_pulse_health<'info>(
         ctx.remaining_accounts,
         &mut Some(&mut health_cache),
         &mut Some(&mut premium_scratch),
+        SpotEmaSpreadCheck::ReportWeights,
     );
 
     // Claim at old rates + rewrite snapshots. Self-gated: a partial health pass (e.g. an oracle

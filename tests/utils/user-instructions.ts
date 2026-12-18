@@ -889,16 +889,45 @@ export const purgeDeveleragedBalance = (
 // Orders
 // ---------------------------------------------------------------------------
 
+/**
+ * `maxSpread` is the most an executor may gain from the gap between spot prices and EMAs, as a
+ * share of the order's net EMA value, encoded like `maxSlippage` (u32, 0xffff_ffff = 100%).
+ * Omitted or 0 uses the program default (~2%).
+ */
 export type OrderTriggerArgs =
-  | { stopLoss: { threshold: WrappedI80F48; maxSlippage: number } }
-  | { takeProfit: { threshold: WrappedI80F48; maxSlippage: number } }
+  | {
+      stopLoss: {
+        threshold: WrappedI80F48;
+        maxSlippage: number;
+        maxSpread?: number;
+      };
+    }
+  | {
+      takeProfit: {
+        threshold: WrappedI80F48;
+        maxSlippage: number;
+        maxSpread?: number;
+      };
+    }
   | {
       both: {
         stopLoss: WrappedI80F48;
         takeProfit: WrappedI80F48;
         maxSlippage: number;
+        maxSpread?: number;
       };
     };
+
+/** Fills an omitted `maxSpread` with 0 (the program default) */
+const withMaxSpread = (trigger: OrderTriggerArgs) => {
+  if ("stopLoss" in trigger) {
+    return { stopLoss: { maxSpread: 0, ...trigger.stopLoss } };
+  }
+  if ("takeProfit" in trigger) {
+    return { takeProfit: { maxSpread: 0, ...trigger.takeProfit } };
+  }
+  return { both: { maxSpread: 0, ...trigger.both } };
+};
 
 export type PlaceOrderArgs = {
   marginfiAccount: PublicKey;
@@ -935,7 +964,7 @@ export const placeOrderIx = async (
   };
 
   return program.methods
-    .marginfiAccountPlaceOrder(args.bankKeys, args.trigger)
+    .marginfiAccountPlaceOrder(args.bankKeys, withMaxSpread(args.trigger))
     .accounts(accounts)
     .instruction();
 };

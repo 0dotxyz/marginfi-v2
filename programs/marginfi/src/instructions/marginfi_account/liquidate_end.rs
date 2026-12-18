@@ -12,7 +12,7 @@ use crate::{
         marginfi_account::{
             check_pre_liquidation_condition_and_get_account_health,
             clear_liquidation_price_cache_locks, finalize_health_cache, get_health_components,
-            LendingAccountImpl, MarginfiAccountImpl,
+            LendingAccountImpl, MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
     },
@@ -206,6 +206,7 @@ pub fn end_receivership<'info>(
         &mut Some(&mut post_hc),
         HealthPriceMode::Cached,
         &mut Some(&mut premium_scratch),
+        SpotEmaSpreadCheck::Skip,
     )?;
 
     clear_liquidation_price_cache_locks(marginfi_account, remaining_ais)?;

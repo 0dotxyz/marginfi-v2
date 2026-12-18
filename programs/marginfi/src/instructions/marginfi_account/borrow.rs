@@ -8,7 +8,7 @@ use crate::{
         marginfi_account::{
             account_not_frozen_for_authority, check_account_init_health_and_clear_tag,
             commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
-            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -219,6 +219,7 @@ pub fn lending_account_borrow<'info>(
         ctx.remaining_accounts,
         &mut Some(&mut health_cache),
         &mut Some(&mut premium_scratch),
+        SpotEmaSpreadCheck::EnforceWeights,
     )?;
 
     // New debt needs a real rate: revert if a stale oracle left the premium pass unpriceable
