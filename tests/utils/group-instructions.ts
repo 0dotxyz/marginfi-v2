@@ -1228,21 +1228,68 @@ export const handleBankruptcy = (
   return ix;
 };
 
+export type AdminCloseBankruptAccountArgs = {
+  riskAdmin: PublicKey;
+  marginfiAccount: PublicKey;
+  globalFeeWallet: PublicKey;
+  /** The bank of every active balance, in balance order. No oracles. */
+  banks: PublicKey[];
+  /**
+   * Per isolated deposit to seize, in balance order: liquidity vault (w), vault authority, global
+   * fee wallet's ATA (w), token program, and the mint for Token-2022 banks.
+   */
+  seizeAccounts?: AccountMeta[];
+};
+
+/**
+ * (risk admin) Close an account left disabled by bankruptcy, purging its residual balances and
+ * seizing isolated deposits. Rent, the rebalance fee pool and seized deposits go to the global fee
+ * wallet.
+ */
+export const adminCloseBankruptAccount = (
+  program: Program<Marginfi>,
+  args: AdminCloseBankruptAccountArgs,
+) => {
+  const bankMeta: AccountMeta[] = args.banks.map((pubkey) => ({
+    pubkey,
+    isSigner: false,
+    isWritable: true,
+  }));
+
+  return program.methods
+    .adminCloseBankruptAccount()
+    .accounts({
+      // group: // implied from marginfiAccount
+      marginfiAccount: args.marginfiAccount,
+      riskAdmin: args.riskAdmin,
+      globalFeeWallet: args.globalFeeWallet,
+      // rebalanceFeePool: // implied from seed
+    })
+    .remainingAccounts([...bankMeta, ...(args.seizeAccounts ?? [])])
+    .instruction();
+};
+
 export type CloseBankArgs = {
   marginfiGroup: PublicKey;
   bank: PublicKey;
   /** Admin escape hatch: skip the CLOSE_ENABLED_FLAG + open-position checks. */
   forceClose?: boolean;
   admin: PublicKey;
+  mint: PublicKey;
+  /** The admin's token account for the bank's mint; receives whatever the vaults hold. */
+  adminTokenAccount: PublicKey;
 };
 
 export const closeBank = (program: Program<Marginfi>, args: CloseBankArgs) => {
   const ix = program.methods
-    .lendingPoolCloseBank(args.forceClose ?? null)
+    .closeBank(args.forceClose ?? null)
     .accounts({
       // group: args.marginfiGroup,
       bank: args.bank,
       // admin: args.admin,
+      mint: args.mint,
+      adminTokenAccount: args.adminTokenAccount,
+      tokenProgram: TOKEN_PROGRAM_ID,
     })
     .instruction();
   return ix;

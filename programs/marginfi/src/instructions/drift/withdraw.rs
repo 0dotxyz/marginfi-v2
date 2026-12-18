@@ -1,14 +1,13 @@
 use crate::{
     bank_signer, check,
-    constants::PROGRAM_VERSION,
     events::{AccountEventHeader, DeleverageWithdrawFlowEvent, LendingAccountWithdrawEvent},
     ix_utils::{get_discrim_hash, Hashable},
     state::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -95,7 +94,6 @@ pub fn drift_withdraw<'info>(
                 &bank,
                 &clock,
                 ctx.remaining_accounts,
-                marginfi_account.get_flag(ACCOUNT_IN_DELEVERAGE),
             )?;
 
             // Validate price is non-zero during liquidation/deleverage to prevent exploits with stale oracles
@@ -275,7 +273,6 @@ pub fn drift_withdraw<'info>(
         });
 
         let mut health_cache = HealthCache::zeroed();
-        health_cache.timestamp = Clock::get()?.unix_timestamp;
 
         marginfi_account.lending_account.sort_balances();
         marginfi_account.sync_indexer_flags();
@@ -294,8 +291,6 @@ pub fn drift_withdraw<'info>(
                 true,
             )?;
 
-            health_cache.program_version = PROGRAM_VERSION;
-
             // Claim premium at the old rates and refresh every liability's premium rate
             // snapshot with the post-withdraw collateral mix.
             marginfi_account.update_premium_snapshots(
@@ -304,6 +299,15 @@ pub fn drift_withdraw<'info>(
                 clock.unix_timestamp as u64,
                 true,
             )?;
+
+            // Gate before the cache update can trip a halt on zero-weight collateral.
+            if marginfi_account.lending_account.has_liabilities() {
+                run_cb_price_gate_skip_zero_weight(
+                    &marginfi_account,
+                    &group,
+                    ctx.remaining_accounts,
+                )?;
+            }
 
             {
                 let bank_loader = &ctx.accounts.bank;
@@ -319,14 +323,8 @@ pub fn drift_withdraw<'info>(
                 bank.update_cache_price(price_for_cache)?;
             }
 
-            health_cache.set_engine_ok(true);
-            marginfi_account.set_health_cache(health_cache);
-
-            // Inline CB gate: a risk-carrying withdraw reverts if any involved bank's live
-            // price has jumped past the breach threshold; a liability-free withdraw skips it.
-            if marginfi_account.lending_account.has_liabilities() {
-                run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
-            }
+            // No-op in a flashloan: end flashloan writes the cache instead.
+            commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
         } else {
             let mut bank = ctx.accounts.bank.load_mut()?;
             let price_for_cache = fetch_unbiased_price_for_bank_cache(

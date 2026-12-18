@@ -28,6 +28,7 @@ import {
   assertBNApproximately,
   getTokenBalance,
   assertBankrunTxFailed,
+  assertHealthCacheComputed,
 } from "../../utils/genericTests";
 
 let ctx: ProgramTestContext;
@@ -141,6 +142,10 @@ describe("k07: Kamino Withdraw Tests", () => {
       );
       // has_kamino persists across a partial withdraw
       assert.equal(marginfiAccountData.indexerFlags.hasKamino, 1);
+      // A Kamino withdraw checks initial health only.
+      assertHealthCacheComputed(marginfiAccountData.healthCache, {
+        init: true,
+      });
     }
   }
 

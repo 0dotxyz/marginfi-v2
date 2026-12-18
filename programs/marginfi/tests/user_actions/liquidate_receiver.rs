@@ -1,4 +1,3 @@
-use anchor_lang::{InstructionData, ToAccountMetas};
 use bytemuck::from_bytes_mut;
 use fixed::types::I80F48;
 use fixed_macro::types::I80F48;
@@ -8,7 +7,11 @@ use marginfi::state::bank::BankImpl;
 use marginfi::{constants::LIQUIDATION_FLAT_FEE_DEFAULT, prelude::*};
 use marginfi_type_crate::{
     constants::LIQUIDATION_RECORD_SEED,
-    types::{Bank, BankConfigOpt, BankOperationalState, EmodeEntry, ACCOUNT_IN_RECEIVERSHIP},
+    ix_builders,
+    types::{
+        Bank, BankConfigOpt, BankOperationalState, EmodeEntry, RequirementType,
+        ACCOUNT_IN_RECEIVERSHIP,
+    },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program_test::*;
@@ -131,14 +134,7 @@ async fn liquidate_start_must_be_first() -> anyhow::Result<()> {
         .await?;
 
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.001).into()),
-                asset_weight_maint: Some(I80F48!(0.002).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.001), I80F48!(0.002))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -332,14 +328,7 @@ async fn liquidate_end_missing_fails() -> anyhow::Result<()> {
         .await?;
 
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.001).into()),
-                asset_weight_maint: Some(I80F48!(0.002).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.001), I80F48!(0.002))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -458,14 +447,7 @@ async fn liquidate_with_forbidden_ix_fails() -> anyhow::Result<()> {
         )
         .await?;
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.001).into()),
-                asset_weight_maint: Some(I80F48!(0.002).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.001), I80F48!(0.002))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -571,14 +553,7 @@ async fn liquidate_receiver_happy_path() -> anyhow::Result<()> {
 
     // make liquidatee unhealthy ($20 of SOL now worth $8)
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -656,6 +631,20 @@ async fn liquidate_receiver_happy_path() -> anyhow::Result<()> {
     assert_eq!(liquidator_usdc_tokens, native!(98, "USDC"));
 
     let liquidatee_ma = liquidatee.load().await;
+    let health_cache = &liquidatee_ma.health_cache;
+    assert!(health_cache.is_engine_ok());
+    assert!(health_cache.is_computed(RequirementType::Maintenance));
+    assert!(health_cache.is_computed(RequirementType::Equity));
+    assert!(!health_cache.is_computed(RequirementType::Initial));
+    assert!(I80F48::from(health_cache.asset_value_maint) > I80F48::ZERO);
+    assert!(I80F48::from(health_cache.liability_value_maint) > I80F48::ZERO);
+    assert_eq!(I80F48::from(health_cache.asset_value), I80F48::ZERO);
+    assert_eq!(I80F48::from(health_cache.liability_value), I80F48::ZERO);
+    assert!(health_cache.prices.iter().all(|price| *price == [0; 8]));
+    assert_eq!(
+        health_cache.program_version,
+        marginfi::constants::PROGRAM_VERSION
+    );
     let sol_bank_state = sol_bank.load().await;
     let usdc_bank_state = usdc_bank.load().await;
     let sol_index = liquidatee_ma
@@ -716,20 +705,15 @@ async fn liquidate_receiver_repay_without_oracles_should_succeed() -> anyhow::Re
     // flow accounting path.
     {
         let ctx = test_f.context.borrow_mut();
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::ConfigureGroupRateLimits {
+        let ix = ix_builders::admin::configure_group_rate_limits(
+            &ix_builders::admin::ConfigureGroupRateLimits {
                 marginfi_group: test_f.marginfi_group.key,
                 admin: ctx.payer.pubkey(),
                 instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::ConfigureGroupRateLimits {
-                hourly_max_outflow_usd: Some(1_000_000),
-                daily_max_outflow_usd: None,
-            }
-            .data(),
-        };
+            },
+            Some(1_000_000),
+            None,
+        );
         let tx = Transaction::new_signed_with_payer(
             &[ix],
             Some(&ctx.payer.pubkey()),
@@ -786,14 +770,7 @@ async fn liquidate_receiver_repay_without_oracles_should_succeed() -> anyhow::Re
         .await?;
 
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -919,14 +896,7 @@ async fn liquidate_receiver_premium_too_high() -> anyhow::Result<()> {
         )
         .await?;
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -1033,16 +1003,7 @@ async fn liquidate_receiver_rejects_zero_weight_asset() -> anyhow::Result<()> {
         )
         .await?;
 
-    sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48::ZERO.into()),
-                asset_weight_maint: Some(I80F48::ZERO.into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
+    sol_bank.set_asset_weights_to_zero().await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
         &[LIQUIDATION_RECORD_SEED.as_bytes(), liquidatee.key.as_ref()],
@@ -1121,8 +1082,24 @@ async fn setup_liquidatee(
     .await
 }
 
-/// As `setup_liquidatee`, but deposits each `(bank, amount)` in `deposits`, then borrows each in
-/// `borrows`. The liquidator seeds 100 tokens into every borrowed bank and keeps 100 USDC to repay.
+async fn setup_liquidatee_with_authority(
+    sol_deposit: f64,
+    usdc_borrow: f64,
+) -> anyhow::Result<(
+    TestFixture,
+    MarginfiAccountFixture,
+    TokenAccountFixture,
+    Pubkey,
+    Keypair,
+)> {
+    setup_liquidatee_with_balances_and_authority(
+        &[(BankMint::Sol, sol_deposit)],
+        &[(BankMint::Usdc, usdc_borrow)],
+    )
+    .await
+}
+
+/// Deposits and borrows each specified balance; seeds liquidity for every borrowed bank.
 async fn setup_liquidatee_with_balances(
     deposits: &[(BankMint, f64)],
     borrows: &[(BankMint, f64)],
@@ -1131,6 +1108,21 @@ async fn setup_liquidatee_with_balances(
     MarginfiAccountFixture,
     TokenAccountFixture,
     Pubkey,
+)> {
+    let (test_f, liquidatee, token, record, _) =
+        setup_liquidatee_with_balances_and_authority(deposits, borrows).await?;
+    Ok((test_f, liquidatee, token, record))
+}
+
+async fn setup_liquidatee_with_balances_and_authority(
+    deposits: &[(BankMint, f64)],
+    borrows: &[(BankMint, f64)],
+) -> anyhow::Result<(
+    TestFixture,
+    MarginfiAccountFixture,
+    TokenAccountFixture,
+    Pubkey,
+    Keypair,
 )> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
 
@@ -1202,7 +1194,95 @@ async fn setup_liquidatee_with_balances(
             .await?;
     }
 
-    Ok((test_f, liquidatee, liquidator_usdc_acc, record_pk))
+    Ok((
+        test_f,
+        liquidatee,
+        liquidator_usdc_acc,
+        record_pk,
+        liquidatee_authority,
+    ))
+}
+
+async fn setup_liquidatee_with_zero_weight_collateral(
+    zero_weight_mint: BankMint,
+) -> anyhow::Result<(TestFixture, MarginfiAccountFixture, Pubkey)> {
+    let (test_f, liquidatee, _, record_pk, liquidatee_authority) =
+        setup_liquidatee_with_authority(0.4, 2.0).await?;
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let zero_bank = test_f.get_bank(&zero_weight_mint);
+
+    let tokens = zero_bank
+        .mint
+        .create_token_account_and_mint_to_with_owner(&liquidatee_authority.pubkey(), 10)
+        .await;
+    liquidatee
+        .try_bank_deposit_with_authority(tokens.key, zero_bank, 10, None, &liquidatee_authority)
+        .await?;
+    zero_bank.set_asset_weights_to_zero().await?;
+    sol_bank
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
+        .await?;
+
+    Ok((test_f, liquidatee, record_pk))
+}
+
+async fn send_start_and_end_liquidation_tx(
+    test_f: &TestFixture,
+    liquidatee: &MarginfiAccountFixture,
+    record_pk: Pubkey,
+) -> Result<(), BanksClientError> {
+    let payer = test_f.payer();
+    let mut start_ix = liquidatee.make_start_liquidation_ix(record_pk, payer).await;
+    let mut end_ix = liquidatee
+        .make_end_liquidation_ix(
+            record_pk,
+            payer,
+            test_f.marginfi_group.fee_state,
+            test_f.marginfi_group.fee_wallet,
+            vec![],
+        )
+        .await;
+    for ix in [&mut start_ix, &mut end_ix] {
+        for meta in ix.accounts.iter_mut().filter(|m| m.pubkey == payer) {
+            meta.is_signer = true;
+        }
+    }
+    let ctx = test_f.context.borrow_mut();
+    let tx = Transaction::new_signed_with_payer(
+        &[start_ix, end_ix],
+        Some(&ctx.payer.pubkey()),
+        &[&ctx.payer],
+        ctx.banks_client.get_latest_blockhash().await?,
+    );
+    ctx.banks_client
+        .process_transaction_with_preflight(tx)
+        .await
+}
+
+#[tokio::test]
+async fn start_liquidation_rejects_stale_zero_weight_oracle() -> anyhow::Result<()> {
+    let (test_f, liquidatee, record_pk) =
+        setup_liquidatee_with_zero_weight_collateral(BankMint::SolEquivalent).await?;
+    let now = test_f.get_clock().await.unix_timestamp;
+    test_f
+        .set_pyth_oracle_timestamp(PYTH_SOL_EQUIVALENT_FEED, now - 3_600)
+        .await;
+    let result = send_start_and_end_liquidation_tx(&test_f, &liquidatee, record_pk).await;
+    assert_custom_error!(result.unwrap_err(), MarginfiError::PythPushStalePrice);
+    Ok(())
+}
+
+#[tokio::test]
+async fn start_liquidation_rejects_spiked_zero_weight_cb_leg() -> anyhow::Result<()> {
+    let (test_f, liquidatee, record_pk) =
+        setup_liquidatee_with_zero_weight_collateral(BankMint::PyUSD).await?;
+    let pyusd_bank = test_f.get_bank(&BankMint::PyUSD);
+    arm_circuit_breaker(&test_f, pyusd_bank, PYTH_PYUSD_FEED, 1_000_000).await?;
+    set_oracle_price_now(&test_f, PYTH_PYUSD_FEED, 2_000_000).await;
+    let result = send_start_and_end_liquidation_tx(&test_f, &liquidatee, record_pk).await;
+    let err = result.expect_err("start_liquidation must reject the spiked zero-weight leg");
+    assert_custom_error!(err, MarginfiError::CircuitBreakerPriceJump);
+    Ok(())
 }
 
 /// Repaying the last debt removes e-mode before the withdrawal; the start snapshot must still
@@ -1324,14 +1404,7 @@ async fn liquidate_receiver_low_value_acc_may_end_healthy() -> anyhow::Result<()
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let payer = test_f.payer().clone();
@@ -1427,14 +1500,7 @@ async fn liquidate_receiver_low_value_bad_debt_acc_pays_no_premium() -> anyhow::
         .set_pyth_oracle_price_native(PYTH_SOL_FEED, 2_000_000_000, 0, 0)
         .await;
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.5).into()),
-                asset_weight_maint: Some(I80F48!(0.8).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.5), I80F48!(0.8))
         .await?;
     let payer = test_f.payer().clone();
     let liquidator_sol_acc = test_f.sol_mint.create_empty_token_account().await;
@@ -1642,14 +1708,7 @@ async fn liquidate_receiver_allows_negative_profit() -> anyhow::Result<()> {
         )
         .await?;
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -1768,14 +1827,7 @@ async fn liquidate_receiver_other_account_withdraw_all_does_not_clear_bank_cache
 
     // Make liquidatee unhealthy
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -1917,14 +1969,7 @@ async fn liquidate_receiver_other_account_repay_all_does_not_clear_bank_cache_lo
 
     // Make liquidatee unhealthy
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -2066,14 +2111,7 @@ async fn liquidate_receiver_other_account_close_balance_via_cpi_does_not_clear_b
 
     // Make liquidatee unhealthy.
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -2249,14 +2287,7 @@ async fn liquidate_receiver_external_user_signed_withdraw_all_does_not_clear_ban
 
     // Make liquidatee unhealthy.
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -2392,14 +2423,7 @@ async fn liquidate_receiver_same_authority_withdraw_fails_unauthorized() -> anyh
 
     // Make liquidatee unhealthy so liquidation can start.
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -2482,14 +2506,7 @@ async fn liquidate_receiver_close_balance_forbidden() -> anyhow::Result<()> {
         .await?;
 
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     let (record_pk, _bump) = Pubkey::find_program_address(
@@ -2517,17 +2534,14 @@ async fn liquidate_receiver_close_balance_forbidden() -> anyhow::Result<()> {
 
     // Build a close_balance ix targeting the liquidator's own account on usdc_bank
     let liquidator_account = liquidator.load().await;
-    let close_balance_ix = Instruction {
-        program_id: marginfi::ID,
-        accounts: marginfi::accounts::LendingAccountCloseBalance {
+    let close_balance_ix = ix_builders::lending::lending_account_close_balance(
+        &ix_builders::lending::LendingAccountCloseBalance {
             group: liquidator_account.group,
             marginfi_account: liquidator.key,
             authority: payer,
             bank: usdc_bank.key,
-        }
-        .to_account_metas(Some(true)),
-        data: marginfi::instruction::LendingAccountCloseBalance.data(),
-    };
+        },
+    );
 
     let end_ix = liquidatee
         .make_end_liquidation_ix(
@@ -2568,14 +2582,7 @@ async fn liquidate_receiver_closed_balances_do_not_leave_stale_cache_lock() -> a
     let sol_bank = test_f.get_bank(&BankMint::Sol);
     let usdc_bank = test_f.get_bank(&BankMint::Usdc);
     sol_bank
-        .update_config(
-            BankConfigOpt {
-                asset_weight_init: Some(I80F48!(0.25).into()),
-                asset_weight_maint: Some(I80F48!(0.4).into()),
-                ..Default::default()
-            },
-            None,
-        )
+        .set_asset_weights(I80F48!(0.25), I80F48!(0.4))
         .await?;
 
     // Confirm banks are unlocked before liquidation
