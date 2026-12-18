@@ -3028,7 +3028,7 @@ mod test {
             OracleSetup::PythMSOL,
         ] {
             bank.config.oracle_setup = setup;
-            assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
+            assert_eq!(position_cost(position_cost_flags(&bank)), 120_000);
         }
         for tag in [
             ASSET_TAG_KAMINO,
@@ -3038,14 +3038,14 @@ mod test {
             ASSET_TAG_STAKED,
         ] {
             bank.config.asset_tag = tag;
-            // An integration with an expensive oracle still costs 280k, not 400k.
-            assert_eq!(position_cost(position_cost_flags(&bank)), 280_000);
+            // An integration with an expensive oracle still costs 180k, not 240k.
+            assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
         }
         bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
         let mut balance = Balance::empty_deactivated();
         balance.set_receivership_collateral(true);
         refresh_balance_cost_flags(&mut balance, &bank);
-        assert_eq!(position_cost(balance.flags), 300_000);
+        assert_eq!(position_cost(balance.flags), 200_000);
         assert!(balance.is_receivership_collateral());
         assert_ne!(balance.flags & BALANCE_COST_INITIALIZED, 0);
 
@@ -3075,13 +3075,13 @@ mod test {
         for balance in account.balances.iter_mut() {
             *balance = Balance::empty_deactivated();
         }
-        for balance in account.balances.iter_mut().take(6) {
+        for balance in account.balances.iter_mut().take(10) {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);
         }
-        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 1.26M
-        account.balances[6].active = 1;
-        refresh_balance_cost_flags(&mut account.balances[6], &bank);
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 1.32M
+        account.balances[10].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[10], &bank);
         assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.44M
 
         let existing_key = Pubkey::new_unique();
@@ -3096,22 +3096,21 @@ mod test {
             *balance = Balance::empty_deactivated();
         }
         bank.config.asset_tag = ASSET_TAG_KAMINO;
-        for balance in account.balances.iter_mut().take(4) {
+        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
+        for balance in account.balances.iter_mut().take(6) {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);
         }
         assert!(check_position_cost_budget(&account, &bank).is_ok()); // exactly 1.4M
-        account.balances[4].active = 1;
-        refresh_balance_cost_flags(&mut account.balances[4], &bank);
+        account.balances[6].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[6], &bank);
         bank.config.asset_tag = ASSET_TAG_DEFAULT;
         bank.config.oracle_setup = OracleSetup::Fixed;
-        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.46M
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.48M
 
         for balance in account.balances.iter_mut() {
             *balance = Balance::empty_deactivated();
         }
-        bank.config.oracle_setup = OracleSetup::Fixed;
-        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
         for balance in account.balances.iter_mut().take(15) {
             balance.active = 1;
             refresh_balance_cost_flags(balance, &bank);

@@ -292,7 +292,7 @@ pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
 const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
 /// Position cost flags. Very costly positions set both cost tier flags.
 pub const BALANCE_SOMEWHAT_COSTLY: u8 = 1 << 1;
-// Note: stacks with BALANCE_SOMEWHAT_COSTLY, i.e. very costly positions usually have both
+// Note: stacks with BALANCE_SOMEWHAT_COSTLY, i.e. very costly positions always have both
 pub const BALANCE_VERY_COSTLY: u8 = 1 << 2;
 pub const BALANCE_CIRCUIT_BREAKER: u8 = 1 << 3;
 /// Set once cost flags have been initialized from the balance's bank.

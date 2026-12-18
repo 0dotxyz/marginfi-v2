@@ -109,7 +109,7 @@ mod tests {
         let balance = &account.lending_account.balances[0];
         assert_eq!(
             crate::state::marginfi_account::position_cost(balance.flags),
-            200_000
+            140_000
         );
         assert_ne!(balance.flags & BALANCE_COST_INITIALIZED, 0);
         assert_ne!(balance.flags & BALANCE_CIRCUIT_BREAKER, 0);
@@ -125,7 +125,7 @@ mod tests {
             crate::state::marginfi_account::position_cost(
                 account.lending_account.balances[0].flags
             ),
-            180_000
+            120_000
         );
     }
 }

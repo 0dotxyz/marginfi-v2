@@ -211,14 +211,14 @@ describe("Deposit funds", () => {
       [account],
     );
 
-    // Four 280k balances and four 60k balances leave only 40k in the budget.
+    // Seven 180k balances and two 60k balances leave only 20k in the budget.
     const stored = await banksClient.getAccount(account.publicKey);
     const data = Buffer.from(stored.data);
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 9; i++) {
       const start = 8 + 32 + 32 + i * 104;
       data[start] = 1;
       Keypair.generate().publicKey.toBuffer().copy(data, start + 1);
-      data[start + 96] = i < 4 ? 0x16 : 0x10;
+      data[start + 96] = i < 7 ? 0x16 : 0x10;
     }
     bankrunContext.setAccount(account.publicKey, { ...stored, data });
 
