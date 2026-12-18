@@ -252,14 +252,19 @@ pub struct Bank {
     /// * 0 on banks that never activated premium.
     pub premium_activated_at: i64,
 
-    pub _padding_1: [[u64; 8]; 32],
+    /// Asset shares of balances purged by `admin_close_bankrupt_account`. They belong to nobody
+    /// but still count in `total_asset_shares`, which must keep matching the tokens behind them.
+    pub destroyed_asset_shares: WrappedI80F48,
+    pub _pad4: [u64; 6],
+    pub _padding_1: [[u64; 8]; 31],
 }
 
 impl Bank {
     pub const LEN: usize = std::mem::size_of::<Bank>();
     pub const DISCRIMINATOR: [u8; 8] = discriminators::BANK;
     /// Struct size of the PREVIOUS (v1) bank layout: the size of accounts created before
-    /// `_padding_1` existed, and a byte-identical prefix of the current layout.
+    /// `destroyed_asset_shares` and the padding after it existed, and a byte-identical prefix of
+    /// the current layout.
     pub const V1_LEN: usize = 1856;
 
     #[inline]
@@ -301,6 +306,29 @@ impl Bank {
         }
     }
 
+    /// The operational state whose rules currently apply. A `CircuitBroken` bank follows the state
+    /// it held before the break (`cb_pre_break_state`); any other bank returns `operational_state`.
+    pub fn cb_effective_operational_state(&self) -> BankOperationalState {
+        if self.config.operational_state != BankOperationalState::CircuitBroken {
+            return self.config.operational_state;
+        }
+
+        match self.cb_pre_break_state {
+            x if x == BankOperationalState::KilledByBankruptcy as u8 => {
+                BankOperationalState::KilledByBankruptcy
+            }
+            x if x == BankOperationalState::Paused as u8 => BankOperationalState::Paused,
+            x if x == BankOperationalState::ReduceOnly as u8 => BankOperationalState::ReduceOnly,
+            x if x == BankOperationalState::ReduceOnlyWithBorrowingPower as u8 => {
+                BankOperationalState::ReduceOnlyWithBorrowingPower
+            }
+            x if x == BankOperationalState::Uninitialized as u8 => {
+                BankOperationalState::Uninitialized
+            }
+            _ => BankOperationalState::Operational,
+        }
+    }
+
     /// Taking the most favorable asset weight of:
     /// - the bank's configured weight,
     /// - cross-asset e-mode weight for its tag,
@@ -327,7 +355,7 @@ impl Bank {
             && self.flags & BANK_SAME_ASSET_EMODE_ELIGIBLE != 0
             && matches!(self.config.risk_tier, RiskTier::Collateral)
             && !matches!(
-                (self.config.operational_state, requirement_type),
+                (self.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
@@ -354,6 +382,10 @@ impl Bank {
 
 #[repr(u8)]
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Default)]
 pub enum RiskTier {
     #[default]
@@ -371,6 +403,10 @@ unsafe impl Pod for RiskTier {}
 
 #[repr(u8)]
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum BankOperationalState {
     /// All operations are halted
@@ -388,11 +424,12 @@ pub enum BankOperationalState {
     ReduceOnlyWithBorrowingPower,
     /// Non-expiring circuit-breaker end state, reached after repeated breaker escalation.
     /// Blocks borrows and risk-carrying withdraws and restricts liquidation to the risk admin;
-    /// deposit/repay/riskless-withdraw follow the pre-break state stashed in
+    /// deposit/repay/riskless-withdraw and the Initial asset weight follow the pre-break state in
     /// `Bank.cb_pre_break_state`. Set only by the breaker, never by an admin. Cleared only by
     /// `clear_circuit_breaker`, which restores the pre-break state.
     CircuitBroken,
 }
+
 unsafe impl Zeroable for BankOperationalState {}
 unsafe impl Pod for BankOperationalState {}
 
@@ -407,6 +444,10 @@ impl BankOperationalState {
 
 #[repr(u8)]
 #[cfg_attr(feature = "anchor", derive(AnchorSerialize, AnchorDeserialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum OracleSetup {
     None,                   // 0
@@ -681,6 +722,42 @@ impl BankVaultType {
             BankVaultType::Liquidity => LIQUIDITY_VAULT_AUTHORITY_SEED.as_bytes(),
             BankVaultType::Insurance => INSURANCE_VAULT_AUTHORITY_SEED.as_bytes(),
             BankVaultType::Fee => FEE_VAULT_AUTHORITY_SEED.as_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod operational_state_tests {
+    use super::*;
+
+    #[test]
+    fn cb_effective_operational_state_resolves_pre_break() {
+        let mut b = Bank::zeroed();
+        b.config.operational_state = BankOperationalState::ReduceOnly;
+        assert_eq!(
+            b.cb_effective_operational_state(),
+            BankOperationalState::ReduceOnly
+        );
+
+        b.config.operational_state = BankOperationalState::CircuitBroken;
+        for pre_break_state in [
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::Operational,
+            BankOperationalState::Paused,
+            BankOperationalState::KilledByBankruptcy,
+            BankOperationalState::Uninitialized,
+        ] {
+            b.cb_pre_break_state = pre_break_state as u8;
+            assert_eq!(b.cb_effective_operational_state(), pre_break_state);
+        }
+
+        for invalid in [BankOperationalState::CircuitBroken as u8, u8::MAX] {
+            b.cb_pre_break_state = invalid;
+            assert_eq!(
+                b.cb_effective_operational_state(),
+                BankOperationalState::Operational
+            );
         }
     }
 }
