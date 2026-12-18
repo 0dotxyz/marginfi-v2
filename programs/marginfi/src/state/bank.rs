@@ -80,6 +80,10 @@ fn cb_confidence_adjusted_deviation_bps(
 }
 
 fn cb_deviation_bps(delta: I80F48, reference: I80F48) -> u64 {
+    // save CU by skipping the checked div if delta is zero (common case)
+    if delta == I80F48::ZERO {
+        return 0;
+    }
     (delta * I80F48::from_num(10_000u64) / reference).to_num::<u64>()
 }
 
@@ -226,7 +230,6 @@ pub trait BankImpl {
     fn is_cb_halted(&self, now: i64) -> bool;
     fn cb_frozen_seconds(&self, from: i64, to: i64) -> u64;
     fn cb_price_gate(&self, oracle: OraclePriceWithConfidence) -> MarginfiResult<()>;
-    fn cb_effective_operational_state(&self) -> BankOperationalState;
     fn update_circuit_breaker(
         &mut self,
         now: i64,
@@ -837,36 +840,6 @@ impl BankImpl for Bank {
         overlap_end.saturating_sub(overlap_start).max(0) as u64
     }
 
-    /// The operational state whose deposit/repay/withdraw rules currently apply. For a
-    /// `CircuitBroken` bank this is the pre-break state (`cb_pre_break_state`) — so e.g. a bank
-    /// that was `ReduceOnly` before breaking does not silently re-enable deposits. For any
-    /// other bank it is just `operational_state`.
-    fn cb_effective_operational_state(&self) -> BankOperationalState {
-        if self.config.operational_state == BankOperationalState::CircuitBroken {
-            match self.cb_pre_break_state {
-                x if x == BankOperationalState::KilledByBankruptcy as u8 => {
-                    BankOperationalState::KilledByBankruptcy
-                }
-                x if x == BankOperationalState::Paused as u8 => BankOperationalState::Paused,
-                x if x == BankOperationalState::ReduceOnly as u8 => {
-                    BankOperationalState::ReduceOnly
-                }
-                x if x == BankOperationalState::ReduceOnlyWithBorrowingPower as u8 => {
-                    BankOperationalState::ReduceOnlyWithBorrowingPower
-                }
-                x if x == BankOperationalState::Operational as u8 => {
-                    BankOperationalState::Operational
-                }
-                x if x == BankOperationalState::Uninitialized as u8 => {
-                    BankOperationalState::Uninitialized
-                }
-                _ => BankOperationalState::Operational,
-            }
-        } else {
-            self.config.operational_state
-        }
-    }
-
     /// Read-only guard that rejects the current instruction when the live oracle price deviates
     /// from `cb_reference_price` by at least the first breach tier (`cb_deviation_bps_tiers[0]`),
     /// or from `cb_window_reference_price` by at least the long-window caps. The long-window
@@ -913,6 +886,7 @@ impl BankImpl for Bank {
             );
             let up_delta = (oracle.price - window_ref_price - confidence).max(I80F48::ZERO);
             let down_delta = (window_ref_price - oracle.price - confidence).max(I80F48::ZERO);
+            // At least one direction has zero deviation and skips division.
             let window_up_bps = cb_deviation_bps(up_delta, window_ref_price);
             let window_down_bps = cb_deviation_bps(down_delta, window_ref_price);
 
@@ -2420,6 +2394,33 @@ mod cb_tests {
         assert_eq!(err, error!(MarginfiError::CircuitBreakerPriceJump));
     }
 
+    #[test]
+    fn price_gate_long_window_respects_confidence_in_both_directions() {
+        let mut b = make_cb_bank();
+        b.config.oracle_setup = OracleSetup::PythPushOracle;
+        b.cb_window_reference_price = price(100).into();
+        for (current, trips) in [
+            (98, false),
+            (102, false),
+            (121, false),
+            (122, true),
+            (59, false),
+            (58, true),
+        ] {
+            b.cb_reference_price = price(current).into();
+            assert_eq!(
+                b.cb_price_gate(OraclePriceWithConfidence {
+                    price: price(current),
+                    confidence: price(2),
+                    source_time: 0,
+                })
+                .is_err(),
+                trips,
+                "price {current}"
+            );
+        }
+    }
+
     // Interest-freeze overlap (`cb_frozen_seconds`)
 
     #[test]
@@ -2507,45 +2508,6 @@ mod cb_tests {
     }
 
     // ---- Pre-break state restore -------------------------------------------------------------
-
-    #[test]
-    fn cb_effective_operational_state_resolves_pre_break() {
-        // For a non-`CircuitBroken` bank the effective state is just `operational_state`.
-        let mut b = make_cb_bank();
-        b.config.operational_state = BankOperationalState::ReduceOnly;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-
-        // For a `CircuitBroken` bank it resolves to the stashed pre-break state.
-        b.config.operational_state = BankOperationalState::CircuitBroken;
-        b.cb_pre_break_state = BankOperationalState::ReduceOnly as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-        b.cb_pre_break_state = BankOperationalState::ReduceOnlyWithBorrowingPower as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnlyWithBorrowingPower
-        );
-        b.cb_pre_break_state = BankOperationalState::Operational as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Operational
-        );
-        b.cb_pre_break_state = BankOperationalState::Paused as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Paused
-        );
-        b.cb_pre_break_state = BankOperationalState::KilledByBankruptcy as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::KilledByBankruptcy
-        );
-    }
 
     #[test]
     fn reset_cb_runtime_state_restores_pre_break_state() {

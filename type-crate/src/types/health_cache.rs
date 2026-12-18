@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{assert_struct_align, assert_struct_size};
 
-use super::{WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
+use super::{RequirementType, WrappedI80F48, MAX_LENDING_ACCOUNT_BALANCES};
 
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
@@ -13,7 +13,10 @@ pub const ORACLE_OK: u32 = 4;
 pub const EMODE_BOOSTED: u32 = 8;
 pub const LIQUIDATION_START: u32 = 16;
 pub const DELEVERAGE_START: u32 = 32;
-pub const SPOT_EMA_SPREAD_EXCEEDED: u32 = 64;
+pub const INIT_COMPUTED: u32 = 64;
+pub const MAINT_COMPUTED: u32 = 128;
+pub const EQUITY_COMPUTED: u32 = 256;
+pub const SPOT_EMA_SPREAD_EXCEEDED: u32 = 512;
 const RECEIVERSHIP_START_MASK: u32 = LIQUIDATION_START | DELEVERAGE_START;
 
 /// The operation that produced the health cache at the start of receivership.
@@ -37,9 +40,25 @@ assert_struct_align!(HealthCache, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
 #[derive(Debug, PartialEq, Eq, Pod, Zeroable, Copy, Clone)]
-/// A read-only cache of the internal risk engine's information. Only valid in borrow/withdraw if
-/// the tx does not fail. To see the state in any context, e.g. to figure out if the risk engine is
-/// failing due to some bad price information, use `pulse_health`.
+/// A read-only cache of the internal risk engine's information. Each instruction that writes it
+/// computes only some of the health components; the `*_COMPUTED` flags say which ones, and every
+/// other component is zero. Typical writers:
+/// * borrow, withdraw, end flashloan: initial (with `prices`)
+/// * order execution, rebalance: maintenance
+/// * start/end of liquidation or deleverage: maintenance and equity
+/// * bankruptcy: equity, taken before this instruction writes off the bad debt, so its
+///   liabilities still include the debt that was discharged
+/// * `pulse_health`: attempts all three and records any engine errors; a pass that errors leaves
+///   its `*_COMPUTED` flag clear
+///
+/// Borrow and withdraw skip the write during flashloans; end flashloan writes it instead. To
+/// inspect risk-engine errors and refresh all health components, use `pulse_health` and check its
+/// error fields. Balance changes can make an earlier snapshot stale even when its timestamp and
+/// flags are set.
+///
+/// The `*_COMPUTED` flags, and `ORACLE_OK` from writers other than `pulse_health`, exist from
+/// `program_version` 4 (0.1.13). Earlier caches never set the `*_COMPUTED` flags and only a pulse
+/// set `ORACLE_OK`, so check `program_version` before relying on either.
 pub struct HealthCache {
     /// Internal risk engine asset value, using initial weight (e.g. what is used for borrowing
     /// purposes), with all confidence adjustments, and other discounts on price.
@@ -80,41 +99,72 @@ pub struct HealthCache {
     /// The flags that indicate the state of the health cache. This is a u32 bitfield, where each
     /// bit represents a flag.
     ///
-    /// * HEALTHY = 1 - If set, the account cannot be liquidated. If 0, the account is unhealthy and
-    ///   can be liquidated.
-    /// * ENGINE STATUS = 2 - If set, the engine did not error during the last health pulse. If 0,
-    ///   the engine would have errored and this cache is likely invalid. `RiskEngineInitRejected`
-    ///   is ignored and will allow the flag to be set anyways.
-    /// * ORACLE OK = 4 - If set, the engine did not error due to an oracle issue. If 0, engine was
-    ///   passed a bad bank or oracle account, or an oracle was stale. Check the order in which
-    ///   accounts were passed and ensure each balance has the correct banks/oracles, and that
-    ///   oracle cranks ran recently enough. Check `internal_err` and `err_index` for more details
-    ///   in some circumstances. Invalid if generated after borrow/withdraw (these instructions will
-    ///   ignore oracle issues if health is still satisfactory with some balance zeroed out).
+    /// * HEALTHY = 1 - If set, the account met the writer's health requirement when the cache was
+    ///   written; if 0, it did not. The requirement depends on the writer:
+    ///   * borrow, withdraw, end flashloan: initial health >= 0 (these only succeed when it is set)
+    ///   * order execution, rebalance: maintenance health >= 0. Liquidation is refused only when
+    ///     maintenance health is > 0, so at exactly 0 the account is liquidatable even though this
+    ///     flag is set.
+    ///   * start/end of liquidation or deleverage: maintenance health > 0, i.e. set exactly when
+    ///     the account cannot be liquidated
+    ///   * `pulse_health`: maintenance health > 0 if the maintenance pass succeeded
+    ///     (`MAINT_COMPUTED`); if it errored, the flag keeps the initial-health result
+    ///   * bankruptcy: never set
+    /// * ENGINE STATUS = 2 - Every writer except `pulse_health` sets it, since they revert when a
+    ///   health computation fails; the `*_COMPUTED` flags say which computations they ran. In
+    ///   `pulse_health` it reflects only the initial-health pass: set if that pass succeeded or the
+    ///   risk engine only rejected the account (`RiskEngineInitRejected`, see `mrgn_err`), clear
+    ///   otherwise. Errors from the pulse's maintenance and equity passes do not clear it; they are
+    ///   recorded in `internal_liq_err` and `internal_bankruptcy_err`, and leave `MAINT_COMPUTED`
+    ///   and `EQUITY_COMPUTED` clear.
+    /// * ORACLE OK = 4 - If 0, a health pass valued an asset balance at zero because its
+    ///   oracle could not be used, or a pulse's initial pass failed with an oracle error.
+    ///   Check `internal_err` and `err_index` for details, the order in which accounts were passed,
+    ///   that each balance has the correct banks/oracles, and that oracle cranks ran recently
+    ///   enough. Writers other than `pulse_health` still succeed in this case when health is
+    ///   satisfactory without that balance. Maintenance may also ignore an unusable oracle on
+    ///   zero-weight collateral. In a pulse, a maintenance or equity pass that fails outright is
+    ///   reported in its own error field and does not by itself clear this flag. If set, no such
+    ///   error was ignored, but that does not prove every oracle is valid:
+    ///   * the initial pass values some collateral at zero without checking its oracle (Paused or
+    ///     ReduceOnly banks, Isolated-tier banks), so a broken oracle there never clears it
+    ///   * the end of a liquidation or deleverage reads no oracle: it prices from each bank's
+    ///     liquidation price cache
     /// * EMODE BOOSTED = 8 - If set, an emode or same-asset entry weights every collateral balance
     ///   above its own bank's maintenance weight. Only written by maintenance passes.
     /// * LIQUIDATION START = 16 - Cache was computed at the start of a liquidation.
     /// * DELEVERAGE START = 32 - Cache was computed at the start of a deleverage.
-    /// * SPOT EMA SPREAD EXCEEDED = 64 - Set by a health pulse when a position's spot price is
+    /// * INIT COMPUTED = 64 - `asset_value`, `liability_value` and `prices` were computed.
+    /// * MAINT COMPUTED = 128 - `asset_value_maint` and `liability_value_maint` were computed.
+    /// * EQUITY COMPUTED = 256 - `asset_value_equity` and `liability_value_equity` were computed.
+    /// * SPOT EMA SPREAD EXCEEDED = 512 - Set by a health pulse when a position's spot price is
     ///   further from its EMA than the position's weights allow. While it is set, a borrow, or a
     ///   withdraw or the end of a flashloan that leaves the account with debt, fails with
     ///   `OracleMaxSpotEmaSpreadExceeded` even when Initial health is positive. Only written by a
     ///   health pulse.
-    /// * 128, 256, etc - reserved for future use
+    /// * 1024, 2048, etc - reserved for future use
     pub flags: u32,
-    /// If the engine errored, look here for the error code. If the engine returns ok, you may also
-    /// check here to see if the risk engine rejected this tx (3009).
+    /// Only written by `pulse_health`: the error code of its initial-health pass, if any. This is
+    /// also where a risk engine rejection (6009, `RiskEngineInitRejected`) appears when ENGINE
+    /// STATUS is still set.
     pub mrgn_err: u32,
-    /// Each price corresponds to that index of Balances in the LendingAccount. Useful for debugging
-    /// or liquidator consumption, to determine how a user's position is priced internally.
+    /// Each price corresponds to the ordinal of an active balance in the LendingAccount. Useful
+    /// for debugging or liquidator consumption, to determine how a position is priced internally.
     /// * An f64 stored as bytes
+    /// * Written by the initial-health pass, one balance at a time, and complete when
+    ///   `INIT_COMPUTED` is set. Zero for writers that don't run that pass. If a `pulse_health`
+    ///   initial pass errors partway, the balances it reached keep their prices while
+    ///   `INIT_COMPUTED` stays clear.
+    /// * Zero for collateral the initial pass valued at zero without a price: a failed oracle (see
+    ///   `ORACLE_OK`), a Paused or ReduceOnly bank, an Isolated-tier bank, or no borrow power
     pub prices: [[u8; 8]; MAX_LENDING_ACCOUNT_BALANCES],
-    /// Errors in asset oracles are ignored (with prices treated as zero). If you see a zero price
-    /// and the `ORACLE_OK` flag is not set, check here to see what error was ignored internally.
+    /// The first ignored asset-oracle error across health passes, at `err_index`. Initial
+    /// health may ignore asset oracle errors; maintenance may do so for zero-weight collateral.
     pub internal_err: u32,
-    /// Index in `balances` where `internal_err` appeared
+    /// Active-balance index where `internal_err` appeared
     pub err_index: u8,
-    /// Since 0.1.3, the version will be encoded here. See PROGRAM_VERSION.
+    /// The version of the program that wrote this cache (see `PROGRAM_VERSION`): 0 = none or
+    /// invalid, 1 = 0.1.3, 2 = 0.1.4, 3 = 0.1.5 through 0.1.12, 4 = 0.1.13.
     pub program_version: u8,
     pub pad0: [u8; 2],
     /// Error code from the liquidation health check during the last health pulse (0 if none)
@@ -157,7 +207,25 @@ impl HealthCache {
         }
     }
 
-    /// True if the engine did not error during the last health pulse.
+    /// Record that the components for this requirement were computed into this cache.
+    pub fn set_computed(&mut self, requirement_type: RequirementType) {
+        self.flags |= Self::computed_flag(requirement_type);
+    }
+
+    /// True if the components for this requirement were computed into this cache.
+    pub fn is_computed(&self, requirement_type: RequirementType) -> bool {
+        self.flags & Self::computed_flag(requirement_type) != 0
+    }
+
+    fn computed_flag(requirement_type: RequirementType) -> u32 {
+        match requirement_type {
+            RequirementType::Initial => INIT_COMPUTED,
+            RequirementType::Maintenance => MAINT_COMPUTED,
+            RequirementType::Equity => EQUITY_COMPUTED,
+        }
+    }
+
+    /// True if `ENGINE_OK` is set. See the flag's docs for its meaning in `pulse_health`.
     pub fn is_engine_ok(&self) -> bool {
         self.flags & ENGINE_OK != 0
     }
@@ -197,7 +265,7 @@ impl HealthCache {
         }
     }
 
-    /// True if the engine did not detect an oracle input issue in the last health pulse
+    /// True if `ORACLE_OK` is set. See the flag's docs for what it does and does not prove.
     pub fn is_oracle_ok(&self) -> bool {
         self.flags & ORACLE_OK != 0
     }

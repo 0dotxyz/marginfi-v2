@@ -160,7 +160,7 @@ account if it still has debt then, and fails while any of its positions is past 
 including collateral just seized. Repay all flashloaned debt before the flashloan ends, or
 liquidate from an account that holds no other debt.
 
-`lending_account_pulse_health` does not fail on this check. It sets `SPOT_EMA_SPREAD_EXCEEDED` (64)
+`lending_account_pulse_health` does not fail on this check. It sets `SPOT_EMA_SPREAD_EXCEEDED` (512)
 in the health cache flags when any position is past its limit, for an account with or without
 debt. While that flag is set, a borrow, or a withdraw or the end of a flashloan that leaves the
 account with debt, fails even when Initial Health is positive.

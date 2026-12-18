@@ -1,13 +1,13 @@
 use crate::{
     bank_signer, check,
-    constants::{PROGRAM_VERSION, SOLEND_PROGRAM_ID},
+    constants::SOLEND_PROGRAM_ID,
     events::{AccountEventHeader, DeleverageWithdrawFlowEvent, LendingAccountWithdrawEvent},
     state::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl, SpotEmaSpreadCheck,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl, SpotEmaSpreadCheck,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -107,7 +107,6 @@ pub fn solend_withdraw<'info>(
                 &bank,
                 &clock,
                 ctx.remaining_accounts,
-                marginfi_account.get_flag(ACCOUNT_IN_DELEVERAGE),
             )?;
 
             // Validate price is non-zero during liquidation/deleverage to prevent exploits with stale oracles
@@ -238,7 +237,6 @@ pub fn solend_withdraw<'info>(
         });
 
         let mut health_cache = HealthCache::zeroed();
-        health_cache.timestamp = Clock::get()?.unix_timestamp;
 
         marginfi_account.lending_account.sort_balances();
         marginfi_account.sync_indexer_flags();
@@ -255,11 +253,10 @@ pub fn solend_withdraw<'info>(
         // account through a different handle.
         drop(bank);
 
-        let in_receivership = marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP);
-
-        // Note: during liquidation, we skip all health checks until the end of the transaction,
-        // but we still update the price cache.
-        if !in_receivership {
+        // Note: during receivership, order execution, and rebalance, we skip the per-withdraw
+        // health check (and the bank price-cache refresh that rides on it); the wrapping
+        // instruction re-checks account health once at the end of the transaction.
+        if !marginfi_account.defers_health_to_end_instruction() {
             // Check account health, if below threshold fail transaction
             // Assuming `ctx.remaining_accounts` holds only oracle accounts
             let mut premium_scratch = PremiumScratch::default();
@@ -271,7 +268,6 @@ pub fn solend_withdraw<'info>(
                 &mut Some(&mut premium_scratch),
                 SpotEmaSpreadCheck::EnforceWeights,
             )?;
-            health_cache.program_version = PROGRAM_VERSION;
 
             // Claim premium at the old rates and refresh every liability's premium rate
             // snapshot with the post-withdraw collateral mix.
@@ -282,6 +278,15 @@ pub fn solend_withdraw<'info>(
                     &premium_scratch,
                     Clock::get()?.unix_timestamp as u64,
                     true,
+                )?;
+            }
+
+            // Gate before the cache update can trip a halt on zero-weight collateral.
+            if marginfi_account.lending_account.has_liabilities() {
+                run_cb_price_gate_skip_zero_weight(
+                    &marginfi_account,
+                    &group,
+                    ctx.remaining_accounts,
                 )?;
             }
 
@@ -300,14 +305,12 @@ pub fn solend_withdraw<'info>(
                 bank.update_cache_price(price_for_cache)?;
             }
 
-            health_cache.set_engine_ok(true);
-            marginfi_account.set_health_cache(health_cache);
-
-            // Inline CB gate: a risk-carrying withdraw reverts if any involved bank's live
-            // price has jumped past the breach threshold; a liability-free withdraw skips it.
-            if marginfi_account.lending_account.has_liabilities() {
-                run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
-            }
+            // No-op in a flashloan: end flashloan writes the cache instead.
+            commit_health_cache(
+                &mut marginfi_account,
+                health_cache,
+                Clock::get()?.unix_timestamp,
+            )?;
         } else {
             // Note: the caller can simply omit risk accounts since the risk check is ignored here,
             // that case the cache doesn't update and this does nothing.

@@ -19,9 +19,11 @@ pub const MOCKS_PROGRAM_ID: Pubkey = pubkey!("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH
 /// * 0 = invalid
 /// * 1 = 0.1.3
 /// * 2 = 0.1.4
-/// * 3 = 0.1.5
+/// * 3 = 0.1.5 through 0.1.12
+/// * 4 = 0.1.13: adds the health cache's `*_COMPUTED` flags, and `ORACLE_OK` is set by every
+///   writer rather than only `pulse_health` (see `HealthCache`)
 /// * others = invalid
-pub const PROGRAM_VERSION: u8 = 3;
+pub const PROGRAM_VERSION: u8 = 4;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "devnet")] {
