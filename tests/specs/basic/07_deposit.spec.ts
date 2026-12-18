@@ -218,7 +218,7 @@ describe("Deposit funds", () => {
       const start = 8 + 32 + 32 + i * 104;
       data[start] = 1;
       Keypair.generate().publicKey.toBuffer().copy(data, start + 1);
-      data[start + 96] = i < 7 ? 0x16 : 0x10;
+      data[start + 96] = i < 7 ? 0x14 : 0x10;
     }
     bankrunContext.setAccount(account.publicKey, { ...stored, data });
 

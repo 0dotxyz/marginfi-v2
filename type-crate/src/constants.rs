@@ -260,16 +260,10 @@ pub const DRIFT_SCALED_BALANCE_DECIMALS: u8 = 9;
 pub const MAX_COSTLY_POSITIONS: usize = 4;
 
 /// Estimated compute budget available to all active balances on an account.
-/// * A regular position costs 60k, a costly-oracle one 120k, an integration or staked one 180k,
-///   plus 20k with a circuit breaker.
 pub const POSITION_COST_BUDGET: u32 = 1_400_000;
-/// Applied to every position
+/// Cost of a regular position. PythLST, PTPyth and PythMSOL positions cost 2x, integration and
+/// staked positions 3x.
 pub const POSITION_BASE_COST: u32 = 60_000;
-/// Applied to PythLST, PTPyth and PythMSOL positions, and to integration and staked positions
-pub const POSITION_SOMEWHAT_COSTLY_SURCHARGE: u32 = 60_000;
-/// Applied to integration and staked positions
-/// * Note: always enabled together with POSITION_SOMEWHAT_COSTLY_SURCHARGE
-pub const POSITION_VERY_COSTLY_SURCHARGE: u32 = 60_000;
 /// Applied to positions with a circuit breaker enabled.
 pub const POSITION_CIRCUIT_BREAKER_SURCHARGE: u32 = 20_000;
 // WARN: You can set anything here, including a discrim that's technically "wrong" for the struct

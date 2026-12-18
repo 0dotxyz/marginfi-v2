@@ -21,8 +21,7 @@ use marginfi_type_crate::{
         ASSET_TAG_SOLEND, ASSET_TAG_STAKED, BANKRUPT_THRESHOLD, BANK_SAME_ASSET_EMODE_ELIGIBLE,
         CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, JUPLEND_EMERGENCY, KAMINO_MARKET_EMERGENCY,
         MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, POSITION_BASE_COST,
-        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET,
-        POSITION_SOMEWHAT_COSTLY_SURCHARGE, POSITION_VERY_COSTLY_SURCHARGE, PREMIUM_ACTIVE,
+        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET, PREMIUM_ACTIVE,
         ZERO_AMOUNT_THRESHOLD,
     },
     types::{
@@ -2275,12 +2274,12 @@ pub struct BankAccountWrapper<'a> {
 }
 
 /// Snapshot a bank's position costs. Integration and staked classifications take precedence
-/// over the oracle classification, so the costs are not double counted.
+/// over the oracle classification.
 pub fn position_cost_flags(bank: &Bank) -> u8 {
     let mut flags = BALANCE_COST_INITIALIZED;
     if is_integration_asset_tag(bank.config.asset_tag) || bank.config.asset_tag == ASSET_TAG_STAKED
     {
-        flags |= BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY;
+        flags |= BALANCE_VERY_COSTLY;
     } else if matches!(
         bank.config.oracle_setup,
         OracleSetup::PythLST | OracleSetup::PTPyth | OracleSetup::PythMSOL
@@ -2295,22 +2294,19 @@ pub fn position_cost_flags(bank: &Bank) -> u8 {
 
 /// Uninitialized legacy balances count at the base cost until backfilled.
 pub fn position_cost(flags: u8) -> u32 {
-    POSITION_BASE_COST
-        + if flags & BALANCE_SOMEWHAT_COSTLY != 0 {
-            POSITION_SOMEWHAT_COSTLY_SURCHARGE
-        } else {
-            0
-        }
-        + if flags & BALANCE_VERY_COSTLY != 0 {
-            POSITION_VERY_COSTLY_SURCHARGE
-        } else {
-            0
-        }
-        + if flags & BALANCE_CIRCUIT_BREAKER != 0 {
-            POSITION_CIRCUIT_BREAKER_SURCHARGE
-        } else {
-            0
-        }
+    let multiplier = if flags & BALANCE_VERY_COSTLY != 0 {
+        3
+    } else if flags & BALANCE_SOMEWHAT_COSTLY != 0 {
+        2
+    } else {
+        1
+    };
+    let breaker = if flags & BALANCE_CIRCUIT_BREAKER != 0 {
+        POSITION_CIRCUIT_BREAKER_SURCHARGE
+    } else {
+        0
+    };
+    POSITION_BASE_COST * multiplier + breaker
 }
 
 pub fn check_position_cost_budget(lending_account: &LendingAccount, bank: &Bank) -> MarginfiResult {

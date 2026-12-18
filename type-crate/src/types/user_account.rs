@@ -290,9 +290,8 @@ pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
 /// The balance had positive effective maintenance weight at the start of the current receivership.
 /// This is a transaction-scoped snapshot, not a persistent statement about the bank's weight.
 const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
-/// Position cost flags. Very costly positions set both cost tier flags.
+/// Position cost flags. At most one of the two cost tier flags is set.
 pub const BALANCE_SOMEWHAT_COSTLY: u8 = 1 << 1;
-// Note: stacks with BALANCE_SOMEWHAT_COSTLY, i.e. very costly positions always have both
 pub const BALANCE_VERY_COSTLY: u8 = 1 << 2;
 pub const BALANCE_CIRCUIT_BREAKER: u8 = 1 << 3;
 /// Set once cost flags have been initialized from the balance's bank.
@@ -374,9 +373,9 @@ pub struct Balance {
     /// Balance flags:
     /// * (1) - BALANCE_RECEIVERSHIP_COLLATERAL, transient, used in liquidation/deleverage
     ///   internally
-    /// * (2/4/8) - CU cost surchanges, tracking approximately worst-case CU usage of this kind of
-    ///   position. Cost flags stack, e.g. BALANCE_SOMEWHAT_COSTLY + BALANCE_VERY_COSTLY +
-    ///   BALANCE_CIRCUIT_BREAKER incurs the cost of all three combined.
+    /// * (2/4/8) - CU cost flags, tracking approximately worst-case CU usage of this kind of
+    ///   position: BALANCE_SOMEWHAT_COSTLY costs 2x the base, BALANCE_VERY_COSTLY 3x, and
+    ///   BALANCE_CIRCUIT_BREAKER adds a surcharge on top.
     /// * 16 - BALANCE_COST_INITIALIZED - true if backfill has ever executed, but does NOT guarantee
     ///   the flags are current (e.g. a bank may enable/disable breakers after this runs)
     pub flags: u8,
