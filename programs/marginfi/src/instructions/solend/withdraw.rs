@@ -266,6 +266,7 @@ pub fn solend_withdraw<'info>(
                 ctx.remaining_accounts,
                 &mut Some(&mut health_cache),
                 &mut Some(&mut premium_scratch),
+                true,
             )?;
 
             // Claim premium at the old rates and refresh every liability's premium rate

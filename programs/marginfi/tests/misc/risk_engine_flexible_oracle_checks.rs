@@ -11,6 +11,127 @@ use marginfi_type_crate::types::{BankConfig, BankConfigOpt, BankVaultType};
 use solana_program_test::tokio;
 
 #[tokio::test]
+async fn account_spot_health_nets_correlated_positions_and_rejects_shortfall() -> anyhow::Result<()>
+{
+    let test_f = TestFixture::new(Some(TestSettings {
+        banks: vec![
+            TestBankSetting {
+                mint: BankMint::Sol,
+                ..Default::default()
+            },
+            TestBankSetting {
+                mint: BankMint::SolEquivalent,
+                ..Default::default()
+            },
+        ],
+        protocol_fees: false,
+    }))
+    .await;
+    let sol = test_f.get_bank(&BankMint::Sol);
+    let sole = test_f.get_bank(&BankMint::SolEquivalent);
+    let lender = test_f.create_marginfi_account().await;
+    let lender_tokens = test_f
+        .sol_equivalent_mint
+        .create_token_account_and_mint_to(100)
+        .await;
+    lender
+        .try_bank_deposit(lender_tokens.key, sole, 100, None)
+        .await?;
+    let borrower = test_f.create_marginfi_account().await;
+    let collateral = test_f.sol_mint.create_token_account_and_mint_to(10).await;
+    let debt = test_f
+        .sol_equivalent_mint
+        .create_empty_token_account()
+        .await;
+    borrower
+        .try_bank_deposit(collateral.key, sol, 10, None)
+        .await?;
+
+    // Both rise 4% from their EMA. The debt leg alone would fail a 1:1 per-leg weight
+    // comparison, but the collateral offsets it and account spot health increases.
+    for feed in [PYTH_SOL_FEED, PYTH_SOL_EQUIVALENT_FEED] {
+        test_f
+            .set_pyth_oracle_price_and_ema_native(feed, 10_400_000_000, 10_000_000_000, 0, 0)
+            .await;
+    }
+    borrower
+        .try_bank_borrow_with_nonce(debt.key, sole, 9, 1)
+        .await?;
+    borrower.try_lending_account_pulse_health().await?;
+    let cache = borrower.load().await.health_cache;
+    let init_health = fixed::types::I80F48::from(cache.asset_value)
+        - fixed::types::I80F48::from(cache.liability_value);
+    let maint_health = fixed::types::I80F48::from(cache.asset_value_maint)
+        - fixed::types::I80F48::from(cache.liability_value_maint);
+    assert!(maint_health >= init_health);
+
+    // Equal downward moves leave a healthy net long position, but scale down its positive
+    // health. This is intentionally rejected by the strict account-level invariant.
+    for feed in [PYTH_SOL_FEED, PYTH_SOL_EQUIVALENT_FEED] {
+        test_f
+            .set_pyth_oracle_price_and_ema_native(feed, 9_600_000_000, 10_000_000_000, 0, 0)
+            .await;
+    }
+    let err = borrower
+        .try_bank_borrow_with_nonce(debt.key, sole, 0.001, 2)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+
+    // Collateral falls while debt stays up: Initial remains healthy, but Maintenance
+    // health is now below Initial health. Both additional borrowing and withdrawal fail.
+    test_f
+        .set_pyth_oracle_price_and_ema_native(
+            PYTH_SOL_EQUIVALENT_FEED,
+            10_400_000_000,
+            10_000_000_000,
+            0,
+            0,
+        )
+        .await;
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_000_000_000, 10_000_000_000, 0, 0)
+        .await;
+    borrower.try_lending_account_pulse_health().await?;
+    let cache = borrower.load().await.health_cache;
+    let init_health = fixed::types::I80F48::from(cache.asset_value)
+        - fixed::types::I80F48::from(cache.liability_value);
+    let maint_health = fixed::types::I80F48::from(cache.asset_value_maint)
+        - fixed::types::I80F48::from(cache.liability_value_maint);
+    assert!(init_health > fixed::types::I80F48::ZERO && maint_health < init_health);
+    let err = borrower
+        .try_bank_borrow_with_nonce(debt.key, sole, 0.001, 3)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+    let err = borrower
+        .try_bank_withdraw(collateral.key, sol, 0.001, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+    let err = borrower
+        .try_flashloan(vec![], vec![], vec![], None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+
+    // A lender with no debt can withdraw even when its own spot price is below EMA.
+    test_f
+        .set_pyth_oracle_price_and_ema_native(
+            PYTH_SOL_EQUIVALENT_FEED,
+            8_000_000_000,
+            10_000_000_000,
+            0,
+            0,
+        )
+        .await;
+    lender
+        .try_bank_withdraw(lender_tokens.key, sole, 1, None)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 /// User deposits $5000 SOLE and $500 USDC, borrowing $990 SOL should fail due to stale oracle
 async fn re_one_oracle_stale_failure() -> anyhow::Result<()> {
     let test_f = TestFixture::new(Some(TestSettings::all_banks_payer_not_admin())).await;
