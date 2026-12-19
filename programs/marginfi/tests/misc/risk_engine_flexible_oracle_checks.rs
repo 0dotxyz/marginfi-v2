@@ -9,15 +9,36 @@ use fixtures::{
 use marginfi::prelude::MarginfiError;
 use marginfi_type_crate::types::{BankConfig, BankConfigOpt, BankVaultType};
 use solana_program_test::tokio;
+use solana_sdk::pubkey::Pubkey;
 
-#[tokio::test]
-async fn account_spot_health_nets_correlated_positions_and_rejects_shortfall() -> anyhow::Result<()>
-{
+const SPOT_NOW_SLOT: u64 = 1_000;
+const SPOT_NOW: i64 = 100;
+
+fn sol_native(ui: f64) -> i64 {
+    (ui * 1e9) as i64
+}
+
+/// SOL collateral with weights 0.8/0.9, USDC and SOL-equivalent at 1/1, every feed at its default
+/// price ($1 USDC, $10 SOL and SOL-equivalent) with spot equal to its EMA.
+async fn spot_health_fixture() -> TestFixture {
+    spot_health_fixture_with_sol_max_confidence(0).await
+}
+
+async fn spot_health_fixture_with_sol_max_confidence(oracle_max_confidence: u32) -> TestFixture {
     let test_f = TestFixture::new(Some(TestSettings {
         banks: vec![
             TestBankSetting {
-                mint: BankMint::Sol,
+                mint: BankMint::Usdc,
                 ..Default::default()
+            },
+            TestBankSetting {
+                mint: BankMint::Sol,
+                config: Some(BankConfig {
+                    asset_weight_init: I80F48!(0.8).into(),
+                    asset_weight_maint: I80F48!(0.9).into(),
+                    oracle_max_confidence,
+                    ..*DEFAULT_SOL_TEST_BANK_CONFIG
+                }),
             },
             TestBankSetting {
                 mint: BankMint::SolEquivalent,
@@ -27,107 +48,240 @@ async fn account_spot_health_nets_correlated_positions_and_rejects_shortfall() -
         protocol_fees: false,
     }))
     .await;
+    test_f.set_clock(SPOT_NOW_SLOT, SPOT_NOW).await;
+    test_f
+        .set_pyth_oracle_price_and_ema_native(PYTH_USDC_FEED, 1_000_000, 1_000_000, 0, SPOT_NOW)
+        .await;
+    for feed in [PYTH_SOL_FEED, PYTH_SOL_EQUIVALENT_FEED] {
+        test_f
+            .set_pyth_oracle_price_and_ema_native(
+                feed,
+                sol_native(10.0),
+                sol_native(10.0),
+                0,
+                SPOT_NOW,
+            )
+            .await;
+    }
+    test_f
+}
+
+async fn set_sol_spot(test_f: &TestFixture, feed: Pubkey, spot: f64) {
+    test_f
+        .set_pyth_oracle_price_and_ema_native(feed, sol_native(spot), sol_native(10.0), 0, SPOT_NOW)
+        .await;
+}
+
+/// Initial health at spot gates borrows, withdrawals and flashloans; repaying and depositing still
+/// work and lift the gate.
+#[tokio::test]
+async fn spot_initial_health_gates_risk_increasing_actions() -> anyhow::Result<()> {
+    let test_f = spot_health_fixture().await;
+    let usdc = test_f.get_bank(&BankMint::Usdc);
     let sol = test_f.get_bank(&BankMint::Sol);
-    let sole = test_f.get_bank(&BankMint::SolEquivalent);
+
     let lender = test_f.create_marginfi_account().await;
-    let lender_tokens = test_f
-        .sol_equivalent_mint
-        .create_token_account_and_mint_to(100)
+    let lender_usdc = test_f
+        .usdc_mint
+        .create_token_account_and_mint_to(1_000)
         .await;
     lender
-        .try_bank_deposit(lender_tokens.key, sole, 100, None)
+        .try_bank_deposit(lender_usdc.key, usdc, 1_000, None)
         .await?;
+
     let borrower = test_f.create_marginfi_account().await;
-    let collateral = test_f.sol_mint.create_token_account_and_mint_to(10).await;
-    let debt = test_f
-        .sol_equivalent_mint
-        .create_empty_token_account()
-        .await;
+    let borrower_sol = test_f.sol_mint.create_token_account_and_mint_to(20).await;
+    let borrower_usdc = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
     borrower
-        .try_bank_deposit(collateral.key, sol, 10, None)
+        .try_bank_deposit(borrower_sol.key, sol, 10, None)
+        .await?;
+    borrower
+        .try_bank_borrow_with_nonce(borrower_usdc.key, usdc, 10, 1)
         .await?;
 
-    // Both rise 4% from their EMA. The debt leg alone would fail a 1:1 per-leg weight
-    // comparison, but the collateral offsets it and account spot health increases.
-    for feed in [PYTH_SOL_FEED, PYTH_SOL_EQUIVALENT_FEED] {
-        test_f
-            .set_pyth_oracle_price_and_ema_native(feed, 10_400_000_000, 10_000_000_000, 0, 0)
-            .await;
-    }
+    // SOL spot falls to $8.50 while its EMA stays at $10. Borrowing $50 more leaves $60 of debt:
+    // Initial health is $80 - $60 = $20 at the EMA and $68 - $60 = $8 at spot. (The rule that
+    // Maintenance health at spot must cover Initial health at the EMA would reject it: $76.50 -
+    // $60 = $16.50 < $20.)
+    set_sol_spot(&test_f, PYTH_SOL_FEED, 8.5).await;
     borrower
-        .try_bank_borrow_with_nonce(debt.key, sole, 9, 1)
+        .try_bank_borrow_with_nonce(borrower_usdc.key, usdc, 50, 2)
         .await?;
-    borrower.try_lending_account_pulse_health().await?;
-    let cache = borrower.load().await.health_cache;
-    let init_health = fixed::types::I80F48::from(cache.asset_value)
-        - fixed::types::I80F48::from(cache.liability_value);
-    let maint_health = fixed::types::I80F48::from(cache.asset_value_maint)
-        - fixed::types::I80F48::from(cache.liability_value_maint);
-    assert!(maint_health >= init_health);
 
-    // Equal downward moves leave a healthy net long position, but scale down its positive
-    // health. This is intentionally rejected by the strict account-level invariant.
-    for feed in [PYTH_SOL_FEED, PYTH_SOL_EQUIVALENT_FEED] {
-        test_f
-            .set_pyth_oracle_price_and_ema_native(feed, 9_600_000_000, 10_000_000_000, 0, 0)
-            .await;
-    }
+    // $10 more passes at the EMA ($80 - $70) but not at spot ($68 - $70)
     let err = borrower
-        .try_bank_borrow_with_nonce(debt.key, sole, 0.001, 2)
+        .try_bank_borrow_with_nonce(borrower_usdc.key, usdc, 10, 3)
         .await
         .unwrap_err();
     assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
 
-    // Collateral falls while debt stays up: Initial remains healthy, but Maintenance
-    // health is now below Initial health. Both additional borrowing and withdrawal fail.
-    test_f
-        .set_pyth_oracle_price_and_ema_native(
-            PYTH_SOL_EQUIVALENT_FEED,
-            10_400_000_000,
-            10_000_000_000,
-            0,
-            0,
-        )
-        .await;
-    test_f
-        .set_pyth_oracle_price_and_ema_native(PYTH_SOL_FEED, 8_000_000_000, 10_000_000_000, 0, 0)
-        .await;
-    borrower.try_lending_account_pulse_health().await?;
-    let cache = borrower.load().await.health_cache;
-    let init_health = fixed::types::I80F48::from(cache.asset_value)
-        - fixed::types::I80F48::from(cache.liability_value);
-    let maint_health = fixed::types::I80F48::from(cache.asset_value_maint)
-        - fixed::types::I80F48::from(cache.liability_value_maint);
-    assert!(init_health > fixed::types::I80F48::ZERO && maint_health < init_health);
+    // Withdrawing 2 SOL passes at the EMA ($64 - $60) but not at spot ($54.40 - $60)
     let err = borrower
-        .try_bank_borrow_with_nonce(debt.key, sole, 0.001, 3)
+        .try_bank_withdraw(borrower_sol.key, sol, 2, None)
         .await
         .unwrap_err();
     assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
-    let err = borrower
-        .try_bank_withdraw(collateral.key, sol, 0.001, None)
-        .await
-        .unwrap_err();
-    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+
+    // SOL spot falls to $7: Initial health is $20 at the EMA but $56 - $60 at spot. The account is
+    // not liquidatable ($63 - $60 at Maintenance), but nothing that leaves debt goes through.
+    set_sol_spot(&test_f, PYTH_SOL_FEED, 7.0).await;
     let err = borrower
         .try_flashloan(vec![], vec![], vec![], None)
         .await
         .unwrap_err();
     assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+    let err = borrower
+        .try_bank_borrow_with_nonce(borrower_usdc.key, usdc, 0.01, 4)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
 
-    // A lender with no debt can withdraw even when its own spot price is below EMA.
-    test_f
-        .set_pyth_oracle_price_and_ema_native(
-            PYTH_SOL_EQUIVALENT_FEED,
-            8_000_000_000,
-            10_000_000_000,
-            0,
-            0,
-        )
+    borrower.try_lending_account_pulse_health().await?;
+    let cache = borrower.load().await.health_cache;
+    assert!(cache.is_spot_init_unhealthy());
+    let init_health = fixed::types::I80F48::from(cache.asset_value)
+        - fixed::types::I80F48::from(cache.liability_value);
+    let maint_health = fixed::types::I80F48::from(cache.asset_value_maint)
+        - fixed::types::I80F48::from(cache.liability_value_maint);
+    assert!(init_health > fixed::types::I80F48::ZERO);
+    assert!(maint_health > fixed::types::I80F48::ZERO);
+
+    // Repaying and depositing still work. With $5 repaid and 1 more SOL, Initial health at spot is
+    // $61.60 - $55, so a small borrow goes through again.
+    borrower
+        .try_bank_repay(borrower_usdc.key, usdc, 5, None)
+        .await?;
+    borrower
+        .try_bank_deposit(borrower_sol.key, sol, 1, None)
+        .await?;
+    borrower
+        .try_bank_borrow_with_nonce(borrower_usdc.key, usdc, 1, 5)
+        .await?;
+    borrower.try_lending_account_pulse_health().await?;
+    assert!(!borrower.load().await.health_cache.is_spot_init_unhealthy());
+
+    Ok(())
+}
+
+/// A spot confidence past the bank's maximum fails the spot read, as it fails a Maintenance read:
+/// that collateral backs nothing at spot, so it cannot back new debt while it could not be
+/// liquidated against. Other collateral still can.
+#[tokio::test]
+async fn spot_initial_health_rejects_a_spot_confidence_past_the_bank_maximum() -> anyhow::Result<()>
+{
+    let test_f = spot_health_fixture_with_sol_max_confidence(u32::MAX / 100).await;
+    let usdc = test_f.get_bank(&BankMint::Usdc);
+    let sol = test_f.get_bank(&BankMint::Sol);
+    let sole = test_f.get_bank(&BankMint::SolEquivalent);
+
+    let lender = test_f.create_marginfi_account().await;
+    let lender_sole = test_f
+        .sol_equivalent_mint
+        .create_token_account_and_mint_to(100)
         .await;
     lender
-        .try_bank_withdraw(lender_tokens.key, sole, 1, None)
+        .try_bank_deposit(lender_sole.key, sole, 100, None)
         .await?;
+
+    let sol_only = test_f.create_marginfi_account().await;
+    let with_usdc = test_f.create_marginfi_account().await;
+    let sol_tokens = test_f.sol_mint.create_token_account_and_mint_to(20).await;
+    let usdc_tokens = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
+    let sole_tokens = test_f
+        .sol_equivalent_mint
+        .create_empty_token_account()
+        .await;
+    for account in [&sol_only, &with_usdc] {
+        account
+            .try_bank_deposit(sol_tokens.key, sol, 10, None)
+            .await?;
+    }
+    with_usdc
+        .try_bank_deposit(usdc_tokens.key, usdc, 100, None)
+        .await?;
+
+    // SOL's EMA has no confidence, but its spot confidence of $1 is a $2.12 band: 21.2% of the
+    // price, past the bank's 1% maximum
+    test_f
+        .set_pyth_oracle_price_and_ema_with_confs_native(
+            PYTH_SOL_FEED,
+            sol_native(10.0),
+            sol_native(10.0),
+            sol_native(1.0) as u64,
+            0,
+            SPOT_NOW,
+        )
+        .await;
+
+    // $70 of debt passes at the EMA ($80 - $70) but the SOL backs nothing at spot
+    let err = sol_only
+        .try_bank_borrow_with_nonce(sole_tokens.key, sole, 7, 1)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+
+    // $100 of USDC covers the same debt at spot without the SOL
+    with_usdc
+        .try_bank_borrow_with_nonce(sole_tokens.key, sole, 7, 2)
+        .await?;
+
+    Ok(())
+}
+
+/// Each total is taken over the whole account: collateral and debt on feeds that move together
+/// offset each other, which a worst-of-both-prices check on each position would not allow.
+#[tokio::test]
+async fn spot_initial_health_nets_positions_and_spares_accounts_without_debt() -> anyhow::Result<()>
+{
+    let test_f = spot_health_fixture().await;
+    let sol = test_f.get_bank(&BankMint::Sol);
+    let sole = test_f.get_bank(&BankMint::SolEquivalent);
+
+    let lender = test_f.create_marginfi_account().await;
+    let lender_sole = test_f
+        .sol_equivalent_mint
+        .create_token_account_and_mint_to(100)
+        .await;
+    lender
+        .try_bank_deposit(lender_sole.key, sole, 100, None)
+        .await?;
+
+    let borrower = test_f.create_marginfi_account().await;
+    let borrower_sol = test_f.sol_mint.create_token_account_and_mint_to(10).await;
+    let borrower_sole = test_f
+        .sol_equivalent_mint
+        .create_empty_token_account()
+        .await;
+    borrower
+        .try_bank_deposit(borrower_sol.key, sol, 10, None)
+        .await?;
+    borrower
+        .try_bank_borrow_with_nonce(borrower_sole.key, sole, 7.9, 1)
+        .await?;
+
+    // Both fall 4% below their EMA. After borrowing 0.05 more, Initial health is $80 - $79.50 at
+    // the EMA and $76.80 - $76.32 at spot: both positive. Collateral at spot against debt at the
+    // EMA would be $76.80 - $79.50.
+    set_sol_spot(&test_f, PYTH_SOL_FEED, 9.6).await;
+    set_sol_spot(&test_f, PYTH_SOL_EQUIVALENT_FEED, 9.6).await;
+    borrower
+        .try_bank_borrow_with_nonce(borrower_sole.key, sole, 0.05, 2)
+        .await?;
+
+    // The debt's spot rises 4% above its EMA instead: $76.80 - $82.68 at spot
+    set_sol_spot(&test_f, PYTH_SOL_EQUIVALENT_FEED, 10.4).await;
+    let err = borrower
+        .try_bank_borrow_with_nonce(borrower_sole.key, sole, 0.001, 3)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+
+    // A lender with no debt withdraws regardless of how far its collateral's spot is below its EMA
+    set_sol_spot(&test_f, PYTH_SOL_EQUIVALENT_FEED, 5.0).await;
+    lender
+        .try_bank_withdraw(lender_sole.key, sole, 1, None)
+        .await?;
+
     Ok(())
 }
 

@@ -93,7 +93,7 @@ pub const MAX_EXECUTE_RECORD_BALANCES: usize = MAX_LENDING_ACCOUNT_BALANCES - 2;
 
 // Records key information about the account during order execution.
 // It is closed after the order completes with funds returned to the executor.
-assert_struct_size!(ExecuteOrderRecord, 872);
+assert_struct_size!(ExecuteOrderRecord, 888);
 assert_struct_align!(ExecuteOrderRecord, 8);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -108,7 +108,10 @@ pub struct ExecuteOrderRecord {
     pub active_balance_count: u8,
     pub inactive_balance_count: u8,
     _reserved0: [u8; 6],
+    /// Net Equity value of the order's balances at the EMA when execution started
     pub order_start_health: WrappedI80F48,
+    /// The same net value at spot prices (see `SpotTotals`), when execution started
+    pub order_start_health_spot: WrappedI80F48,
 }
 
 // This is used to ensure the balance state after execution stays the same.

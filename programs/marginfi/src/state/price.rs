@@ -2616,6 +2616,53 @@ impl PythPushOraclePriceFeed {
         Ok(min(conf_interval, capped_conf_interval))
     }
 
+    /// Spot and EMA, each moved toward `bias` by its confidence band as the risk engine applies
+    /// it (`CONF_INTERVAL_MULTIPLE` times the confidence, capped at `MAX_CONF_INTERVAL` of the
+    /// price), as raw integers times 100. Both share the feed's exponent and any multiplier, so
+    /// their ratio scales an EMA valuation to spot with no fixed-point conversion.
+    ///
+    /// The spot band is checked against `oracle_max_confidence` exactly as a risk engine read of
+    /// spot checks it (0 means the 10% default): `None` past it, or if either adjusted price is
+    /// not positive. The EMA band is not checked here; the EMA valuation already read it.
+    #[inline(always)]
+    pub fn biased_spot_and_ema_x100(
+        &self,
+        bias: PriceBias,
+        oracle_max_confidence: u32,
+    ) -> Option<(u128, u128)> {
+        let spot = self.price.price as i128;
+        let ema = self.ema_price.price as i128;
+        let spot_conf = self.price.conf as i128;
+        let ema_conf = self.ema_price.conf as i128;
+        let max_confidence = if oracle_max_confidence > 0 {
+            oracle_max_confidence
+        } else {
+            u32::MAX / 10
+        } as i128;
+        // `2.12 * conf > spot * max / u32::MAX`, times `100 * u32::MAX`. Products of i64/u64 values,
+        // u32 values and small constants stay under 2^105: no i128 overflow.
+        if spot <= 0
+            || spot_conf * CONF_INTERVAL_MULTIPLE_X100 * u32::MAX as i128
+                > spot * 100 * max_confidence
+        {
+            return None;
+        }
+        let band = |price: i128, conf: i128| {
+            (conf * CONF_INTERVAL_MULTIPLE_X100).min(price.max(0) * MAX_CONF_INTERVAL_X100)
+        };
+        let (spot, ema) = match bias {
+            PriceBias::Low => (
+                spot * 100 - band(spot, spot_conf),
+                ema * 100 - band(ema, ema_conf),
+            ),
+            PriceBias::High => (
+                spot * 100 + band(spot, spot_conf),
+                ema * 100 + band(ema, ema_conf),
+            ),
+        };
+        (spot > 0 && ema > 0).then_some((spot as u128, ema as u128))
+    }
+
     #[inline(always)]
     fn get_ema_price(&self) -> MarginfiResult<I80F48> {
         pyth_price_components_to_i80f48(
@@ -2735,6 +2782,11 @@ fn pyth_price_components_to_i80f48(price: I80F48, exponent: i32) -> MarginfiResu
 
     Ok(price)
 }
+
+/// `CONF_INTERVAL_MULTIPLE` (2.12) times 100
+const CONF_INTERVAL_MULTIPLE_X100: i128 = 212;
+/// `MAX_CONF_INTERVAL` (5%) times 100
+const MAX_CONF_INTERVAL_X100: i128 = 5;
 
 #[cfg(test)]
 mod tests {

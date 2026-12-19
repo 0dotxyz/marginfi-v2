@@ -12,7 +12,7 @@ use crate::{
     constants::PROGRAM_VERSION,
     events::HealthPulseEvent,
     state::marginfi_account::{
-        check_account_bankrupt, check_account_init_health,
+        check_account_bankrupt, check_account_init_health_and_report_spot,
         check_pre_liquidation_condition_and_get_account_health,
         compute_has_isolated_liability_flag,
     },
@@ -45,9 +45,10 @@ pub fn lending_account_pulse_health<'info>(
 
     // Check account init health using heap reuse optimization. Also collects the premium
     // scratch: this permissionless ix doubles as the premium crank, materializing dormant
-    // accounts' pending premium and refreshing stale rate snapshots.
+    // accounts' pending premium and refreshing stale rate snapshots. The same pass reports
+    // Initial health at spot (`SPOT_INIT_UNHEALTHY`).
     let mut premium_scratch = PremiumScratch::default();
-    let engine_result = check_account_init_health(
+    let engine_result = check_account_init_health_and_report_spot(
         &marginfi_account,
         &group,
         ctx.remaining_accounts,
