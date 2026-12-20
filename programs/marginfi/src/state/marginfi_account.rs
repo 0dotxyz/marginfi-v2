@@ -10,7 +10,10 @@ use crate::{
     },
     utils::{is_integration_asset_tag, NumTraitsWithTolerance},
 };
-use anchor_lang::prelude::*;
+use anchor_lang::{
+    prelude::*,
+    solana_program::instruction::{get_stack_height, TRANSACTION_LEVEL_STACK_HEIGHT},
+};
 use fixed::types::I80F48;
 use marginfi_type_crate::{
     constants::{
@@ -100,8 +103,10 @@ pub trait MarginfiAccountImpl {
 /// Returns `true` if the signer is authorized, `false` otherwise.
 ///
 /// Authorization rules (checked in order):
-/// 1. If `allow_rebalance` is true and the account is in a rebalance → `true`
-/// 2. If `allow_receivership` is true and the (NOT signer's) account is in receivership → `true`
+/// 1. If `allow_rebalance` is true and the account is in a rebalance → `true` only if the
+///    instruction is top-level (not a CPI)
+/// 2. If `allow_receivership` is true and the account is in receivership → `true` only for a
+///    signer other than the account authority and a stack height of at most 2
 /// 3. If `allow_order_execution` is true and the account is in order execution → `true`
 /// 4. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
 /// 5. Otherwise → `true` only if signer is the account authority
@@ -118,11 +123,15 @@ pub fn is_signer_authorized(
     // cannot authorize unrelated instructions; bounded by the rebalance start/end value-conservation
     // checks and the exclusive-ix allowlist (only withdraw/deposit + start/end may appear).
     if allow_rebalance && marginfi_account.get_flag(ACCOUNT_IN_REBALANCE) {
-        return true;
+        // Defense-in-depth: the allowlist permits only top-level instructions. If an otherwise
+        // allowed instruction were somehow reached by CPI, we would reject it here.
+        return get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT;
     }
 
     if allow_receivership && marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
-        return marginfi_account.authority != signer; // forbidden to take receivership of your own account
+        // Tx height is a defense in depth: stack height + 1 are restricted programs already
+        return marginfi_account.authority != signer
+            && get_stack_height() <= TRANSACTION_LEVEL_STACK_HEIGHT + 1;
     }
 
     if allow_order_execution && marginfi_account.get_flag(ACCOUNT_IN_ORDER_EXECUTION) {
@@ -2852,6 +2861,69 @@ mod test {
     use bytemuck::Zeroable;
     use fixed_macro::types::I80F48;
     use marginfi_type_crate::types::basis_to_u32;
+    use solana_program::program_stubs::{set_syscall_stubs, SyscallStubs};
+    use std::cell::Cell;
+
+    thread_local! {
+        static TEST_STACK_HEIGHT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    struct StackHeightStubs;
+
+    impl SyscallStubs for StackHeightStubs {
+        fn sol_get_stack_height(&self) -> u64 {
+            TEST_STACK_HEIGHT.with(Cell::get)
+        }
+    }
+
+    struct RestoreSyscallStubs(Option<Box<dyn SyscallStubs>>);
+
+    impl Drop for RestoreSyscallStubs {
+        fn drop(&mut self) {
+            set_syscall_stubs(self.0.take().unwrap());
+        }
+    }
+
+    #[test]
+    fn receivership_authorization_limits_stack_height() {
+        let _restore = RestoreSyscallStubs(Some(set_syscall_stubs(Box::new(StackHeightStubs))));
+        let authority = Pubkey::new_unique();
+        let receiver = Pubkey::new_unique();
+        let admin = Pubkey::new_unique();
+        let mut account = MarginfiAccount::zeroed();
+        account.authority = authority;
+        account.set_flag(ACCOUNT_IN_RECEIVERSHIP, false);
+
+        // Liquidation and deleverage both use the receivership authorization branch.
+        for deleverage in [false, true] {
+            if deleverage {
+                account.set_flag(ACCOUNT_IN_DELEVERAGE, false);
+            }
+            for stack_height in 1..=2 {
+                TEST_STACK_HEIGHT.with(|height| height.set(stack_height));
+                assert!(is_signer_authorized(
+                    &account, admin, receiver, true, false, false
+                ));
+                assert!(!is_signer_authorized(
+                    &account, admin, authority, true, false, false
+                ));
+                assert!(!is_signer_authorized(
+                    &account, admin, receiver, false, false, false
+                ));
+            }
+
+            for stack_height in [3, 4, 5] {
+                TEST_STACK_HEIGHT.with(|height| height.set(stack_height));
+                assert!(!is_signer_authorized(
+                    &account, admin, receiver, true, false, false
+                ));
+            }
+            // Callers that do not opt into receivership retain normal authority checks.
+            assert!(is_signer_authorized(
+                &account, admin, authority, false, false, false
+            ));
+        }
+    }
 
     fn same_asset_eligible_bank(mint: Pubkey, oracle_key: Pubkey, liab_weight: I80F48) -> Bank {
         let mut bank = Bank::zeroed();
