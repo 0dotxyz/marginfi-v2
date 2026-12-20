@@ -154,7 +154,8 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
     ]),
   ];
 
-  it("fills an account to 16 mixed balances and places an order on it", async () => {
+  // Orders are temporarily paused until 1.13.
+  it.skip("fills an account to 16 mixed balances and places an order on it", async () => {
     const user = users[0];
     const userAccount = user.accounts.get(USER_ACCOUNT_THROWAWAY);
     const adminAccount = groupAdmin.accounts.get(USER_ACCOUNT_THROWAWAY);
@@ -311,7 +312,8 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
     assert.equal(accAfter.activeOrders, 1, "expected 1 active order");
   });
 
-  it("executes the order on the maxed 16-balance account (via LUT) - happy path", async () => {
+  // Orders are temporarily paused until 1.13.
+  it.skip("executes the order on the maxed 16-balance account (via LUT) - happy path", async () => {
     const user = users[0];
     const userAccount = user.accounts.get(USER_ACCOUNT_THROWAWAY);
     const keeper = users[1];

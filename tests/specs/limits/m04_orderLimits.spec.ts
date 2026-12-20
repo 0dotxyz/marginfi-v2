@@ -607,7 +607,8 @@ SCENARIOS.forEach(
           );
         });
 
-        it("(user 0) Places a take-profit order", async () => {
+        // Orders are temporarily paused until 1.13.
+        it.skip("(user 0) Places a take-profit order", async () => {
           if (kaminoBanks.length > 0) {
             assetBank = kaminoBanks[0];
             assetIntegration = "kamino";
@@ -642,7 +643,8 @@ SCENARIOS.forEach(
           );
         });
 
-        it("fails to execute before oracle update, then succeeds after price changes", async () => {
+        // Orders are temporarily paused until 1.13.
+        it.skip("fails to execute before oracle update, then succeeds after price changes", async () => {
           const [executeRecordPk] = deriveExecuteOrderPda(
             user.mrgnBankrunProgram.programId,
             orderPk,

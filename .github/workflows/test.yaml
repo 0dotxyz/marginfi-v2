@@ -23,6 +23,7 @@ env:
   RUST_TOOLCHAIN: 1.90.0
   SOLANA_CLI_VERSION: 3.1.13
   ANCHOR_CLI_VERSION: 1.0.2
+  SBPF_V3_TOOLS_VERSION: v1.54
   CARGO_TERM_COLOR: always
   # Trident-stack-only env. Kept here so the whole file shares one
   # convention; the libfuzzer + anchor stacks ignore these.
@@ -67,14 +68,14 @@ jobs:
   # Shared Anchor build — runs in parallel with lint / test-unit /
   # trident-build. Produces:
   #
-  #   target/sbf/deploy/*.so     – mainnet-ID workspace build, for Rust
-  #                                 nextest integration tests
+  #   target/sbf/deploy/*.so     – mainnet-ID v0 workspace build, for the
+  #                                 Solana 3.1 Rust nextest runner
   #   target/deploy/marginfi.so   – LOCALNET-ID marginfi (via the
   #                                 `--no-default-features --features
   #                                 custom-heap` build flag), for the
-  #                                 TS bankrun stack
-  #   target/deploy/mocks.so      – no ID variation, for TS bankrun
-  #   target/deploy/test_transfer_hook.so – no ID variation, for TS bankrun
+  #                                 TypeScript LiteSVM stack (sBPF v3)
+  #   target/deploy/mocks.so      – sBPF v3 mock for TypeScript LiteSVM
+  #   target/deploy/test_transfer_hook.so – sBPF v3 transfer hook
   #   target/idl/*.json           – IDLs for both stacks. Address fields
   #                                 reflect whichever variant was built
   #                                 last (localnet for marginfi.json,
@@ -100,9 +101,9 @@ jobs:
       with:
         path: |
           target/sbf
-        key: anchor-sbf-${{ runner.os }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ hashFiles('Anchor.toml', 'Cargo.lock', 'programs/**/Cargo.toml', 'programs/**/Xargo.toml', 'programs/**/src/**') }}
+        key: anchor-sbf-v0-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ hashFiles('Anchor.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/build-workspace.sh', 'programs/**/Cargo.toml', 'programs/**/Xargo.toml', 'programs/**/src/**', 'type-crate/**', 'id-crate/**') }}
         restore-keys: |
-          anchor-sbf-${{ runner.os }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.ANCHOR_SHA }}-
+          anchor-sbf-v0-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-
     - name: Cache Anchor localnet build (TS bankrun consumers)
       uses: actions/cache@v4
       with:
@@ -110,17 +111,33 @@ jobs:
           target/deploy
           target/idl
           target/types
-        key: anchor-localnet-${{ runner.os }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.ANCHOR_SHA }}-${{ hashFiles('Anchor.toml', 'Cargo.lock', 'programs/**/Cargo.toml', 'programs/**/Xargo.toml', 'programs/**/src/**') }}
+        key: anchor-localnet-sbpf3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ env.SBPF_V3_TOOLS_VERSION }}-${{ hashFiles('Anchor.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/build-localnet-v3.sh', 'programs/**/Cargo.toml', 'programs/**/Xargo.toml', 'programs/**/src/**', 'type-crate/**', 'id-crate/**') }}
         restore-keys: |
-          anchor-localnet-${{ runner.os }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.ANCHOR_SHA }}-
+          anchor-localnet-sbpf3-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ env.SBPF_V3_TOOLS_VERSION }}-
+    - name: Cache localnet sBPF v3 build dependencies
+      uses: actions/cache@v4
+      with:
+        path: target/sbf-v3-localnet
+        key: localnet-sbpf3-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.SOLANA_CLI_VERSION }}-${{ env.SBPF_V3_TOOLS_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'programs/**/src/**', 'type-crate/**', 'id-crate/**') }}
+        restore-keys: |
+          localnet-sbpf3-cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.SOLANA_CLI_VERSION }}-${{ env.SBPF_V3_TOOLS_VERSION }}-
     - name: Build workspace (mainnet IDs → target/sbf/)
       uses: ./.github/actions/build-workspace/
+    - name: Verify Rust integration program architecture
+      run: readelf -h target/sbf/deploy/marginfi.so | grep -Eq 'Flags:[[:space:]]+0x0([,[:space:]]|$)'
     - name: Build mocks (target/deploy/)
       run: anchor build -p mocks --ignore-keys
     - name: Build transfer-hook (target/deploy/)
       run: anchor build -p test_transfer_hook --no-idl
     - name: Build marginfi localnet (target/deploy/)
       run: anchor build -p marginfi -- --no-default-features --features custom-heap
+    - name: Build localnet programs for sBPF v3
+      run: ./scripts/build-localnet-v3.sh
+    - name: Verify TypeScript program architectures
+      run: |
+        for program in marginfi mocks test_transfer_hook; do
+          readelf -h "target/deploy/${program}.so" | grep -Eq 'Flags:[[:space:]]+0x3([,[:space:]]|$)'
+        done
     - name: Upload anchor-build artifact
       uses: actions/upload-artifact@v4
       with:
@@ -269,6 +286,11 @@ jobs:
         # The artifact preserves `target/{sbf/deploy,deploy,idl,types}/`
         # subdir structure as-uploaded — no layout fix-up needed.
         path: target
+    - name: Verify downloaded sBPF v3 programs
+      run: |
+        for program in marginfi mocks test_transfer_hook; do
+          readelf -h "target/deploy/${program}.so" | grep -Eq 'Flags:[[:space:]]+0x3([,[:space:]]|$)'
+        done
 
     - name: Setup Node.js
       uses: actions/setup-node@v4
@@ -296,36 +318,7 @@ jobs:
     - name: Install JS deps
       run: yarn install --immutable
 
-    # ─── Cache transfer hook ─────────────────────────────────────────────
-    - name: Cache transfer-hook build
-      uses: actions/cache@v3
-      id: cache-transfer
-      with:
-        path: target/deploy/test_transfer_hook.so
-        key: anchor-transfer-hook-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ hashFiles('Anchor.toml', 'Cargo.lock', '**/Cargo.toml', 'programs/test_transfer_hook/src/**/*') }}
-
-    - name: Build transfer hook
-      if: steps.cache-transfer.outputs.cache-hit != 'true'
-      run: anchor build -p test_transfer_hook --no-idl --ignore-keys
-
-    # ─── Cache mocks program ─────────────────────────────────────────────
-    - name: Cache mocks build & IDL
-      uses: actions/cache@v3
-      id: cache-mocks
-      with:
-        path: |
-          target/deploy/mocks.so
-          target/idl/mocks.json
-          target/types/mocks.ts
-        key: anchor-mocks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.ANCHOR_CLI_VERSION }}-${{ env.SOLANA_CLI_VERSION }}-${{ hashFiles('Anchor.toml', 'Cargo.lock', '**/Cargo.toml', 'programs/**/Xargo.toml', 'programs/mocks/src/**/*', 'programs/marginfi/src/**/*', 'type-crate/src/**/*', 'id-crate/src/**/*') }}
-
-    - name: Build mocks
-      if: steps.cache-mocks.outputs.cache-hit != 'true'
-      run: anchor build -p mocks --ignore-keys
-
-    # ─── Marginfi always builds from scratch ─────────────────────────
-    - name: Build marginfi
-      run: anchor build -p marginfi -- --no-default-features --features custom-heap
+    # Run the v3 programs and IDLs built by anchor-build without rebuilding them.
 
     - name: Run Anchor tests (retry on segfault)
       run: |

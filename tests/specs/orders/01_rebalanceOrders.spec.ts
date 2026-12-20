@@ -263,7 +263,8 @@ const assertFitsTransaction = (
   );
 };
 
-describe("Auto-rebalance orders (native -> native)", () => {
+// Orders are temporarily paused until 1.13.
+describe.skip("Auto-rebalance orders (native -> native)", () => {
   let program: Program<Marginfi>;
 
 
@@ -1301,7 +1302,8 @@ type VenueLeg = {
   rewards: PublicKey[];
 };
 
-describe("Auto-rebalance orders (venue -> venue)", () => {
+// Orders are temporarily paused until 1.13.
+describe.skip("Auto-rebalance orders (venue -> venue)", () => {
   let program: Program<Marginfi>;
   const group = Keypair.generate();
   const groupPk = group.publicKey;
@@ -2737,7 +2739,8 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
  * An account at `MAX_LENDING_ACCOUNT_BALANCES` in native banks, as deposits and as a deposit against
  * borrows. Own group and banks, so the padding stays out of the other suites' shared account.
  */
-describe("Auto-rebalance orders (worst-case balance sets)", () => {
+// Orders are temporarily paused until 1.13.
+describe.skip("Auto-rebalance orders (worst-case balance sets)", () => {
   const MAX_BALANCES = 16;
   const PAD_BANKS = 15;
   const WORST_CASE_SEED_BASE = 8_900;

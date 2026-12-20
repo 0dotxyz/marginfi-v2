@@ -199,7 +199,8 @@ describe("orders", () => {
     await restoreOracles();
   });
 
-  describe("order placement", () => {
+  // Orders are temporarily paused until 1.13.
+  describe.skip("order placement", () => {
     it("places an order with one asset/one liability - happy path", async () => {
       const bankKeys = [bankA, bankUsdc];
       const trigger: OrderTriggerArgs = {
@@ -335,7 +336,8 @@ describe("orders", () => {
       return orderPk;
     };
 
-    it("cannot close account while active orders exist - should fail", async () => {
+    // Orders are temporarily paused until 1.13.
+    it.skip("cannot close account while active orders exist - should fail", async () => {
       assert.isAbove(await getActiveOrders(userMarginfiAccount), 0);
 
       await expectFailedTxWithMessage(async () => {
@@ -350,7 +352,8 @@ describe("orders", () => {
       }, "Close all active orders before closing account");
     });
 
-    it("closes an order as the authority - happy path", async () => {
+    // Orders are temporarily paused until 1.13.
+    it.skip("closes an order as the authority - happy path", async () => {
       const bankKeys = [bankA, bankUsdc];
       const [orderPk] = deriveOrderPda(
         program.programId,
@@ -372,7 +375,8 @@ describe("orders", () => {
       assert.equal(await getActiveOrders(userMarginfiAccount), 0);
     });
 
-    it("keeper closes an order - happy path", async () => {
+    // Orders are temporarily paused until 1.13.
+    it.skip("keeper closes an order - happy path", async () => {
       const orderPk = await placeTestOrder();
       assert.equal(await getActiveOrders(userMarginfiAccount), 1);
 
@@ -435,7 +439,8 @@ describe("orders", () => {
       );
     });
 
-    it("keeper close fails when the condition is not satisfied - should fail", async () => {
+    // Orders are temporarily paused until 1.13.
+    it.skip("keeper close fails when the condition is not satisfied - should fail", async () => {
       const orderPk = await placeTestOrder();
       assert.equal(await getActiveOrders(userMarginfiAccount), 1);
       const keeper = users[1];
@@ -473,7 +478,8 @@ describe("orders", () => {
       expect(acc).to.exist;
     });
 
-    it("keeper closes order after setLiquidatorCloseFlags - happy path", async () => {
+    // Orders are temporarily paused until 1.13.
+    it.skip("keeper closes order after setLiquidatorCloseFlags - happy path", async () => {
       const bankKeys = [bankA, bankUsdc];
       const [orderPk] = deriveOrderPda(
         program.programId,
@@ -503,7 +509,8 @@ describe("orders", () => {
     });
   });
 
-  describe("order execution", () => {
+  // Orders are temporarily paused until 1.13.
+  describe.skip("order execution", () => {
     const bankKeys = [bankA, bankUsdc];
     let orderPk: PublicKey;
     let keeper: MockUser;

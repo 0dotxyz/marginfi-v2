@@ -5,6 +5,7 @@
 - Quick `cargo check` of the program: `cargo check -p marginfi --no-default-features --features custom-heap`
 - Full SBF build for TS tests: `anchor build -p marginfi -- --no-default-features --features custom-heap` (produces `target/deploy/marginfi.so` with the **localnet** program ID and refreshes `target/idl/marginfi.json` + `target/types/marginfi.ts`)
 - The TS test runner also needs the mocks IDL: `anchor build -p mocks --ignore-keys` (run once, or after touching `programs/mocks`)
+- To run TypeScript tests against sBPF v3, first build the IDLs as above, then run `./scripts/build-localnet-v3.sh`. This replaces the localnet program binaries with v3 builds using platform-tools v1.54; the Rust integration stack still needs its separate v0 binaries.
 - If `anchor build` fails with `found invalid metadata files for crate juplend_mocks`, delete the stale rlib and rebuild:
   ```sh
   find target/debug/deps -name "libjuplend_mocks*" -delete
@@ -70,6 +71,7 @@ These don't need a `.so` and don't hit either of the two stacks above.
 ./scripts/build-workspace.sh                                          # mainnet ID → target/sbf/deploy
 anchor build -p mocks --ignore-keys
 anchor build -p marginfi -- --no-default-features --features custom-heap   # localnet ID → target/deploy
+./scripts/build-localnet-v3.sh                                          # sBPF v3 for TypeScript tests
 
 # 2. Run both stacks
 ./scripts/test-program.sh all   # Rust integration

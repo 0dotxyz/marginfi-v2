@@ -37,6 +37,7 @@ env:
   RUST_TOOLCHAIN: 1.90.0
   SOLANA_CLI_VERSION: 3.1.13
   ANCHOR_CLI_VERSION: 1.0.2
+  SBPF_V3_TOOLS_VERSION: v1.54
 
 jobs:
   bundle:
@@ -80,7 +81,9 @@ jobs:
           # limit) and tripped the gate below on crates this harness never ships.
           CARGO_PROFILE_RELEASE_DEBUG=2 CARGO_PROFILE_RELEASE_STRIP=none \
             cargo build-sbf --manifest-path programs/marginfi/Cargo.toml \
+              --arch v3 --tools-version "$SBPF_V3_TOOLS_VERSION" \
               2>&1 | tee /tmp/symbols.log
+          readelf -h target/deploy/marginfi.so | grep -Eq 'Flags:[[:space:]]+0x3([,[:space:]]|$)'
           # solend_mocks is a workspace crate here, not a checked-in fixture, and
           # the harness registers it at the real Solend id to exercise the deposit
           # CPI. Built separately so `anchor build -p marginfi` above stays the
@@ -89,7 +92,8 @@ jobs:
           # programs registered in Anchor.toml and solend-mocks is not one of them
           # ("Error: solend_mocks is not part of the workspace"), so the SBF artifact
           # was never produced and staging then failed on the missing fixture.
-          cargo build-sbf --manifest-path programs/solend-mocks/Cargo.toml 2>&1 | tail -5 || \
+          cargo build-sbf --manifest-path programs/solend-mocks/Cargo.toml \
+            --arch v3 --tools-version "$SBPF_V3_TOOLS_VERSION" 2>&1 | tail -5 || \
             echo "::warning::solend_mocks build failed; staging will fall back to a fixture"
 
       # `cargo build-sbf` reports frame-size violations on stdout while exiting 0.
@@ -123,16 +127,10 @@ jobs:
           cp target/deploy/marginfi.so fuzz/crucible/programs/marginfi_program.so
           # The unstripped artifact lives in the workspace target dir, not deploy/ --
           # a cp from the wrong path silently ships no debug symbols.
-          # GLOB the target-triple dir; do not enumerate it. v1.51 alone ships
-          # sbf-, sbpf- and sbpfv1..v4-solana-solana, and which one build-sbf
-          # writes depends on the CLI driving it -- a fixed two-entry list found
-          # NOTHING on CI while working locally, and a missing symbols file is
-          # silent: the campaign runs and renders no source coverage.
-          sym=""
-          for cand in $(ls -t target/*/release/marginfi.so 2>/dev/null); do
-            sym="$cand"; break
-          done
-          if [ -n "$sym" ]; then
+          # The pinned sBPF v3 toolchain uses this target triple. Do not use a
+          # glob: a cached v0 binary could be newer but have different PCs.
+          sym=target/sbpfv3-solana-solana/release/marginfi.so
+          if [ -f "$sym" ]; then
             cp "$sym" fuzz/crucible/programs/marginfi_symbols.so
             echo "  staged marginfi_symbols.so <- $sym"
           else
