@@ -106,7 +106,7 @@ pub trait MarginfiAccountImpl {
 /// 1. If `allow_rebalance` is true and the account is in a rebalance → `true` only if the
 ///    instruction is top-level (not a CPI)
 /// 2. If `allow_receivership` is true and the account is in receivership → `true` only for a
-///    signer other than the account authority and a stack height of at most 3
+///    signer other than the account authority and a stack height of at most 2
 /// 3. If `allow_order_execution` is true and the account is in order execution → `true`
 /// 4. If the account is frozen → `true` only if signer is the governance admin (the slow authority)
 /// 5. Otherwise → `true` only if signer is the account authority
@@ -2899,7 +2899,7 @@ mod test {
             if deleverage {
                 account.set_flag(ACCOUNT_IN_DELEVERAGE, false);
             }
-            for stack_height in 1..=3 {
+            for stack_height in 1..=2 {
                 TEST_STACK_HEIGHT.with(|height| height.set(stack_height));
                 assert!(is_signer_authorized(
                     &account, admin, receiver, true, false, false
@@ -2912,7 +2912,7 @@ mod test {
                 ));
             }
 
-            for stack_height in [4, 5] {
+            for stack_height in [3, 4, 5] {
                 TEST_STACK_HEIGHT.with(|height| height.set(stack_height));
                 assert!(!is_signer_authorized(
                     &account, admin, receiver, true, false, false
