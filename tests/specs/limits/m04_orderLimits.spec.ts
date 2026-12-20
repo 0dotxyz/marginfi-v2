@@ -134,7 +134,9 @@ SCENARIOS.forEach(
     const groupBuff = groupSeedForScenario(scenarioIndex);
     const USER_ACCOUNT_THROWAWAY = userAccountNameForScenario(scenarioIndex);
 
-    describe(
+    // Orders and rebalance are paused until 1.13 (#794).
+
+    describe.skip(
       scenarioName(kaminoDeposits, driftDeposits, juplendDeposits),
       () => {
         let banks: PublicKey[] = [];

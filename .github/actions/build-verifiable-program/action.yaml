@@ -31,7 +31,7 @@ runs:
     #       ~/.cargo/bin/solana-verify
     #     key: cargo-${{ runner.os }}-solana-verify
 
-    - run: cargo install solana-verify --git https://github.com/Ellipsis-Labs/solana-verifiable-build --rev 8f6f56908a0b0f35cb84d06f167c25c286ccf0ac
+    - run: cargo install solana-verify --version 0.5.1 --locked
       # if: steps.cache-solana-verify.outputs.cache-hit != 'true'
       shell: bash
 

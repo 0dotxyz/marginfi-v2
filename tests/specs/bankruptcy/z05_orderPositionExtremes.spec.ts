@@ -69,7 +69,8 @@ import { assert } from "chai";
  * banks; the other 14 balances are untouched collateral. This exactly hits the order execute-record
  * limit (MAX_EXECUTE_RECORD_BALANCES = MAX_LENDING_ACCOUNT_BALANCES - 2 = 14 non-order balances).
  */
-describe("Order position extremes (16 balances, mixed normal + integration)", () => {
+// Orders and rebalance are paused until 1.13 (#794).
+describe.skip("Order position extremes (16 balances, mixed normal + integration)", () => {
   const startingSeed = 950;
   // Keypair.fromSeed requires exactly 32 bytes.
   const groupBuff = Buffer.from("MARGINFI_GROUP_SEED_ORDER_XTREME");

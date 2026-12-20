@@ -71,7 +71,9 @@ let oracleBaseline: {
   usdcPrice: number;
 };
 
-describe("orders", () => {
+// Orders and rebalance are paused until 1.13 (#794).
+
+describe.skip("orders", () => {
   let user: MockUser;
   let userProgram: Program<Marginfi>;
   let userMarginfiAccount: PublicKey;

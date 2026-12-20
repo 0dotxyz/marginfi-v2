@@ -993,6 +993,7 @@ async fn premium_direct_liquidation_refreshes_snapshots() -> anyhow::Result<()> 
 /// Order execution must re-weight surviving liabilities: the end-of-order health pass owns the
 /// snapshot refresh that withdraw deferred while ACCOUNT_IN_ORDER_EXECUTION was set.
 #[tokio::test]
+#[ignore = "orders and rebalance are paused until 1.13 (#794)"]
 async fn premium_order_execution_reweights_surviving_liability() -> anyhow::Result<()> {
     use marginfi_type_crate::types::{OrderTrigger, WrappedI80F48};
     use solana_sdk::{account::Account, transaction::Transaction};

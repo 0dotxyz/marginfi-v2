@@ -807,6 +807,7 @@ async fn run_order_execution(
 /// Order execution clears the tag once the account is maintenance-healthy, while it still
 /// carries the Fixed debt.
 #[tokio::test]
+#[ignore = "orders and rebalance are paused until 1.13 (#794)"]
 async fn order_execution_clears_the_tag_when_healthy() -> anyhow::Result<()> {
     let (test_f, borrower, order_pda, keeper, keeper_usdc, keeper_sol) =
         setup_tagged_order_account(1.0).await?;
@@ -828,6 +829,7 @@ async fn order_execution_clears_the_tag_when_healthy() -> anyhow::Result<()> {
 
 /// Order execution leaves the tag alone while the account stays maintenance-unhealthy.
 #[tokio::test]
+#[ignore = "orders and rebalance are paused until 1.13 (#794)"]
 async fn order_execution_keeps_the_tag_while_unhealthy() -> anyhow::Result<()> {
     let (test_f, borrower, order_pda, keeper, keeper_usdc, keeper_sol) =
         setup_tagged_order_account(4.0).await?;
