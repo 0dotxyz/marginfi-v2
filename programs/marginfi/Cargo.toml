@@ -1,6 +1,6 @@
 [package]
 name = "marginfi"
-version = "0.1.12"
+version = "0.1.12" #0.1.12b
 description = "Borrow Lending Prime Broker"
 edition = "2021"
 
@@ -66,6 +66,7 @@ marinade-mocks = { path = "../marinade-mocks" , features = ["no-entrypoint"]}
 exponent-mocks = { path = "../exponent-mocks" , features = ["no-entrypoint"]}
 
 [dev-dependencies]
+solana-program = { workspace = true }
 solana-account-decoder = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-program-test = { workspace = true }

@@ -27,12 +27,11 @@
 //! closes the record at `end_rebalance`. The record's lifetime is independent of the order's and
 //! the account's.
 //!
-//! Residual risk (accepted): the sandwich forbids in-transaction rate manipulation, but a Jito
-//! bundle can spike a destination's utilization-derived rate in a PRIOR transaction, pass both rate
-//! gates, and unwind afterwards, so the move itself can be induced. Settlement pays the tip only on
-//! realized yield, by any margin above zero: a spike realizing nothing refunds the tip and leaves
-//! unpaid griefing bounded by the per-order cooldown and the conservation dust, while any realized
-//! edge pays the full tip for a move that did leave the position in the better venue.
+//! Residual risk (accepted): the sandwich restricts in-transaction rate manipulation, trusting any
+//! transfer hook on the listed order mint. A Jito bundle can spike a destination's utilization-derived
+//! rate in a PRIOR transaction, pass both rate gates, and unwind afterwards, so the move itself can be
+//! induced. Settlement compares venue yield indices from the move until settlement, paying the tip if
+//! the destination out-yielded the source. This comparison does not track later position moves.
 
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
@@ -218,6 +217,10 @@ pub fn place_rebalance_order(
     let cooldown_seconds = cooldown_seconds.unwrap_or(REBALANCE_DEFAULT_COOLDOWN_SECONDS);
     let amount = amount.unwrap_or(0);
     let keeper_tip = keeper_tip.unwrap_or(0);
+
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
 
     let mut account = ctx.accounts.marginfi_account.load_mut()?;
     validate_allowlist_positions(&account, &allowed_banks)?;
@@ -748,6 +751,10 @@ pub fn start_rebalance<'info>(
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     check!(
         !moves.is_empty() && moves.len() <= MAX_REBALANCE_MOVES,
         MarginfiError::IllegalBalanceState
@@ -990,6 +997,7 @@ pub fn start_rebalance<'info>(
         &ctx.accounts.instruction_sysvar,
         &ctx.accounts.marginfi_account.key(),
         allowed,
+        &order.mint,
     )?;
     Ok(())
 }
@@ -1044,6 +1052,9 @@ impl<'info> Hashable for StartRebalance<'info> {
 pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> MarginfiResult {
     validate_not_cpi_by_stack_height()?;
     let clock = Clock::get()?;
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
 
