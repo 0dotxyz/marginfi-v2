@@ -800,18 +800,27 @@ impl TestFixture {
             program.add_program(
                 "kamino_lending",
                 kamino_mocks::kamino_lending::ID,
-                processor!(mock_kamino_lending_processor),
+                {
+                use std::result::Result;
+                processor!(mock_kamino_lending_processor)
+            },
             );
             program.add_program(
                 "kamino_farms",
                 kamino_mocks::kamino_farms::ID,
-                processor!(mock_kamino_lending_processor),
+                {
+                use std::result::Result;
+                processor!(mock_kamino_lending_processor)
+            },
             );
         }
         program.add_program(
             "fake_kamino_lending",
             FAKE_KAMINO_PROGRAM_ID,
-            processor!(mock_kamino_lending_processor),
+            {
+                use std::result::Result;
+                processor!(mock_kamino_lending_processor)
+            },
         );
 
         let usdc_keypair = Keypair::new();

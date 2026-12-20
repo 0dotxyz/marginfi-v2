@@ -477,7 +477,15 @@ pub fn load_account_from_file(relative_path: &str) -> (Pubkey, AccountSharedData
 
     let cli: CliAccount = serde_json::from_str(&raw).expect("invalid account format");
     let address = Pubkey::from_str(&cli.keyed_account.pubkey).unwrap();
-    let mut acc: AccountSharedData = cli.keyed_account.account.decode().unwrap();
+    // CliAccount uses Solana 3 account types, while ProgramTest uses Solana 4.
+    let decoded: solana_account_v3::Account = cli.keyed_account.account.decode().unwrap();
+    let mut acc = AccountSharedData::from(Account {
+        lamports: decoded.lamports,
+        data: decoded.data,
+        owner: decoded.owner,
+        executable: decoded.executable,
+        rent_epoch: decoded.rent_epoch,
+    });
 
     let need = Rent::default().minimum_balance(acc.data().len());
     if acc.lamports() < need {

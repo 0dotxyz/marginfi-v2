@@ -400,7 +400,7 @@ pub struct TokenAccountFixture {
 impl TokenAccountFixture {
     pub async fn create_ixs(
         ctx: &Rc<RefCell<ProgramTestContext>>,
-        rent: Rent,
+        rent: solana_sdk::rent::Rent,
         mint_pk: &Pubkey,
         payer_pk: &Pubkey,
         owner_pk: &Pubkey,

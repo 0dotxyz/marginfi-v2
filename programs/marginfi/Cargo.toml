@@ -70,10 +70,10 @@ solana-program = { workspace = true }
 solana-account-decoder = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-program-test = { workspace = true }
-solana-sdk = { workspace = true }
+solana-sdk = "4.0.1"
 solana-compute-budget-interface = { workspace = true }
 solana-system-interface = { workspace = true }
-solana-system-transaction = { workspace = true }
+solana-system-transaction = "4.0.0"
 fixtures = { workspace = true }
 mocks = { workspace = true }
 

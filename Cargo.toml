@@ -23,7 +23,7 @@ solana-client = "=3.1.12"
 solana-sdk = "=3.0.0"
 solana-logger = "=3.0.0"
 solana-program = "=3.0.0"
-solana-program-test = { version = "=3.1.12", features = ["agave-unstable-api"] }
+solana-program-test = { version = "=4.1.2", features = ["agave-unstable-api"] }
 solana-account-decoder = { version = "=3.1.12", features = ["agave-unstable-api"] }
 solana-instruction = "=3.4.0"
 solana-address-lookup-table-interface = { version = "3.1.0", features = ["bincode", "bytemuck"] }
@@ -48,7 +48,7 @@ spl-pod = "0.7.3"
 spl-token-2022 = { version = "11.0.0", features = ["no-entrypoint"] }
 
 anchor-lang = { version = "1.0.2" }
-anchor-spl = { version = "1.0.2", default-features = false, features = ["associated_token", "token", "token_2022"] }
+anchor-spl = { version = "1.0.2", default-features = false, features = ["solana-v3", "associated_token", "token", "token_2022"] }
 anchor-client = { version = "1.0.2" }
 
 fixtures = { path = "test-utils", package = "test-utilities" }
