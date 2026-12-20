@@ -52,6 +52,10 @@ pub fn place_order(
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     check!(
         bank_keys.len() == ORDER_ACTIVE_TAGS,
         MarginfiError::InvalidBalanceCount
@@ -274,6 +278,10 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let mut order = order_loader.load_mut()?;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
     run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
 
@@ -355,6 +363,10 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     } = &ctx.accounts;
 
     validate_not_cpi_by_stack_height()?;
+
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let order = order_loader.load()?;
