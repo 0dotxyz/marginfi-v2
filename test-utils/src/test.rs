@@ -797,31 +797,19 @@ impl TestFixture {
             program.add_program("token_metadata", TOKEN_METADATA_PROGRAM_ID, None);
             program.prefer_bpf(false);
         } else {
-            program.add_program(
-                "kamino_lending",
-                kamino_mocks::kamino_lending::ID,
-                {
+            program.add_program("kamino_lending", kamino_mocks::kamino_lending::ID, {
                 use std::result::Result;
                 processor!(mock_kamino_lending_processor)
-            },
-            );
-            program.add_program(
-                "kamino_farms",
-                kamino_mocks::kamino_farms::ID,
-                {
+            });
+            program.add_program("kamino_farms", kamino_mocks::kamino_farms::ID, {
                 use std::result::Result;
                 processor!(mock_kamino_lending_processor)
-            },
-            );
+            });
         }
-        program.add_program(
-            "fake_kamino_lending",
-            FAKE_KAMINO_PROGRAM_ID,
-            {
-                use std::result::Result;
-                processor!(mock_kamino_lending_processor)
-            },
-        );
+        program.add_program("fake_kamino_lending", FAKE_KAMINO_PROGRAM_ID, {
+            use std::result::Result;
+            processor!(mock_kamino_lending_processor)
+        });
 
         let usdc_keypair = Keypair::new();
         let fixed_keypair = Keypair::new();
