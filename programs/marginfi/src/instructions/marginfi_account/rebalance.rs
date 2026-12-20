@@ -218,6 +218,10 @@ pub fn place_rebalance_order(
     let amount = amount.unwrap_or(0);
     let keeper_tip = keeper_tip.unwrap_or(0);
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     let mut account = ctx.accounts.marginfi_account.load_mut()?;
     validate_allowlist_positions(&account, &allowed_banks)?;
     {
@@ -746,6 +750,10 @@ pub fn start_rebalance<'info>(
     let clock = Clock::get()?;
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
+
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
 
     check!(
         !moves.is_empty() && moves.len() <= MAX_REBALANCE_MOVES,
