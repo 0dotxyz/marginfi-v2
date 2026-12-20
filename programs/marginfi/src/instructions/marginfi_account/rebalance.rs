@@ -1052,6 +1052,9 @@ impl<'info> Hashable for StartRebalance<'info> {
 pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> MarginfiResult {
     validate_not_cpi_by_stack_height()?;
     let clock = Clock::get()?;
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
 

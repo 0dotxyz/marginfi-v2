@@ -364,6 +364,10 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
 
     validate_not_cpi_by_stack_height()?;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let order = order_loader.load()?;
     let execute_record = execute_record_loader.load()?;
