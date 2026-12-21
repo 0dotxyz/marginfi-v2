@@ -32,6 +32,22 @@ pub struct GlobalOptions {
     )]
     pub skip_confirmation: bool,
 
+    #[clap(flatten)]
+    pub transaction: TransactionOptions,
+
+    #[clap(
+        global = true,
+        long = "json",
+        action,
+        default_value_t = false,
+        help = "Output in JSON format"
+    )]
+    pub json_output: bool,
+}
+
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct TransactionOptions {
+    /// V0 priority price in micro-lamports per compute unit.
     #[clap(global = true, long)]
     pub compute_unit_price: Option<u64>,
 
@@ -46,14 +62,14 @@ pub struct GlobalOptions {
     )]
     pub lookup_tables: Vec<Pubkey>,
 
-    #[clap(
-        global = true,
-        long = "json",
-        action,
-        default_value_t = false,
-        help = "Output in JSON format"
-    )]
-    pub json_output: bool,
+    /// Use V1 with this loaded account data limit in bytes.
+    #[clap(global = true, long, requires = "compute_unit_limit",
+        conflicts_with_all = ["compute_unit_price", "lookup_tables"])]
+    pub v1_loaded_accounts_bytes: Option<std::num::NonZeroU32>,
+
+    /// Total V1 priority fee in lamports.
+    #[clap(global = true, long, requires = "v1_loaded_accounts_bytes")]
+    pub v1_priority_fee_lamports: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -97,13 +113,11 @@ pub struct Config {
     pub fee_payer: Keypair,
     pub multisig: Option<Pubkey>,
     pub program_id: Pubkey,
-    #[allow(dead_code)]
+    pub rpc_url: String,
     pub commitment: CommitmentConfig,
     pub send_tx: bool,
     pub json_output: bool,
-    pub compute_unit_price: Option<u64>,
-    pub compute_unit_limit: Option<u32>,
-    pub lookup_tables: Vec<Pubkey>,
+    pub transaction: TransactionOptions,
     #[allow(dead_code)]
     pub client: Client<CliSigner>,
     pub mfi_program: Program<CliSigner>,

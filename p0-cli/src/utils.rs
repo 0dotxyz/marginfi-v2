@@ -1,7 +1,7 @@
 use {
-    crate::config::{Config, TxMode},
+    crate::config::{Config, TransactionOptions, TxMode},
     anchor_client::anchor_lang::AccountDeserialize,
-    anyhow::{bail, Context, Result},
+    anyhow::{bail, ensure, Context, Result},
     fixed::types::I80F48,
     fixed_macro::types::I80F48,
     kamino_mocks::kamino_lending_complete::accounts::Reserve as KaminoReserve,
@@ -21,20 +21,28 @@ use {
     solana_address_lookup_table_interface::state::AddressLookupTable,
     solana_client::rpc_client::RpcClient,
     solana_compute_budget_interface::ComputeBudgetInstruction,
+    solana_message::{
+        v0,
+        v1::{self, TransactionConfig},
+        AddressLookupTableAccount, VersionedMessage,
+    },
+    solana_rpc_client::rpc_client::RpcClient as TransactionClient,
     solana_sdk::{
         hash::{hash, hashv},
         instruction::{AccountMeta, Instruction},
-        message::{v0, AddressLookupTableAccount, VersionedMessage},
         pubkey::Pubkey,
         signature::{Keypair, Signature},
-        transaction::VersionedTransaction,
     },
     solana_system_interface::instruction as system_instruction,
+    solana_transaction::versioned::VersionedTransaction,
     std::collections::HashMap,
 };
 
 /// Simulate a versioned transaction before sending. Logs program output.
-fn simulate_versioned_and_log(rpc_client: &RpcClient, tx: &VersionedTransaction) -> Result<u64> {
+fn simulate_versioned_and_log(
+    rpc_client: &TransactionClient,
+    tx: &VersionedTransaction,
+) -> Result<u64> {
     let sim_result = rpc_client.simulate_transaction(tx)?;
 
     if let Some(err) = sim_result.value.err {
@@ -53,7 +61,7 @@ fn simulate_versioned_and_log(rpc_client: &RpcClient, tx: &VersionedTransaction)
 
 /// Output an unsigned transaction as base58 for Squads multisig.
 fn output_multisig_tx(tx: &VersionedTransaction) -> Result<Signature> {
-    let bytes = bincode::serialize(tx)?;
+    let bytes = wincode::serialize(tx)?;
     let tx_size = bytes.len();
     let tx_serialized = bs58::encode(&bytes).into_string();
 
@@ -66,7 +74,7 @@ fn output_multisig_tx(tx: &VersionedTransaction) -> Result<Signature> {
 }
 
 fn load_lookup_tables(
-    rpc_client: &RpcClient,
+    rpc_client: &TransactionClient,
     lookup_tables: &[Pubkey],
 ) -> Result<Vec<AddressLookupTableAccount>> {
     let mut out = Vec::with_capacity(lookup_tables.len());
@@ -129,6 +137,9 @@ fn none_if_default(pk: Pubkey) -> Option<Pubkey> {
 }
 
 #[cfg(test)]
+mod transaction_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -172,46 +183,90 @@ mod tests {
     }
 }
 
-/// Build, simulate, and either sign/send (default) or output unsigned base58 (--no-send-tx).
-///
-/// Flow:
-/// 1. Always simulate first — on failure, log program output and abort
-/// 2. By default: sign and broadcast
-/// 3. If `--no-send-tx`: serialize unsigned tx as base58 for external signing
+impl TransactionOptions {
+    fn compile_message(
+        &self,
+        payer: &Pubkey,
+        ixs: &[Instruction],
+        lookup_tables: &[AddressLookupTableAccount],
+        blockhash: solana_message::Hash,
+    ) -> Result<VersionedMessage> {
+        if let Some(bytes) = self.v1_loaded_accounts_bytes {
+            ensure!(
+                self.lookup_tables.is_empty() && lookup_tables.is_empty(),
+                "V1 does not support address lookup tables"
+            );
+            ensure!(
+                self.compute_unit_price.is_none()
+                    && !ixs
+                        .iter()
+                        .any(|ix| solana_compute_budget_interface::check_id(&ix.program_id)),
+                "V1 requires compute limits and fees in the transaction config"
+            );
+            let units = self
+                .compute_unit_limit
+                .context("V1 requires --compute-unit-limit")?;
+            ensure!(
+                (1..=1_400_000).contains(&units),
+                "V1 compute unit limit must be between 1 and 1400000"
+            );
+            let mut config = TransactionConfig::empty().with_compute_unit_limit(units);
+            config.loaded_accounts_data_size_limit = Some(bytes.get());
+            config.priority_fee = self.v1_priority_fee_lamports;
+            let message = v1::Message::try_compile_with_config(payer, ixs, blockhash, config)?;
+            message.validate()?;
+            // Message::size excludes the version byte and trailing signatures.
+            let signatures =
+                usize::from(message.header.num_required_signatures) * v1::SIGNATURE_SIZE;
+            ensure!(
+                1 + message.size() + signatures <= v1::MAX_TRANSACTION_SIZE,
+                "V1 transaction exceeds the maximum wire size"
+            );
+            return Ok(VersionedMessage::V1(message));
+        }
+
+        ensure!(
+            self.v1_priority_fee_lamports.is_none(),
+            "V1 priority fee requires --v1-loaded-accounts-bytes"
+        );
+        let mut final_ixs = Vec::with_capacity(ixs.len() + 2);
+        if let Some(cu_price) = self.compute_unit_price {
+            final_ixs.push(ComputeBudgetInstruction::set_compute_unit_price(cu_price));
+        }
+        if let Some(cu_limit) = self.compute_unit_limit {
+            final_ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(cu_limit));
+        }
+        final_ixs.extend_from_slice(ixs);
+        Ok(VersionedMessage::V0(v0::Message::try_compile(
+            payer,
+            &final_ixs,
+            lookup_tables,
+            blockhash,
+        )?))
+    }
+}
+
+/// Simulate before broadcasting a signed transaction or printing an unsigned one.
 pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> Result<Signature> {
-    let rpc_client = config.mfi_program.rpc();
+    // Use the profile's RPC settings with a client that supports both wire formats.
+    let rpc_client =
+        TransactionClient::new_with_commitment(config.rpc_url.clone(), config.commitment);
     let payer = config.explicit_fee_payer();
-
-    let mut final_ixs = Vec::new();
-    if let Some(cu_price) = config.compute_unit_price {
-        final_ixs.push(ComputeBudgetInstruction::set_compute_unit_price(cu_price));
-    }
-    if let Some(cu_limit) = config.compute_unit_limit {
-        final_ixs.push(ComputeBudgetInstruction::set_compute_unit_limit(cu_limit));
-    }
-    final_ixs.extend(ixs);
-
-    // Re-fetch blockhash for the actual transaction
     let blockhash = rpc_client.get_latest_blockhash()?;
     let tx_mode = config.get_tx_mode();
-
-    let lookup_tables = load_lookup_tables(&rpc_client, &config.lookup_tables)?;
-    let versioned_message = VersionedMessage::V0(v0::Message::try_compile(
-        &payer,
-        &final_ixs,
-        &lookup_tables,
-        blockhash,
-    )?);
-    let required_signers = usize::from(versioned_message.header().num_required_signatures);
-    let required_signer_keys = versioned_message.static_account_keys()[..required_signers].to_vec();
-    let unsigned_vtx = VersionedTransaction {
-        signatures: vec![Signature::default(); required_signers],
-        message: versioned_message.clone(),
+    let lookup_tables = if config.transaction.v1_loaded_accounts_bytes.is_some() {
+        Vec::new()
+    } else {
+        load_lookup_tables(&rpc_client, &config.transaction.lookup_tables)?
     };
-
+    let versioned_message =
+        config
+            .transaction
+            .compile_message(&payer, &ixs, &lookup_tables, blockhash)?;
     match tx_mode {
         TxMode::MultisigOutput => {
-            let unsupported_signers = required_signer_keys
+            let required_signers = usize::from(versioned_message.header().num_required_signatures);
+            let unsupported_signers = versioned_message.static_account_keys()[..required_signers]
                 .iter()
                 .copied()
                 .filter(|pk| *pk != payer)
@@ -226,6 +281,10 @@ pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> 
                         .join(", ")
                 );
             }
+            let unsigned_vtx = VersionedTransaction {
+                signatures: vec![Signature::default(); required_signers],
+                message: versioned_message,
+            };
             simulate_versioned_and_log(&rpc_client, &unsigned_vtx)?;
             output_multisig_tx(&unsigned_vtx)
         }

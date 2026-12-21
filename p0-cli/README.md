@@ -45,10 +45,12 @@ p0 util        # debug and oracle utilities
 
 ## Transaction behavior
 
-- Default is send mode: simulate, then sign and broadcast.
+- Send mode signs the transaction, simulates it, then broadcasts it if simulation succeeds.
 - `--no-send-tx` simulates and prints an unsigned base58 transaction for external signing.
 - `-y` / `--skip-confirmation` skips the interactive prompt for state-changing commands.
-- Compute budget ixs are only added when `--compute-unit-price` and/or `--compute-unit-limit` are passed.
+- V0 is the default. It adds compute budget instructions only when `--compute-unit-price` or `--compute-unit-limit` is set.
+- On clusters with V1 support, pass `--v1-loaded-accounts-bytes` and `--compute-unit-limit` together to put both limits in the message config. V1 requires static accounts and rejects `--lookup-table` and `--compute-unit-price`.
+- For V1, `--v1-priority-fee-lamports` sets the **total** priority fee in lamports. Omit it for no priority fee. Check that the RPC endpoint and any external signer support V1 before opting in. Failed simulations never fall back to V0.
 - `--json` emits machine-oriented output where supported.
 
 ## Profiles
@@ -83,9 +85,11 @@ Profile-derived defaults:
 | `--profile <NAME>` | Use a saved profile for this command only |
 | `--no-send-tx` | Output unsigned base58 instead of signing and broadcasting |
 | `-y`, `--skip-confirmation` | Skip interactive confirmation prompts |
-| `--compute-unit-price <u64>` | Priority fee in micro-lamports |
+| `--compute-unit-price <u64>` | V0 price in micro-lamports per compute unit |
 | `--compute-unit-limit <u32>` | Compute unit limit override |
-| `-l`, `--lookup-table <PUBKEY>` | Address lookup table (repeatable) |
+| `-l`, `--lookup-table <PUBKEY>` | V0 address lookup table (repeatable) |
+| `--v1-loaded-accounts-bytes <u32>` | Select V1 and set a nonzero loaded account data limit in bytes |
+| `--v1-priority-fee-lamports <u64>` | Total priority fee in lamports for V1 |
 | `--json` | JSON output mode |
 
 ## Config files
