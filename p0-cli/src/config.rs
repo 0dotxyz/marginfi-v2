@@ -23,6 +23,11 @@ pub struct GlobalOptions {
     #[clap(global = true, long = "no-send-tx", action, default_value_t = false)]
     pub no_send_tx: bool,
 
+    /// Limit RPC rebroadcasts of the same transaction.
+    /// Omit for the node default or use 0 for none.
+    #[clap(global = true, long, conflicts_with = "no_send_tx")]
+    pub max_retries: Option<usize>,
+
     #[clap(
         global = true,
         long = "skip-confirmation",
@@ -54,6 +59,17 @@ pub struct GlobalOptions {
         help = "Output in JSON format"
     )]
     pub json_output: bool,
+}
+
+impl GlobalOptions {
+    // Clap validates conflicts per subcommand before it propagates global flags.
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.no_send_tx || self.max_retries.is_none(),
+            "--max-retries cannot be used with --no-send-tx"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -100,6 +116,7 @@ pub struct Config {
     #[allow(dead_code)]
     pub commitment: CommitmentConfig,
     pub send_tx: bool,
+    pub max_retries: Option<usize>,
     pub json_output: bool,
     pub compute_unit_price: Option<u64>,
     pub compute_unit_limit: Option<u32>,
