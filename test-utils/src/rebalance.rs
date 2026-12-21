@@ -1104,6 +1104,45 @@ impl MultiVenueFixture {
         Ok((order_pda, record_pda))
     }
 
+    pub async fn set_keeper_tip(
+        &self,
+        order_pda: Pubkey,
+        tip: u64,
+    ) -> Result<(), solana_program_test::BanksClientError> {
+        let payer = self.test_f.context.borrow().payer.pubkey();
+        let ix = self
+            .user
+            .make_update_rebalance_order_ix(order_pda, payer, None, None, None, None, Some(tip))
+            .await;
+        self.process_as_payer(&[ix]).await
+    }
+
+    pub async fn top_up_pool(
+        &self,
+        amount: u64,
+    ) -> Result<(), solana_program_test::BanksClientError> {
+        let payer = self.test_f.context.borrow().payer.pubkey();
+        let ix = self
+            .user
+            .make_top_up_rebalance_fee_pool_ix(payer, amount)
+            .await;
+        self.process_as_payer(&[ix]).await
+    }
+
+    /// Switch the order from uncapped (the default) to a bounded `amount` of native tokens.
+    pub async fn set_amount(
+        &self,
+        order_pda: Pubkey,
+        amount: u64,
+    ) -> Result<(), solana_program_test::BanksClientError> {
+        let payer = self.test_f.context.borrow().payer.pubkey();
+        let update_ix = self
+            .user
+            .make_update_rebalance_order_ix(order_pda, payer, None, None, None, Some(amount), None)
+            .await;
+        self.process_as_payer(&[update_ix]).await
+    }
+
     /// Reads the user's asset shares in `bank` (zero if no active balance).
     pub async fn asset_shares(&self, bank: Pubkey) -> I80F48 {
         let acct = self.user.load().await;

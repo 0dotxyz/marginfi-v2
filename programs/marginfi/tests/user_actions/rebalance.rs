@@ -13,9 +13,10 @@ use marginfi_type_crate::{
     constants::REBALANCE_ORDER_SEED,
     pdas::{derive_juplend_token_reserve, KAMINO_PROGRAM_ID},
     types::{
-        BankConfig, BankConfigOpt, BankOperationalState, RequirementType, WrappedI80F48,
-        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
+        BankConfig, BankConfigOpt, BankOperationalState, RebalanceRecord, RequirementType,
+        WrappedI80F48, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN,
+        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -1518,6 +1519,14 @@ async fn rebalance_allows_a_move_past_a_juplend_bank_in_emergency() -> anyhow::R
             VENUE_DEPOSIT_NATIVE,
         )
         .await?;
+    f.test_f
+        .run_juplend_deposit(
+            &f.juplend_bank,
+            &f.user,
+            user_token.key,
+            4 * VENUE_DEPOSIT_NATIVE,
+        )
+        .await?;
 
     f.set_kamino_rate_zero().await;
     // Seed depth so the arriving tokens do not collapse the destination's own utilization.
@@ -1537,6 +1546,10 @@ async fn rebalance_allows_a_move_past_a_juplend_bank_in_emergency() -> anyhow::R
     let (order_pda, record_pda) = f
         .place_order_allowing(vec![src, dst, juplend], I80F48::from_num(0.0001))
         .await?;
+    f.set_amount(order_pda, 3 * VENUE_DEPOSIT_NATIVE).await?;
+    let tip = 1_000_000u64;
+    f.set_keeper_tip(order_pda, tip).await?;
+    f.top_up_pool(5_000_000).await?;
 
     let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(2_000_000);
     let refresh_reserve = f.user.make_kamino_refresh_reserve_ix(&f.kamino_bank).await;
@@ -1646,6 +1659,10 @@ async fn rebalance_allows_a_move_past_a_juplend_bank_in_emergency() -> anyhow::R
         f.asset_shares(dst).await,
         I80F48::from_num((VENUE_DEPOSIT_NATIVE - 1) * 1000)
     );
+    // The position is 500 with the 400 held in JupLend, so the tip's target is the 300 budget:
+    // 100 of 300 is a third of the tip, floored.
+    let record: RebalanceRecord = f.test_f.load_and_deserialize(&record_pda).await;
+    assert_eq!(record.pending_tip, tip / 3);
     Ok(())
 }
 
@@ -1724,6 +1741,9 @@ async fn rebalance_allows_a_move_past_a_kamino_bank_in_market_emergency() -> any
     let (order_pda, record_pda) = f
         .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
         .await?;
+    let tip = 1_000_000u64;
+    f.set_keeper_tip(order_pda, tip).await?;
+    f.top_up_pool(5_000_000).await?;
 
     let refresh_reserve = f.user.make_kamino_refresh_reserve_ix(&f.kamino_bank).await;
     let drift_crank = f
@@ -1782,6 +1802,71 @@ async fn rebalance_allows_a_move_past_a_kamino_bank_in_market_emergency() -> any
         f.asset_shares(dst).await,
         I80F48::from_num(VENUE_DEPOSIT_NATIVE - 1)
     );
+    // Nothing is held in Kamino, so the 100 moved is the whole position: the full tip, and the
+    // pro-rata floors to one lamport below it.
+    let record: RebalanceRecord = f.test_f.load_and_deserialize(&record_pda).await;
+    assert_eq!(record.pending_tip, tip - 1);
+    Ok(())
+}
+
+/// The account holds 900 in a zero-weight Kamino bank in a market emergency and 100 in Drift.
+/// Moving the 100 pays a tenth of the tip: the position includes the 900, read from a reserve left
+/// stale.
+#[tokio::test]
+async fn rebalance_funds_stuck_in_an_emergency_bank_reduce_the_tip() -> anyhow::Result<()> {
+    let f = setup_multi_venue_fixture().await?;
+    let kamino = f.kamino_bank.key;
+    let src = f.drift_bank.key;
+    let dst = f.juplend_bank.key;
+
+    // A weighted balance with a stale reserve fails the health check at end.
+    f.kamino_bank
+        .update_config(
+            BankConfigOpt {
+                asset_weight_init: Some(I80F48::ZERO.into()),
+                asset_weight_maint: Some(I80F48::ZERO.into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    let user_token = f.mint.create_token_account_and_mint_to(1_000.0).await;
+    f.test_f
+        .run_kamino_deposit(
+            &f.kamino_bank,
+            &f.user,
+            user_token.key,
+            9 * VENUE_DEPOSIT_NATIVE,
+        )
+        .await?;
+    f.test_f
+        .run_drift_deposit(&f.drift_bank, &f.user, user_token.key, VENUE_DEPOSIT_NATIVE)
+        .await?;
+    f.set_juplend_rate_high().await;
+
+    let (order_pda, record_pda) = f
+        .place_order_allowing(vec![kamino, src, dst], I80F48::from_num(0.0001))
+        .await?;
+    let tip = 1_000_000u64;
+    f.set_keeper_tip(order_pda, tip).await?;
+    f.top_up_pool(5_000_000).await?;
+
+    f.test_f
+        .set_kamino_market_emergency_mode(&f.kamino_bank, true)
+        .await;
+    let clock = f.test_f.get_clock().await;
+    f.test_f
+        .set_clock(clock.slot + 1, clock.unix_timestamp)
+        .await;
+
+    let sandwich = f
+        .build_drift_to_juplend_sandwich(f.bank_metas().await, order_pda, record_pda)
+        .await;
+    f.process(&sandwich).await?;
+
+    // 100 of 1,000 is a tenth of the tip, and the pro-rata floors to one lamport below tip/10.
+    let record: RebalanceRecord = f.test_f.load_and_deserialize(&record_pda).await;
+    assert_eq!(record.pending_tip, tip / 10 - 1);
     Ok(())
 }
 

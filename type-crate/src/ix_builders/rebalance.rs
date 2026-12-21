@@ -320,9 +320,10 @@ impl ToAccountMetas for MarginfiAccountStartRebalance {
     }
 }
 /// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
-/// `(src_index, dst_index, amount)` over the banks passed in remaining_accounts; validates
+/// `(src_index, dst_index, amount)` over participating banks; validates
 /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
-/// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden.
+/// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden. The indices skip a
+/// bank whose venue is in an emergency.
 ///
 /// Remaining accounts: one block per bank in the order's allowlist. `moves` index the ordered
 /// blocks after excluding banks whose venues are in emergency. Each block is the bank, then

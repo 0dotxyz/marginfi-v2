@@ -16,7 +16,9 @@
 //! rebalanced account and one of the referenced banks; the non-referenced balance set is
 //! unchanged, neither altered nor added to; the account stays healthy at the maintenance
 //! requirement if it borrows; and a per-order cooldown. A bank whose state refuses the deposit has
-//! no deposit capacity. A listed bank whose venue is in an emergency takes no part.
+//! no deposit capacity. A listed bank whose venue is in an emergency takes no part. The tip pays
+//! for the share of the position the keeper moved, and what the account holds in such a bank is
+//! part of that position.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
@@ -61,8 +63,8 @@ use crate::{
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::OraclePriceFeedAdapter,
         rate::{
-            deposit_capacity_of, rate_at, rate_of, venue_in_emergency, NativeRateModel,
-            RewardsAccounts,
+            deposit_capacity_of, rate_at, rate_of, venue_in_emergency, venue_stored_multiplier,
+            NativeRateModel, RewardsAccounts,
         },
         rebalance::{RebalanceOrderImpl, RebalanceRecordImpl},
     },
@@ -775,15 +777,26 @@ pub fn start_rebalance<'info>(
     // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
     // membership here makes the parsed set the allowlist exactly.
     let mut banks: Vec<ParsedBank> = Vec::with_capacity(listed.len());
+    // An emergency bank is kept only when the order pays a tip. What the account holds there is
+    // part of the total the tip is divided by.
+    let mut emergency_banks: Vec<ParsedBank> = Vec::new();
     for parsed in listed {
         check!(
             allowed.contains(&parsed.key),
             MarginfiError::RebalanceBankNotAllowed
         );
-        let in_emergency =
-            venue_in_emergency(&*parsed.loader.load()?, parsed.oracles, parsed.rewards)?;
+        let in_emergency = {
+            let bank = parsed.loader.load()?;
+            check!(
+                bank.mint == order.mint,
+                MarginfiError::RebalanceMintMismatch
+            );
+            venue_in_emergency(&bank, parsed.oracles, parsed.rewards)?
+        };
         if !in_emergency {
             banks.push(parsed);
+        } else if order.keeper_tip != 0 {
+            emergency_banks.push(parsed);
         }
     }
     // The moves index the banks that take part.
@@ -809,10 +822,6 @@ pub fn start_rebalance<'info>(
     let mut models: Vec<Option<NativeRateModel>> = Vec::with_capacity(banks.len());
     for parsed in banks.iter() {
         let bank = parsed.loader.load()?;
-        check!(
-            bank.mint == order.mint,
-            MarginfiError::RebalanceMintMismatch
-        );
         check!(
             bank.config.asset_tag != ASSET_TAG_SOLEND,
             MarginfiError::RebalanceVenueUnsupported
@@ -852,6 +861,22 @@ pub fn start_rebalance<'info>(
             _pad0: [0; 6],
         });
         models.push(model);
+    }
+
+    let mut emergency_ref_banks: Vec<RebalanceRefBank> = Vec::new();
+    for parsed in emergency_banks.iter() {
+        let balance = match account.lending_account.get_balance(&parsed.key) {
+            Some(b) if !b.is_empty(BalanceSide::Assets) => b,
+            _ => continue,
+        };
+        let bank = parsed.loader.load()?;
+        let multiplier = venue_stored_multiplier(&bank, parsed.oracles)?;
+        emergency_ref_banks.push(RebalanceRefBank {
+            bank: parsed.key,
+            pre_underlying: bank_underlying(&account, &parsed.key, &bank, multiplier)?.into(),
+            tag: balance.tag,
+            _pad0: [0; 6],
+        });
     }
 
     // Tokens each bank receives across all declared moves. A bank may not be both a source and a
@@ -988,6 +1013,7 @@ pub fn start_rebalance<'info>(
             ctx.accounts.marginfi_account.key(),
             ctx.accounts.executor.key(),
             &ref_banks,
+            &emergency_ref_banks,
             &rates,
             &moves,
             &account,

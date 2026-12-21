@@ -78,7 +78,8 @@ post-move health observation set, including any active balance in a skipped venu
 JupLend emergency filtering uses the bank's cached flag, which must be refreshed with
 `propagate_juplend_emergency` after the venue's emergency state changes. Skipping a venue does not
 remove its active balances from the end-of-rebalance health check; unavailable or stale valuation
-accounts for those balances can still prevent a rebalance.
+accounts for those balances can still prevent a rebalance. The keeper tip pays for the share moved
+of what the account holds in all of the order's banks, skipped venues included.
 
 A CPI passes `AccountInfo`s in the same order, including every dynamically required account.
 `examples/native_cpi.rs` and `programs/native-cpi-example` in the repository are Anchor-free examples.

@@ -23,7 +23,8 @@ use crate::state::bank::BankImpl;
 use crate::state::interest_rate::LendingCurve;
 use crate::state::marginfi_account::calc_value;
 use crate::state::price::{
-    load_drift_spot_market, load_juplend_lending, load_kamino_reserve, load_solend_reserve,
+    juplend_price_multiplier, kamino_price_multiplier, load_drift_spot_market,
+    load_juplend_lending, load_kamino_reserve, load_solend_reserve,
 };
 use crate::utils::{is_integration_asset_tag, validate_bank_state, InstructionKind};
 use crate::{check, math_error, prelude::*};
@@ -252,6 +253,28 @@ pub fn venue_in_emergency<'info>(
         }
         ASSET_TAG_JUPLEND => Ok(bank.get_flag(JUPLEND_EMERGENCY)),
         _ => Ok(false),
+    }
+}
+
+/// The exchange-rate multiplier last stored on the venue of a Kamino or JupLend `bank`, with no
+/// freshness check.
+pub fn venue_stored_multiplier<'info>(
+    bank: &Bank,
+    oracle_ais: &'info [AccountInfo<'info>],
+) -> MarginfiResult<I80F48> {
+    let venue = venue_ai(bank, oracle_ais).ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    match bank.config.asset_tag {
+        ASSET_TAG_KAMINO => {
+            let loader = load_kamino_reserve(&bank.config, venue)?;
+            let reserve = loader.load()?;
+            kamino_price_multiplier(&reserve)
+        }
+        ASSET_TAG_JUPLEND => {
+            let loader = load_juplend_lending(&bank.config, venue)?;
+            let lending = loader.load()?;
+            juplend_price_multiplier(&lending)
+        }
+        _ => err!(MarginfiError::InvalidOracleSetup),
     }
 }
 

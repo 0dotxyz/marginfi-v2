@@ -125,7 +125,9 @@ pub struct RebalanceRecord {
     pub marginfi_account: Pubkey,
     pub executor: Pubkey,
     /// The distinct banks this execution touches (first `ref_bank_count` entries), with start
-    /// amounts and order tags.
+    /// amounts and order tags. When the order pays a tip, the next `emergency_bank_count` entries
+    /// are banks the account holds that were left out for a venue emergency. Their start amounts
+    /// are only added to the total the tip is divided by.
     pub ref_banks: [RebalanceRefBank; MAX_REBALANCE_BANKS],
     /// The declared token moves (first `move_count` entries), referencing `ref_banks` by index.
     pub moves: [RebalanceMove; MAX_REBALANCE_MOVES],
@@ -150,7 +152,8 @@ pub struct RebalanceRecord {
     pub ref_bank_count: u8,
     pub move_count: u8,
     pub active_balance_count: u8,
-    pub _pad0: [u8; 5],
+    pub emergency_bank_count: u8,
+    pub _pad0: [u8; 4],
 }
 
 impl RebalanceRecord {
