@@ -9,13 +9,12 @@ use crate::ix_utils::{
 };
 use crate::math_error;
 use crate::state::marginfi_account::{
-    account_not_frozen_for_authority, get_health_components, get_tagged_account_health_components,
-    is_signer_authorized, run_cb_price_gate,
+    account_not_frozen_for_authority, commit_health_cache, get_health_components,
+    get_tagged_account_health_components, is_signer_authorized, run_cb_price_gate,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
 use crate::{
     check,
-    constants::PROGRAM_VERSION,
     prelude::*,
     state::{
         marginfi_account::{LendingAccountImpl, MarginfiAccountImpl},
@@ -187,12 +186,14 @@ pub fn keeper_close_order(ctx: Context<KeeperCloseOrder>) -> MarginfiResult {
                 check_order_close_state(&marginfi_account)?;
 
                 let balances = &marginfi_account.lending_account.balances;
-                // Can close if any of the balances used in the order no longer exists (or if its tag was cleared)
-                let can_close = order.tags.iter().any(|tag| {
-                    !balances
-                        .iter()
-                        .any(|balance| balance.is_active() && balance.tag == *tag)
-                });
+                // Can close if the account is disabled (it can never execute the order) or any of
+                // the balances used in the order no longer exists (or if its tag was cleared)
+                let can_close = marginfi_account.get_flag(ACCOUNT_DISABLED)
+                    || order.tags.iter().any(|tag| {
+                        !balances
+                            .iter()
+                            .any(|balance| balance.is_active() && balance.tag == *tag)
+                    });
                 if can_close {
                     marginfi_account.decrement_active_orders()?;
                 }
@@ -268,16 +269,18 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
         order: order_loader,
         execute_record: execute_record_loader,
         instruction_sysvar,
+        group,
         ..
     } = &ctx.accounts;
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let mut order = order_loader.load_mut()?;
+    let group_ref = group.load()?;
 
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
     // Gate at start: the order can close a tagged balance before the end gate runs, so a bank
     // whose breaching price sets the trigger must be caught here while it's still active.
-    run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+    run_cb_price_gate(&marginfi_account, &group_ref, ctx.remaining_accounts)?;
 
     let (order_assets_in_equity, order_liabs_in_equity, order_asset_count, order_liab_count) =
         get_tagged_account_health_components(
@@ -338,8 +341,8 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
     validate_instructions(
         instruction_sysvar,
         ctx.program_id,
-        &ix_discriminators::START_EXECUTE_ORDER,
-        &ix_discriminators::END_EXECUTE_ORDER,
+        &ix_discriminators::native::START_EXECUTE_ORDER,
+        &ix_discriminators::native::END_EXECUTE_ORDER,
     )
 }
 
@@ -349,10 +352,12 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         order: order_loader,
         execute_record: execute_record_loader,
         fee_state: fee_state_loader,
+        group,
         ..
     } = &ctx.accounts;
 
     validate_not_cpi_by_stack_height()?;
+    let group_ref = group.load()?;
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let order = order_loader.load()?;
@@ -360,7 +365,6 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     let fee_state = fee_state_loader.load()?;
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = Clock::get()?.unix_timestamp;
     let group = ctx.accounts.group.load()?;
     let mut premium_scratch = PremiumScratch::default();
     let (
@@ -382,8 +386,6 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         let is_healthy = account_health >= I80F48::ZERO;
 
         health_cache.set_healthy(is_healthy);
-        health_cache.program_version = PROGRAM_VERSION;
-        health_cache.set_engine_ok(true);
 
         (
             get_tagged_account_health_components(
@@ -395,11 +397,15 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         )
     };
 
-    marginfi_account.set_health_cache(health_cache);
+    commit_health_cache(
+        &mut marginfi_account,
+        health_cache,
+        Clock::get()?.unix_timestamp,
+    )?;
 
     // Inline CB gate: order execution moves funds at oracle prices, so revert if any involved
     // bank's live price has jumped past the breach threshold relative to its reference.
-    run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+    run_cb_price_gate(&marginfi_account, &group_ref, ctx.remaining_accounts)?;
 
     check!(
         order_liab_count.eq(&0), // All order liabilities should be closed

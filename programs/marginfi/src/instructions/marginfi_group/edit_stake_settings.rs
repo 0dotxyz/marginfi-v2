@@ -6,9 +6,10 @@ use crate::state::staked_settings::StakedSettingsImpl;
 use crate::set_if_some;
 use crate::MarginfiError;
 use anchor_lang::prelude::*;
+pub use marginfi_type_crate::types::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
 use marginfi_type_crate::{
     constants::CIRCUIT_BREAKER_ENABLED,
-    types::{MarginfiGroup, RiskTier, StakedSettings, WrappedI80F48},
+    types::{MarginfiGroup, StakedSettings},
 };
 
 pub fn edit_staked_settings(
@@ -62,27 +63,6 @@ pub struct EditStakedSettings<'info> {
     /// CHECK: instruction sysvar
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
-}
-
-#[derive(AnchorDeserialize, AnchorSerialize, Default)]
-pub struct StakedSettingsEditConfig {
-    pub oracle: Option<Pubkey>,
-
-    pub asset_weight_init: Option<WrappedI80F48>,
-    pub asset_weight_maint: Option<WrappedI80F48>,
-
-    pub deposit_limit: Option<u64>,
-    pub total_asset_value_init_limit: Option<u64>,
-
-    pub oracle_max_age: Option<u16>,
-    /// WARN: You almost certainly want "Collateral", using Isolated risk tier makes the asset
-    /// worthless as collateral, making all outstanding accounts eligible to be liquidated, and is
-    /// generally useful only when creating a staked collateral pool for rewards purposes only.
-    pub risk_tier: Option<RiskTier>,
-    // Note: we may want to make `oracleMaxConfidence` editable at some point, so it doesn't use the
-    // default max. Since staked collateral banks only trade SOL, which only uses the ever-popular
-    // SOL oracle, this is unlikely to ever come up. If SOL confidence is poor, we are in dire
-    // straights!
 }
 
 /// Used by the fast admin to edit the circuit breaker that staked collateral banks inherit.
@@ -154,16 +134,4 @@ pub struct EditStakedSettingsFast<'info> {
     /// CHECK: instruction sysvar
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
-}
-
-#[derive(AnchorDeserialize, AnchorSerialize, Default)]
-pub struct StakedSettingsEditConfigFast {
-    pub circuit_breaker_enabled: Option<bool>,
-    pub cb_deviation_bps_tiers: Option<[u16; 3]>,
-    pub cb_tier_durations_seconds: Option<[u16; 3]>,
-    pub cb_escalation_window_mult: Option<u8>,
-    pub cb_ema_alpha_bps: Option<u16>,
-    pub cb_window_seconds: Option<u32>,
-    pub cb_window_max_up_bps: Option<u16>,
-    pub cb_window_max_down_bps: Option<u16>,
 }

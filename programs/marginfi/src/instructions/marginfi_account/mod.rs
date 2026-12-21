@@ -1,9 +1,11 @@
 mod admin_close;
+mod admin_close_bankrupt;
 mod backfill_position_costs;
 mod borrow;
 mod close;
 mod close_balance;
 mod close_liquid_record;
+mod close_orphan_liquid_record;
 mod deposit;
 mod emissions;
 mod flashloan;
@@ -26,7 +28,7 @@ mod withdraw;
 use anchor_lang::{prelude::*, system_program};
 use marginfi_type_crate::types::{
     MarginfiAccount, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-    ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+    ACCOUNT_IN_RECEIVERSHIP,
 };
 use std::cell::RefMut;
 
@@ -36,7 +38,7 @@ use crate::{check, check_eq, prelude::*};
 /// order closure eligibility.
 fn check_order_close_state(account: &MarginfiAccount) -> MarginfiResult {
     check!(
-        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION),
+        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
         MarginfiError::UnexpectedLiquidationState
     );
     check!(
@@ -78,11 +80,13 @@ fn load_marginfi_account_unless_closed<'a>(
 }
 
 pub use admin_close::*;
+pub use admin_close_bankrupt::*;
 pub use backfill_position_costs::*;
 pub use borrow::*;
 pub use close::*;
 pub use close_balance::*;
 pub use close_liquid_record::*;
+pub use close_orphan_liquid_record::*;
 pub use deposit::*;
 pub use emissions::*;
 pub use flashloan::*;

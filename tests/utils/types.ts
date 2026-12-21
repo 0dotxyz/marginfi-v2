@@ -91,13 +91,24 @@ export const HEALTH_CACHE_NONE = 0;
 export const HEALTH_CACHE_HEALTHY = 1;
 export const HEALTH_CACHE_ENGINE_OK = 2;
 export const HEALTH_CACHE_ORACLE_OK = 4;
+export const HEALTH_CACHE_EMODE_BOOSTED = 8;
+export const HEALTH_CACHE_LIQUIDATION_START = 16;
+export const HEALTH_CACHE_DELEVERAGE_START = 32;
+/** `assetValue`, `liabilityValue` and `prices` were computed */
+export const HEALTH_CACHE_INIT_COMPUTED = 64;
+/** `assetValueMaint` and `liabilityValueMaint` were computed */
+export const HEALTH_CACHE_MAINT_COMPUTED = 128;
+/** `assetValueEquity` and `liabilityValueEquity` were computed */
+export const HEALTH_CACHE_EQUITY_COMPUTED = 256;
 
 /** For 0.1.3, this is how the cache represents the version */
 export const HEALTH_CACHE_PROGRAM_VERSION_0_1_3 = 1;
 /** For 0.1.4, this is how the cache represents the version */
 export const HEALTH_CACHE_PROGRAM_VERSION_0_1_4 = 2;
-/** For 0.1.4, this is how the cache represents the version */
+/** For 0.1.5 through 0.1.12, this is how the cache represents the version */
 export const HEALTH_CACHE_PROGRAM_VERSION_0_1_5 = 3;
+/** For 0.1.13, this is how the cache represents the version */
+export const HEALTH_CACHE_PROGRAM_VERSION_0_1_13 = 4;
 /** Confidence intervals are multiplied by this constant internally */
 export const CONF_INTERVAL_MULTIPLE = 2.12;
 /** Price = oracle Price * (1 +/- this value) */
