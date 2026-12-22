@@ -1,7 +1,9 @@
 use {
     anchor_client::{Client, Cluster, Program},
+    anyhow::{ensure, Context, Result},
     clap::Parser,
     solana_commitment_config::CommitmentConfig,
+    solana_message::v1::TransactionConfig,
     solana_sdk::{
         pubkey::Pubkey,
         signature::{Keypair, Signer},
@@ -32,6 +34,22 @@ pub struct GlobalOptions {
     )]
     pub skip_confirmation: bool,
 
+    #[clap(flatten)]
+    pub transaction: TransactionOptions,
+
+    #[clap(
+        global = true,
+        long = "json",
+        action,
+        default_value_t = false,
+        help = "Output in JSON format"
+    )]
+    pub json_output: bool,
+}
+
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct TransactionOptions {
+    /// V0 priority price in micro-lamports per compute unit.
     #[clap(global = true, long)]
     pub compute_unit_price: Option<u64>,
 
@@ -46,14 +64,46 @@ pub struct GlobalOptions {
     )]
     pub lookup_tables: Vec<Pubkey>,
 
-    #[clap(
-        global = true,
-        long = "json",
-        action,
-        default_value_t = false,
-        help = "Output in JSON format"
-    )]
-    pub json_output: bool,
+    /// Use V1 with a nonzero loaded account limit in bytes. Requires --compute-unit-limit.
+    #[clap(global = true, long)]
+    pub v1_loaded_accounts_bytes: Option<std::num::NonZeroU32>,
+
+    /// Total V1 priority fee in lamports. Requires --v1-loaded-accounts-bytes.
+    #[clap(global = true, long)]
+    pub v1_priority_fee_lamports: Option<u64>,
+}
+
+impl TransactionOptions {
+    // Check after Clap has propagated global flags on both sides of a subcommand.
+    pub(crate) fn v1_config(&self) -> Result<Option<TransactionConfig>> {
+        let Some(bytes) = self.v1_loaded_accounts_bytes else {
+            ensure!(
+                self.v1_priority_fee_lamports.is_none(),
+                "--v1-priority-fee-lamports requires --v1-loaded-accounts-bytes"
+            );
+            return Ok(None);
+        };
+        ensure!(
+            self.lookup_tables.is_empty(),
+            "V1 does not support --lookup-table"
+        );
+        ensure!(
+            self.compute_unit_price.is_none(),
+            "Use --v1-priority-fee-lamports instead of --compute-unit-price for V1"
+        );
+        let units = self
+            .compute_unit_limit
+            .context("V1 requires --compute-unit-limit")?;
+        ensure!(
+            (1..=1_400_000).contains(&units),
+            "V1 compute unit limit must be between 1 and 1400000"
+        );
+        let mut config = TransactionConfig::empty()
+            .with_compute_unit_limit(units)
+            .with_loaded_accounts_data_size_limit(bytes.get());
+        config.priority_fee = self.v1_priority_fee_lamports;
+        Ok(Some(config))
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -101,9 +151,7 @@ pub struct Config {
     pub commitment: CommitmentConfig,
     pub send_tx: bool,
     pub json_output: bool,
-    pub compute_unit_price: Option<u64>,
-    pub compute_unit_limit: Option<u32>,
-    pub lookup_tables: Vec<Pubkey>,
+    pub transaction: TransactionOptions,
     #[allow(dead_code)]
     pub client: Client<CliSigner>,
     pub mfi_program: Program<CliSigner>,

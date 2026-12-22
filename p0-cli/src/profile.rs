@@ -116,17 +116,6 @@ impl Profile {
                 format!("unable to build marginfi program client for {}", program_id)
             })?;
 
-        let (json_output, compute_unit_price, compute_unit_limit, lookup_tables) =
-            match global_options {
-                Some(opts) => (
-                    opts.json_output,
-                    opts.compute_unit_price,
-                    opts.compute_unit_limit,
-                    opts.lookup_tables.clone(),
-                ),
-                None => (false, None, None, vec![]),
-            };
-
         Ok(Config {
             cluster,
             fee_payer,
@@ -134,10 +123,10 @@ impl Profile {
             program_id,
             commitment,
             send_tx,
-            json_output,
-            compute_unit_price,
-            compute_unit_limit,
-            lookup_tables,
+            json_output: global_options.is_some_and(|opts| opts.json_output),
+            transaction: global_options
+                .map(|opts| opts.transaction.clone())
+                .unwrap_or_default(),
             client,
             mfi_program: program,
         })

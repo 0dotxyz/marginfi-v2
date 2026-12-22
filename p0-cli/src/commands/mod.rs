@@ -85,6 +85,7 @@ pub enum Command {
 
 pub fn entry(opts: Opts) -> Result<()> {
     env_logger::init();
+    opts.cfg_override.transaction.v1_config()?;
     match opts.command {
         Command::Group { subcmd } => group::dispatch(subcmd, &opts.cfg_override),
         Command::Bank { subcmd } => bank::dispatch(subcmd, &opts.cfg_override),

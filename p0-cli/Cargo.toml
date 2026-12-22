@@ -58,3 +58,8 @@ hex = "0.4.3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 comfy-table = "6"
 base64 = "0.22"
+
+# V1 message and wire support for p0; keep Anchor's SDK 3 account APIs.
+solana-message = "4.1.1"
+solana-transaction = { version = "4.1.1", features = ["wincode"] }
+wincode = "0.5.4"

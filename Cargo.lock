@@ -4624,10 +4624,13 @@ dependencies = [
  "solana-client",
  "solana-commitment-config",
  "solana-compute-budget-interface",
+ "solana-message 4.1.1",
  "solana-sdk 3.0.0",
  "solana-system-interface 3.2.0",
+ "solana-transaction 4.1.1",
  "spl-associated-token-account",
  "spl-token",
+ "wincode",
 ]
 
 [[package]]
