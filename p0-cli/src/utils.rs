@@ -234,9 +234,9 @@ pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> 
             output_multisig_tx(&unsigned_vtx)
         }
         TxMode::SendTx => {
-            let vtx = VersionedTransaction::try_new(versioned_message, signers)?;
-            let sim_result = simulate_versioned_and_log(&rpc_client, &vtx)?;
+            let sim_result = simulate_versioned_and_log(&rpc_client, &unsigned_vtx)?;
             review::review_and_confirm(config, &v0_message, &lookup_tables, &sim_result)?;
+            let vtx = VersionedTransaction::try_new(versioned_message, signers)?;
             let sig = rpc_client.send_and_confirm_transaction_with_spinner(&vtx)?;
             println!("Transaction confirmed: https://solscan.io/tx/{}", sig);
             Ok(sig)

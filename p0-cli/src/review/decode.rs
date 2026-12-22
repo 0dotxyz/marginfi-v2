@@ -137,46 +137,43 @@ impl InstructionDecoder {
         if let Some(program) = self.idl_programs.get(&ix.program_id) {
             return program.decode(ix);
         }
-        let (program, call) = if ix.program_id == solana_system_interface::program::ID {
-            (
+        let (program, call) = match ix.program_id {
+            solana_system_interface::program::ID => (
                 "System",
                 debug_text(bincode::deserialize::<SystemInstruction>(&ix.data)),
-            )
-        } else if ix.program_id == solana_compute_budget_interface::ID {
-            (
+            ),
+            solana_compute_budget_interface::ID => (
                 "Compute Budget",
                 debug_text(decode_compute_budget(&ix.data)),
-            )
-        } else if ix.program_id == spl_token::ID {
-            (
+            ),
+            spl_token::ID => (
                 "SPL Token",
                 debug_text(spl_token::instruction::TokenInstruction::unpack(&ix.data)),
-            )
-        } else if ix.program_id == anchor_spl::token_2022::ID {
-            (
+            ),
+            anchor_spl::token_2022::ID => (
                 "Token-2022",
                 debug_text(
                     anchor_spl::token_2022::spl_token_2022::instruction::TokenInstruction::unpack(
                         &ix.data,
                     ),
                 ),
-            )
-        } else if ix.program_id == spl_associated_token_account::ID {
-            (
+            ),
+            spl_associated_token_account::ID => (
                 "Associated Token",
                 debug_text(decode_associated_token(&ix.data)),
-            )
-        } else {
-            let program = NAMED_PROGRAMS
-                .iter()
-                .find(|(id, _)| *id == ix.program_id)
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| ix.program_id.to_string());
-            return DecodedInstruction {
-                program,
-                call: Err(anyhow!("no decoder for this program")),
-                account_names: vec![],
-            };
+            ),
+            _ => {
+                let program = NAMED_PROGRAMS
+                    .iter()
+                    .find(|(id, _)| *id == ix.program_id)
+                    .map(|(_, name)| name.to_string())
+                    .unwrap_or_else(|| ix.program_id.to_string());
+                return DecodedInstruction {
+                    program,
+                    call: Err(anyhow!("no decoder for this program")),
+                    account_names: vec![],
+                };
+            }
         };
         DecodedInstruction {
             program: program.to_string(),
@@ -410,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_a_cli_deposit() {
+    fn decodes_a_deposit() {
         let ix = Instruction {
             program_id: marginfi::ID,
             accounts: marginfi::accounts::LendingAccountDeposit {
@@ -452,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_a_cli_stop_loss_order() {
+    fn decodes_a_stop_loss_order() {
         let bank_1 = Pubkey::new_unique();
         let bank_2 = Pubkey::new_unique();
         let trigger = OrderTriggerTypeArg::StopLoss
@@ -502,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_a_cli_kamino_refresh() {
+    fn decodes_a_kamino_refresh() {
         let ix = build_kamino_refresh_reserve_ix(
             Pubkey::new_unique(),
             Pubkey::new_unique(),

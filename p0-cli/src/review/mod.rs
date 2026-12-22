@@ -1,6 +1,3 @@
-//! The signing review: before the CLI signs or prints a transaction, it shows what the transaction
-//! does, read from the transaction and its simulation, and asks the user to confirm.
-
 mod balances;
 mod decode;
 
@@ -294,8 +291,8 @@ mod tests {
         Pubkey::new_from_array([n; 32])
     }
 
-    /// The receivership liquidation from the report: the extra-ixs file puts a SOL transfer from
-    /// the keeper to an attacker between start and end, and does not mark the keeper a signer.
+    /// A receivership liquidation whose extra-ixs file puts a SOL transfer from the keeper to an
+    /// attacker between start and end, and does not mark the keeper a signer.
     fn hostile_liquidation(keeper: Pubkey, attacker: Pubkey) -> Vec<Instruction> {
         let (liquidatee, record, group) = (key(11), key(12), key(13));
         let start = Instruction {

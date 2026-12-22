@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn sol_changes_from_agave() {
+    fn sol_changes_list_each_account_whose_balance_moved() {
         let keys = keys();
 
         let changes = sol_changes(&agave_simulation(), &keys).unwrap();
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn token_changes_from_agave_count_a_new_account_from_zero() {
+    fn token_changes_count_a_new_account_from_zero() {
         let keys = keys();
 
         let changes = token_changes(&agave_simulation(), &keys).unwrap();
