@@ -75,9 +75,16 @@ profitable route between A and B, simply abort the entire tx.
   lower one applies. Collateral with no maintenance weight at Start cannot be seized, so it does
   not count towards this equity. The max fee here is the one allowed right now, including any
   growth from a liquidation tag. A liquidation that repays all of the debt is held to the max fee
-  alone. An account in bad debt has a negative share, so a liquidator must repay more than they
-  take, and liquidators that don't want that loss can skip it. The liquidator may leave any debt
-  behind, such as debt in a paused or bankrupt bank.
+  alone.
+
+- A liquidation may not leave bad debt behind. If any debt is left at End, the collateral left
+  must be worth at least the debt left, at the EMA price and at the spot price, or the liquidation
+  fails with `WorseHealthPostLiquidation`. Only collateral that could be seized at Start counts.
+  On an account already in bad debt, the liquidator therefore covers the shortfall. For example,
+  with $75 of collateral against $100 of debt, repaying $40 and taking $15 leaves $60 against $60
+  and passes, while taking $30 would leave $45 against $60 and fails. Repaying all $100 and taking
+  the $75 also passes. Liquidators that don't want that loss can skip the account. Debt that
+  cannot be repaid, such as debt in a paused or bankrupt bank, may stay if it is covered.
 
 - The liquidator pays a nominal fee in lamports to use this service. This is automatically billed to
   the global fee wallet at End. See `FeeState.liquidation_flat_sol_fee` to see the fee in lamps.

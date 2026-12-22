@@ -1206,7 +1206,8 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
         "account should be in bad debt before the liquidation"
     );
 
-    // Even the 5% base is refused: $1.04 seized for $1.00 repaid
+    // Even the 5% base is refused: $1.04 seized for $1.00 repaid leaves debt the collateral left
+    // does not cover
     let res = run_receivership_liquidation(
         &test_f,
         &liquidatee,
@@ -1218,7 +1219,7 @@ async fn tag_growth_does_not_apply_once_in_bad_debt() -> anyhow::Result<()> {
     .await;
     assert_custom_error!(
         res.map(|_| ()).unwrap_err(),
-        MarginfiError::LiquidationPremiumTooHigh
+        MarginfiError::WorseHealthPostLiquidation
     );
     Ok(())
 }
