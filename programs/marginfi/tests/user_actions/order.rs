@@ -13,7 +13,7 @@ use marginfi::prelude::MarginfiError;
 use marginfi::state::{bank::BankImpl, marginfi_account::calc_value};
 use marginfi_type_crate::types::{
     centi_to_u32, u32_to_centi, BalanceSide, BankConfig, ExecuteOrderRecord, OrderTrigger,
-    OrderTriggerType, RequirementType, WrappedI80F48, ACCOUNT_IN_FLASHLOAN,
+    OrderTriggerType, RequirementType, WrappedI80F48, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN,
     ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
 };
 use solana_program_test::{tokio, BanksClientError};
@@ -1661,6 +1661,10 @@ async fn order_close_rejects_transient_state() -> anyhow::Result<()> {
     for (flag, error) in [
         (
             ACCOUNT_IN_RECEIVERSHIP,
+            MarginfiError::UnexpectedLiquidationState,
+        ),
+        (
+            ACCOUNT_IN_DELEVERAGE,
             MarginfiError::UnexpectedLiquidationState,
         ),
         (ACCOUNT_IN_FLASHLOAN, MarginfiError::AccountInFlashloan),

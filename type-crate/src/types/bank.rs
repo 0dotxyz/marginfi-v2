@@ -313,17 +313,17 @@ impl Bank {
             return self.config.operational_state;
         }
 
-        match BankOperationalState::try_from_slice(&[self.cb_pre_break_state]) {
-            Ok(
-                state @ (BankOperationalState::KilledByBankruptcy
-                | BankOperationalState::Paused
-                | BankOperationalState::ReduceOnly
-                | BankOperationalState::ReduceOnlyWithBorrowingPower
-                | BankOperationalState::Operational
-                | BankOperationalState::Uninitialized),
-            ) => state,
-            _ => BankOperationalState::Operational,
-        }
+        [
+            BankOperationalState::KilledByBankruptcy,
+            BankOperationalState::Paused,
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::Operational,
+            BankOperationalState::Uninitialized,
+        ]
+        .into_iter()
+        .find(|state| *state as u8 == self.cb_pre_break_state)
+        .unwrap_or(BankOperationalState::Operational)
     }
 
     /// Taking the most favorable asset weight of:

@@ -27,8 +27,8 @@ mod withdraw;
 
 use anchor_lang::{prelude::*, system_program};
 use marginfi_type_crate::types::{
-    MarginfiAccount, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-    ACCOUNT_IN_RECEIVERSHIP,
+    MarginfiAccount, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+    ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
 };
 use std::cell::RefMut;
 
@@ -38,7 +38,7 @@ use crate::{check, check_eq, prelude::*};
 /// order closure eligibility.
 fn check_order_close_state(account: &MarginfiAccount) -> MarginfiResult {
     check!(
-        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
+        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_DELEVERAGE),
         MarginfiError::UnexpectedLiquidationState
     );
     check!(
@@ -54,6 +54,22 @@ fn check_order_close_state(account: &MarginfiAccount) -> MarginfiResult {
         MarginfiError::IllegalAction
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod order_close_state_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn rejects_deleverage_and_receivership_independently() {
+        let mut account = MarginfiAccount::zeroed();
+        assert!(check_order_close_state(&account).is_ok());
+        for flag in [ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_DELEVERAGE] {
+            account.account_flags = flag;
+            assert!(check_order_close_state(&account).is_err());
+        }
+    }
 }
 
 /// Load a live marginfi account, or return `None` for a closed account.
