@@ -79,6 +79,1014 @@
       "args": []
     },
     {
+      "name": "admin_close_bankrupt_account",
+      "docs": [
+        "(risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,",
+        "purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee",
+        "pool and seized deposits go to the global fee wallet.",
+        "Remaining accounts: one writable bank per active balance, in balance order, then the",
+        "seizure accounts of each isolated deposit (see the handler)."
+      ],
+      "discriminator": [
+        232,
+        166,
+        73,
+        122,
+        237,
+        85,
+        170,
+        9
+      ],
+      "accounts": [
+        {
+          "name": "group",
+          "relations": [
+            "marginfi_account"
+          ]
+        },
+        {
+          "name": "marginfi_account",
+          "writable": true
+        },
+        {
+          "name": "risk_admin",
+          "signer": true,
+          "relations": [
+            "group"
+          ]
+        },
+        {
+          "name": "global_fee_wallet",
+          "writable": true
+        },
+        {
+          "name": "rebalance_fee_pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  101,
+                  98,
+                  97,
+                  108,
+                  97,
+                  110,
+                  99,
+                  101,
+                  95,
+                  102,
+                  101,
+                  101,
+                  95,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "marginfi_account"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "instruction_sysvar",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_bank",
+      "docs": [
+        "(admin only) Close a bank. Requires CLOSE_ENABLED_FLAG and zero positions/shares.",
+        "",
+        "Pass `force_close = Some(true)` to bypass the CLOSE_ENABLED_FLAG and open-position checks",
+        "(zero-shares/emissions are still required). Forcing a bank closed is **VERY DANGEROUS**.",
+        "Only do it if a Bank was fundamentally broken in some way. The admin **MUST ENSURE** that:",
+        "",
+        "* **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to",
+        "guarantee this, a user can have a zero-share Balance, this could brick their account.)",
+        "",
+        "Sweeps the three vaults to the admin's token account and closes them. Program fees and",
+        "premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend",
+        "banks use their own close instructions; Solend banks can't be closed. Drift banks close here,",
+        "leaving the Drift user and its entire position on Drift, including any backing for",
+        "destroyed shares."
+      ],
+      "discriminator": [
+        5,
+        98,
+        148,
+        223,
+        249,
+        112,
+        102,
+        111
+      ],
+      "accounts": [
+        {
+          "name": "group",
+          "writable": true,
+          "relations": [
+            "bank"
+          ]
+        },
+        {
+          "name": "bank",
+          "writable": true
+        },
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "group"
+          ]
+        },
+        {
+          "name": "instruction_sysvar",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
+          "name": "mint",
+          "relations": [
+            "bank"
+          ]
+        },
+        {
+          "name": "admin_token_account",
+          "writable": true
+        },
+        {
+          "name": "liquidity_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  108,
+                  105,
+                  113,
+                  117,
+                  105,
+                  100,
+                  105,
+                  116,
+                  121,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "liquidity_vault_authority",
+          "docs": [
+            "Writable for the venue withdrawals."
+          ],
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  108,
+                  105,
+                  113,
+                  117,
+                  105,
+                  100,
+                  105,
+                  116,
+                  121,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "insurance_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  105,
+                  110,
+                  115,
+                  117,
+                  114,
+                  97,
+                  110,
+                  99,
+                  101,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "insurance_vault_authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  105,
+                  110,
+                  115,
+                  117,
+                  114,
+                  97,
+                  110,
+                  99,
+                  101,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "fee_vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  102,
+                  101,
+                  101,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "fee_vault_authority",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  102,
+                  101,
+                  101,
+                  95,
+                  118,
+                  97,
+                  117,
+                  108,
+                  116,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "bank"
+              }
+            ]
+          }
+        },
+        {
+          "name": "token_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "force_close",
+          "type": {
+            "option": "bool"
+          }
+        }
+      ]
+    },
+    {
+      "name": "close_bank_juplend",
+      "docs": [
+        "(admin only) `close_bank` for a JupLend bank, withdrawing its seed position first."
+      ],
+      "discriminator": [
+        138,
+        243,
+        146,
+        52,
+        180,
+        94,
+        41,
+        63
+      ],
+      "accounts": [
+        {
+          "name": "close",
+          "accounts": [
+            {
+              "name": "group",
+              "writable": true,
+              "relations": [
+                "bank"
+              ]
+            },
+            {
+              "name": "bank",
+              "writable": true
+            },
+            {
+              "name": "admin",
+              "writable": true,
+              "signer": true,
+              "relations": [
+                "group"
+              ]
+            },
+            {
+              "name": "instruction_sysvar",
+              "address": "Sysvar1nstructions1111111111111111111111111"
+            },
+            {
+              "name": "mint",
+              "relations": [
+                "bank"
+              ]
+            },
+            {
+              "name": "admin_token_account",
+              "writable": true
+            },
+            {
+              "name": "liquidity_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      108,
+                      105,
+                      113,
+                      117,
+                      105,
+                      100,
+                      105,
+                      116,
+                      121,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "liquidity_vault_authority",
+              "docs": [
+                "Writable for the venue withdrawals."
+              ],
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      108,
+                      105,
+                      113,
+                      117,
+                      105,
+                      100,
+                      105,
+                      116,
+                      121,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "insurance_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      105,
+                      110,
+                      115,
+                      117,
+                      114,
+                      97,
+                      110,
+                      99,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "insurance_vault_authority",
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      105,
+                      110,
+                      115,
+                      117,
+                      114,
+                      97,
+                      110,
+                      99,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "fee_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      102,
+                      101,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "fee_vault_authority",
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      102,
+                      101,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "token_program"
+            }
+          ]
+        },
+        {
+          "name": "lending",
+          "writable": true
+        },
+        {
+          "name": "f_token_mint",
+          "writable": true,
+          "relations": [
+            "lending"
+          ]
+        },
+        {
+          "name": "f_token_vault",
+          "writable": true
+        },
+        {
+          "name": "withdraw_intermediary_ata",
+          "docs": [
+            "May not exist yet."
+          ],
+          "writable": true
+        },
+        {
+          "name": "lending_admin"
+        },
+        {
+          "name": "supply_token_reserves_liquidity",
+          "writable": true
+        },
+        {
+          "name": "lending_supply_position_on_liquidity",
+          "writable": true
+        },
+        {
+          "name": "rate_model"
+        },
+        {
+          "name": "vault",
+          "writable": true
+        },
+        {
+          "name": "claim_account",
+          "writable": true
+        },
+        {
+          "name": "liquidity",
+          "writable": true
+        },
+        {
+          "name": "liquidity_program",
+          "address": "jupeiUmn818Jg1ekPURTpr4mFo29p46vygyykFJ3wZC"
+        },
+        {
+          "name": "rewards_rate_model"
+        },
+        {
+          "name": "juplend_program",
+          "address": "jup3YeL8QhtSx1e253b2FDvsMNC87fDrgQZivbrndc9"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "force_close",
+          "type": {
+            "option": "bool"
+          }
+        }
+      ]
+    },
+    {
+      "name": "close_bank_kamino",
+      "docs": [
+        "(admin only) `close_bank` for a Kamino bank, withdrawing its seed position first. Harvest any",
+        "farm rewards with `kamino_harvest_reward` first: they can't be harvested once the bank is",
+        "closed."
+      ],
+      "discriminator": [
+        162,
+        97,
+        203,
+        93,
+        255,
+        98,
+        100,
+        89
+      ],
+      "accounts": [
+        {
+          "name": "close",
+          "accounts": [
+            {
+              "name": "group",
+              "writable": true,
+              "relations": [
+                "bank"
+              ]
+            },
+            {
+              "name": "bank",
+              "writable": true
+            },
+            {
+              "name": "admin",
+              "writable": true,
+              "signer": true,
+              "relations": [
+                "group"
+              ]
+            },
+            {
+              "name": "instruction_sysvar",
+              "address": "Sysvar1nstructions1111111111111111111111111"
+            },
+            {
+              "name": "mint",
+              "relations": [
+                "bank"
+              ]
+            },
+            {
+              "name": "admin_token_account",
+              "writable": true
+            },
+            {
+              "name": "liquidity_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      108,
+                      105,
+                      113,
+                      117,
+                      105,
+                      100,
+                      105,
+                      116,
+                      121,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "liquidity_vault_authority",
+              "docs": [
+                "Writable for the venue withdrawals."
+              ],
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      108,
+                      105,
+                      113,
+                      117,
+                      105,
+                      100,
+                      105,
+                      116,
+                      121,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "insurance_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      105,
+                      110,
+                      115,
+                      117,
+                      114,
+                      97,
+                      110,
+                      99,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "insurance_vault_authority",
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      105,
+                      110,
+                      115,
+                      117,
+                      114,
+                      97,
+                      110,
+                      99,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "fee_vault",
+              "writable": true,
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      102,
+                      101,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "fee_vault_authority",
+              "pda": {
+                "seeds": [
+                  {
+                    "kind": "const",
+                    "value": [
+                      102,
+                      101,
+                      101,
+                      95,
+                      118,
+                      97,
+                      117,
+                      108,
+                      116,
+                      95,
+                      97,
+                      117,
+                      116,
+                      104
+                    ]
+                  },
+                  {
+                    "kind": "account",
+                    "path": "bank"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "token_program"
+            }
+          ]
+        },
+        {
+          "name": "obligation",
+          "docs": [
+            "May never have been initialized."
+          ],
+          "writable": true
+        },
+        {
+          "name": "reserve",
+          "writable": true
+        },
+        {
+          "name": "lending_market"
+        },
+        {
+          "name": "lending_market_authority"
+        },
+        {
+          "name": "reserve_liquidity_supply",
+          "writable": true
+        },
+        {
+          "name": "reserve_collateral_mint",
+          "writable": true
+        },
+        {
+          "name": "reserve_source_collateral",
+          "writable": true
+        },
+        {
+          "name": "obligation_farm_user_state",
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "reserve_farm_state",
+          "writable": true,
+          "optional": true
+        },
+        {
+          "name": "kamino_program",
+          "address": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD"
+        },
+        {
+          "name": "farms_program",
+          "address": "FarmsPZpWu9i7Kky8tPN37rs2TpmMrAZrC7S7vJa91Hr"
+        },
+        {
+          "name": "collateral_token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "force_close",
+          "type": {
+            "option": "bool"
+          }
+        }
+      ]
+    },
+    {
       "name": "config_group_fee",
       "docs": [
         "(global fee admin only) Enable or disable program fees for any group. Does not require the",
@@ -7217,68 +8225,6 @@
       "args": []
     },
     {
-      "name": "lending_pool_close_bank",
-      "docs": [
-        "(admin only) Close a bank. Requires CLOSE_ENABLED_FLAG and zero positions/shares.",
-        "",
-        "Pass `force_close = Some(true)` to bypass the CLOSE_ENABLED_FLAG and open-position checks",
-        "(zero-shares/emissions are still required). Forcing a bank closed is **VERY DANGEROUS**.",
-        "Only do it if a Bank was fundamentally broken in some way. The admin **MUST ENSURE** that:",
-        "",
-        "* **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to",
-        "guarantee this, a user can have a zero-share Balance, this could brick their account.)",
-        "* fee and insurance vault balances are withdrawn (unless you don't care if they are lost",
-        "**FOREVER**).",
-        "* all three vault token-account balances are zero (or you don't care if anything remaining",
-        "is lost **FOREVER**), including the liquidity vault",
-        "* all three outstanding-fee fields are zero (or you don't care if anything remaining is lost",
-        "**FOREVER**)"
-      ],
-      "discriminator": [
-        22,
-        115,
-        7,
-        130,
-        227,
-        85,
-        0,
-        47
-      ],
-      "accounts": [
-        {
-          "name": "group",
-          "writable": true,
-          "relations": [
-            "bank"
-          ]
-        },
-        {
-          "name": "bank",
-          "writable": true
-        },
-        {
-          "name": "admin",
-          "writable": true,
-          "signer": true,
-          "relations": [
-            "group"
-          ]
-        },
-        {
-          "name": "instruction_sysvar",
-          "address": "Sysvar1nstructions1111111111111111111111111"
-        }
-      ],
-      "args": [
-        {
-          "name": "force_close",
-          "type": {
-            "option": "bool"
-          }
-        }
-      ]
-    },
-    {
       "name": "lending_pool_collect_bank_fees",
       "docs": [
         "(permissionless) Transfer accrued fees from the liquidity vault to insurance/fee/program",
@@ -9177,6 +10123,66 @@
         {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "marginfi_account_close_orphan_liq_record",
+      "docs": [
+        "(permissionless) Close a liquidation record whose marginfi account no longer links to it",
+        "(closed, or re-created at the same address). Rent goes to the global fee wallet."
+      ],
+      "discriminator": [
+        51,
+        203,
+        222,
+        241,
+        185,
+        146,
+        2,
+        69
+      ],
+      "accounts": [
+        {
+          "name": "marginfi_account",
+          "docs": [
+            "May be closed, a re-created `MarginfiAccount`, or any other account."
+          ],
+          "relations": [
+            "liquidation_record"
+          ]
+        },
+        {
+          "name": "liquidation_record",
+          "writable": true
+        },
+        {
+          "name": "fee_state",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  102,
+                  101,
+                  101,
+                  115,
+                  116,
+                  97,
+                  116,
+                  101
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "global_fee_wallet",
+          "writable": true,
+          "relations": [
+            "fee_state"
+          ]
         }
       ],
       "args": []
@@ -11208,7 +12214,7 @@
         "user anything. Only usable after all the debt has been settled on a bank in deleveraging",
         "mode, i.e. `TOKENLESS_REPAYMENTS_ALLOWED` and `TOKENLESS_REPAYMENTS_COMPLETE`. Used to clear",
         "abandoned lending positions in a now-worthless bank so it can be closed via",
-        "`lending_pool_close_bank`."
+        "`close_bank`."
       ],
       "discriminator": [
         132,
@@ -12818,6 +13824,19 @@
         251,
         225,
         73
+      ]
+    },
+    {
+      "name": "AdminCloseBankruptAccountEvent",
+      "discriminator": [
+        199,
+        99,
+        44,
+        63,
+        196,
+        251,
+        129,
+        155
       ]
     },
     {
@@ -14824,6 +15843,43 @@
       }
     },
     {
+      "name": "AdminCloseBankruptAccountEvent",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "header",
+            "type": {
+              "defined": {
+                "name": "AccountEventHeader"
+              }
+            }
+          },
+          {
+            "name": "global_fee_wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "fee_pool_swept",
+            "docs": [
+              "Lamports swept from the account's rebalance fee pool to the global fee wallet"
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "balances",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "PurgedBalance"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "Balance",
       "repr": {
         "kind": "c"
@@ -15504,6 +16560,27 @@
             "type": "i64"
           },
           {
+            "name": "destroyed_asset_shares",
+            "docs": [
+              "Asset shares of balances purged by `admin_close_bankrupt_account`. They belong to nobody",
+              "but still count in `total_asset_shares`, which must keep matching the tokens behind them."
+            ],
+            "type": {
+              "defined": {
+                "name": "WrappedI80F48"
+              }
+            }
+          },
+          {
+            "name": "_pad4",
+            "type": {
+              "array": [
+                "u64",
+                6
+              ]
+            }
+          },
+          {
             "name": "_padding_1",
             "type": {
               "array": [
@@ -15513,7 +16590,7 @@
                     8
                   ]
                 },
-                32
+                31
               ]
             }
           }
@@ -17674,9 +18751,25 @@
     {
       "name": "HealthCache",
       "docs": [
-        "A read-only cache of the internal risk engine's information. Only valid in borrow/withdraw if",
-        "the tx does not fail. To see the state in any context, e.g. to figure out if the risk engine is",
-        "failing due to some bad price information, use `pulse_health`."
+        "A read-only cache of the internal risk engine's information. Each instruction that writes it",
+        "computes only some of the health components; the `*_COMPUTED` flags say which ones, and every",
+        "other component is zero. Typical writers:",
+        "* borrow, withdraw, end flashloan: initial (with `prices`)",
+        "* order execution, rebalance: maintenance",
+        "* start/end of liquidation or deleverage: maintenance and equity",
+        "* bankruptcy: equity, taken before this instruction writes off the bad debt, so its",
+        "liabilities still include the debt that was discharged",
+        "* `pulse_health`: attempts all three and records any engine errors; a pass that errors leaves",
+        "its `*_COMPUTED` flag clear",
+        "",
+        "Borrow and withdraw skip the write during flashloans; end flashloan writes it instead. To",
+        "inspect risk-engine errors and refresh all health components, use `pulse_health` and check its",
+        "error fields. Balance changes can make an earlier snapshot stale even when its timestamp and",
+        "flags are set.",
+        "",
+        "The `*_COMPUTED` flags, and `ORACLE_OK` from writers other than `pulse_health`, exist from",
+        "`program_version` 4 (0.1.13). Earlier caches never set the `*_COMPUTED` flags and only a pulse",
+        "set `ORACLE_OK`, so check `program_version` before relying on either."
       ],
       "repr": {
         "kind": "c"
@@ -17785,39 +18878,69 @@
               "The flags that indicate the state of the health cache. This is a u32 bitfield, where each",
               "bit represents a flag.",
               "",
-              "* HEALTHY = 1 - If set, the account cannot be liquidated. If 0, the account is unhealthy and",
-              "can be liquidated.",
-              "* ENGINE STATUS = 2 - If set, the engine did not error during the last health pulse. If 0,",
-              "the engine would have errored and this cache is likely invalid. `RiskEngineInitRejected`",
-              "is ignored and will allow the flag to be set anyways.",
-              "* ORACLE OK = 4 - If set, the engine did not error due to an oracle issue. If 0, engine was",
-              "passed a bad bank or oracle account, or an oracle was stale. Check the order in which",
-              "accounts were passed and ensure each balance has the correct banks/oracles, and that",
-              "oracle cranks ran recently enough. Check `internal_err` and `err_index` for more details",
-              "in some circumstances. Invalid if generated after borrow/withdraw (these instructions will",
-              "ignore oracle issues if health is still satisfactory with some balance zeroed out).",
+              "* HEALTHY = 1 - If set, the account met the writer's health requirement when the cache was",
+              "written; if 0, it did not. The requirement depends on the writer:",
+              "* borrow, withdraw, end flashloan: initial health >= 0 (these only succeed when it is set)",
+              "* order execution, rebalance: maintenance health >= 0. Liquidation is refused only when",
+              "maintenance health is > 0, so at exactly 0 the account is liquidatable even though this",
+              "flag is set.",
+              "* start/end of liquidation or deleverage: maintenance health > 0, i.e. set exactly when",
+              "the account cannot be liquidated",
+              "* `pulse_health`: maintenance health > 0 if the maintenance pass succeeded",
+              "(`MAINT_COMPUTED`); if it errored, the flag keeps the initial-health result",
+              "* bankruptcy: never set",
+              "* ENGINE STATUS = 2 - Every writer except `pulse_health` sets it, since they revert when a",
+              "health computation fails; the `*_COMPUTED` flags say which computations they ran. In",
+              "`pulse_health` it reflects only the initial-health pass: set if that pass succeeded or the",
+              "risk engine only rejected the account (`RiskEngineInitRejected`, see `mrgn_err`), clear",
+              "otherwise. Errors from the pulse's maintenance and equity passes do not clear it; they are",
+              "recorded in `internal_liq_err` and `internal_bankruptcy_err`, and leave `MAINT_COMPUTED`",
+              "and `EQUITY_COMPUTED` clear.",
+              "* ORACLE OK = 4 - If 0, a health pass valued an asset balance at zero because its",
+              "oracle could not be used, or a pulse's initial pass failed with an oracle error.",
+              "Check `internal_err` and `err_index` for details, the order in which accounts were passed,",
+              "that each balance has the correct banks/oracles, and that oracle cranks ran recently",
+              "enough. Writers other than `pulse_health` still succeed in this case when health is",
+              "satisfactory without that balance. Maintenance may also ignore an unusable oracle on",
+              "zero-weight collateral. In a pulse, a maintenance or equity pass that fails outright is",
+              "reported in its own error field and does not by itself clear this flag. If set, no such",
+              "error was ignored, but that does not prove every oracle is valid:",
+              "* the initial pass values some collateral at zero without checking its oracle (Paused or",
+              "ReduceOnly banks, Isolated-tier banks), so a broken oracle there never clears it",
+              "* the end of a liquidation or deleverage reads no oracle: it prices from each bank's",
+              "liquidation price cache",
               "* EMODE BOOSTED = 8 - If set, an emode or same-asset entry weights every collateral balance",
               "above its own bank's maintenance weight. Only written by maintenance passes.",
               "* LIQUIDATION START = 16 - Cache was computed at the start of a liquidation.",
               "* DELEVERAGE START = 32 - Cache was computed at the start of a deleverage.",
-              "* 64, 128, etc - reserved for future use"
+              "* INIT COMPUTED = 64 - `asset_value`, `liability_value` and `prices` were computed.",
+              "* MAINT COMPUTED = 128 - `asset_value_maint` and `liability_value_maint` were computed.",
+              "* EQUITY COMPUTED = 256 - `asset_value_equity` and `liability_value_equity` were computed.",
+              "* 512, 1024, etc - reserved for future use"
             ],
             "type": "u32"
           },
           {
             "name": "mrgn_err",
             "docs": [
-              "If the engine errored, look here for the error code. If the engine returns ok, you may also",
-              "check here to see if the risk engine rejected this tx (3009)."
+              "Only written by `pulse_health`: the error code of its initial-health pass, if any. This is",
+              "also where a risk engine rejection (6009, `RiskEngineInitRejected`) appears when ENGINE",
+              "STATUS is still set."
             ],
             "type": "u32"
           },
           {
             "name": "prices",
             "docs": [
-              "Each price corresponds to that index of Balances in the LendingAccount. Useful for debugging",
-              "or liquidator consumption, to determine how a user's position is priced internally.",
-              "* An f64 stored as bytes"
+              "Each price corresponds to the ordinal of an active balance in the LendingAccount. Useful",
+              "for debugging or liquidator consumption, to determine how a position is priced internally.",
+              "* An f64 stored as bytes",
+              "* Written by the initial-health pass, one balance at a time, and complete when",
+              "`INIT_COMPUTED` is set. Zero for writers that don't run that pass. If a `pulse_health`",
+              "initial pass errors partway, the balances it reached keep their prices while",
+              "`INIT_COMPUTED` stays clear.",
+              "* Zero for collateral the initial pass valued at zero without a price: a failed oracle (see",
+              "`ORACLE_OK`), a Paused or ReduceOnly bank, an Isolated-tier bank, or no borrow power"
             ],
             "type": {
               "array": [
@@ -17834,22 +18957,23 @@
           {
             "name": "internal_err",
             "docs": [
-              "Errors in asset oracles are ignored (with prices treated as zero). If you see a zero price",
-              "and the `ORACLE_OK` flag is not set, check here to see what error was ignored internally."
+              "The first ignored asset-oracle error across health passes, at `err_index`. Initial",
+              "health may ignore asset oracle errors; maintenance may do so for zero-weight collateral."
             ],
             "type": "u32"
           },
           {
             "name": "err_index",
             "docs": [
-              "Index in `balances` where `internal_err` appeared"
+              "Active-balance index where `internal_err` appeared"
             ],
             "type": "u8"
           },
           {
             "name": "program_version",
             "docs": [
-              "Since 0.1.3, the version will be encoded here. See PROGRAM_VERSION."
+              "The version of the program that wrote this cache (see `PROGRAM_VERSION`): 0 = none or",
+              "invalid, 1 = 0.1.3, 2 = 0.1.4, 3 = 0.1.5 through 0.1.12, 4 = 0.1.13."
             ],
             "type": "u8"
           },
@@ -22453,6 +23577,43 @@
       }
     },
     {
+      "name": "PurgedBalance",
+      "docs": [
+        "One balance purged by `admin_close_bankrupt_account`: its shares before the purge, the premium",
+        "written off, the debt value socialized among the bank's depositors, and the native tokens of an",
+        "isolated deposit seized to the global fee wallet."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "bank",
+            "type": "pubkey"
+          },
+          {
+            "name": "asset_shares",
+            "type": "f64"
+          },
+          {
+            "name": "liability_shares",
+            "type": "f64"
+          },
+          {
+            "name": "premium_written_off",
+            "type": "f64"
+          },
+          {
+            "name": "debt_socialized",
+            "type": "f64"
+          },
+          {
+            "name": "isolated_seized",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
       "name": "RateLimitFlowEvent",
       "docs": [
         "Emitted when a bank-level inflow or outflow is recorded.",
@@ -23467,6 +24628,9 @@
     },
     {
       "name": "SnapshotUpdateInput",
+      "docs": [
+        "One monitor snapshot update, paired positionally with a mint remaining account."
+      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -24067,6 +25231,9 @@
     },
     {
       "name": "StakedSettingsConfig",
+      "docs": [
+        "Defaults applied to every staked collateral bank created under a group."
+      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -24105,9 +25272,8 @@
           {
             "name": "risk_tier",
             "docs": [
-              "WARN: You almost certainly want \"Collateral\", using Isolated risk tier makes the asset",
-              "worthless as collateral, and is generally useful only when creating a staked collateral pool",
-              "for rewards purposes only."
+              "WARN: You almost certainly want \"Collateral\". Isolated makes the asset worthless as",
+              "collateral, which suits a staked collateral pool created for rewards only."
             ],
             "type": {
               "defined": {
@@ -24120,6 +25286,9 @@
     },
     {
       "name": "StakedSettingsEditConfig",
+      "docs": [
+        "Optional overrides for an existing group's staked collateral defaults."
+      ],
       "type": {
         "kind": "struct",
         "fields": [
@@ -24170,9 +25339,8 @@
           {
             "name": "risk_tier",
             "docs": [
-              "WARN: You almost certainly want \"Collateral\", using Isolated risk tier makes the asset",
-              "worthless as collateral, making all outstanding accounts eligible to be liquidated, and is",
-              "generally useful only when creating a staked collateral pool for rewards purposes only."
+              "WARN: You almost certainly want \"Collateral\". Isolated makes the asset worthless as",
+              "collateral, making all outstanding accounts eligible to be liquidated."
             ],
             "type": {
               "option": {
@@ -24187,6 +25355,9 @@
     },
     {
       "name": "StakedSettingsEditConfigFast",
+      "docs": [
+        "Optional overrides for the circuit breaker settings that staked collateral banks inherit."
+      ],
       "type": {
         "kind": "struct",
         "fields": [

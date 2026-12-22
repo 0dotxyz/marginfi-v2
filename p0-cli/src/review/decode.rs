@@ -396,9 +396,8 @@ mod tests {
     use {
         super::*,
         crate::{commands::account::OrderTriggerTypeArg, utils::build_kamino_refresh_reserve_ix},
-        anchor_client::anchor_lang::{InstructionData, ToAccountMetas},
         base64::Engine,
-        marginfi_type_crate::types::centi_to_u32,
+        marginfi_type_crate::{ix_builders, types::centi_to_u32},
         solana_sdk::instruction::AccountMeta,
     };
 
@@ -406,11 +405,10 @@ mod tests {
         InstructionDecoder::new(marginfi::ID).unwrap()
     }
 
-    #[test]
-    fn decodes_a_deposit() {
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::LendingAccountDeposit {
+    fn deposit(amount: u64, deposit_up_to_limit: Option<bool>) -> Instruction {
+        ix_builders::lending::lending_account_deposit_with_program_id(
+            marginfi::ID,
+            &ix_builders::lending::LendingAccountDeposit {
                 group: Pubkey::new_unique(),
                 marginfi_account: Pubkey::new_unique(),
                 authority: Pubkey::new_unique(),
@@ -418,14 +416,15 @@ mod tests {
                 signer_token_account: Pubkey::new_unique(),
                 liquidity_vault: Pubkey::new_unique(),
                 token_program: spl_token::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::LendingAccountDeposit {
-                amount: 1_500_000,
-                deposit_up_to_limit: Some(true),
-            }
-            .data(),
-        };
+            },
+            amount,
+            deposit_up_to_limit,
+        )
+    }
+
+    #[test]
+    fn decodes_a_deposit() {
+        let ix = deposit(1_500_000, Some(true));
 
         let decoded = decoder().decode(&ix);
 
@@ -455,15 +454,21 @@ mod tests {
         let trigger = OrderTriggerTypeArg::StopLoss
             .into_order_trigger(Some(125.5), None, 50)
             .unwrap();
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: vec![],
-            data: marginfi::instruction::MarginfiAccountPlaceOrder {
-                bank_keys: vec![bank_1, bank_2],
-                trigger,
-            }
-            .data(),
-        };
+        let ix = ix_builders::order::marginfi_account_place_order_with_program_id(
+            marginfi::ID,
+            &ix_builders::order::MarginfiAccountPlaceOrder {
+                group: Pubkey::new_unique(),
+                marginfi_account: Pubkey::new_unique(),
+                fee_payer: Pubkey::new_unique(),
+                authority: Pubkey::new_unique(),
+                order: Pubkey::new_unique(),
+                fee_state: Pubkey::new_unique(),
+                global_fee_wallet: Pubkey::new_unique(),
+                system_program: solana_system_interface::program::ID,
+            },
+            vec![bank_1, bank_2],
+            trigger,
+        );
 
         let decoded = decoder().decode(&ix);
 
@@ -569,18 +574,18 @@ mod tests {
 
     #[test]
     fn rejects_a_length_longer_than_the_data() {
-        let mut data = marginfi::instruction::MarginfiAccountSetKeeperCloseFlags {
-            bank_keys_opt: None,
-        }
-        .data();
-        data.pop();
-        data.push(1);
-        data.extend(u32::MAX.to_le_bytes());
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: vec![],
-            data,
-        };
+        let mut ix = ix_builders::order::marginfi_account_set_keeper_close_flags_with_program_id(
+            marginfi::ID,
+            &ix_builders::order::MarginfiAccountSetKeeperCloseFlags {
+                group: Pubkey::new_unique(),
+                marginfi_account: Pubkey::new_unique(),
+                authority: Pubkey::new_unique(),
+            },
+            None,
+        );
+        ix.data.pop();
+        ix.data.push(1);
+        ix.data.extend(u32::MAX.to_le_bytes());
 
         let decoded = decoder().decode(&ix);
 
@@ -592,17 +597,8 @@ mod tests {
 
     #[test]
     fn flags_bytes_left_after_the_arguments() {
-        let mut data = marginfi::instruction::LendingAccountDeposit {
-            amount: 1,
-            deposit_up_to_limit: None,
-        }
-        .data();
-        data.extend([7, 7]);
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: vec![],
-            data,
-        };
+        let mut ix = deposit(1, None);
+        ix.data.extend([7, 7]);
 
         let decoded = decoder().decode(&ix);
 

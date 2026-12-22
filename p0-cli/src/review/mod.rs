@@ -281,7 +281,7 @@ fn write_changes(
 mod tests {
     use {
         super::*,
-        anchor_client::anchor_lang::{InstructionData, ToAccountMetas},
+        marginfi_type_crate::ix_builders,
         serde_json::json,
         solana_compute_budget_interface::ComputeBudgetInstruction,
         solana_sdk::{hash::Hash, sysvar},
@@ -295,24 +295,22 @@ mod tests {
     /// attacker between start and end, and does not mark the keeper a signer.
     fn hostile_liquidation(keeper: Pubkey, attacker: Pubkey) -> Vec<Instruction> {
         let (liquidatee, record, group) = (key(11), key(12), key(13));
-        let start = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::StartLiquidation {
+        let start = ix_builders::liquidation::start_liquidation_with_program_id(
+            marginfi::ID,
+            &ix_builders::liquidation::StartLiquidation {
                 marginfi_account: liquidatee,
                 liquidation_record: record,
                 group,
                 liquidation_receiver: keeper,
                 instruction_sysvar: sysvar::instructions::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::StartLiquidation.data(),
-        };
+            },
+        );
         let mut transfer =
             solana_system_interface::instruction::transfer(&keeper, &attacker, 1_000_000_000);
         transfer.accounts[0].is_signer = false;
-        let end = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::EndLiquidation {
+        let end = ix_builders::liquidation::end_liquidation_with_program_id(
+            marginfi::ID,
+            &ix_builders::liquidation::EndLiquidation {
                 marginfi_account: liquidatee,
                 liquidation_record: record,
                 group,
@@ -321,10 +319,8 @@ mod tests {
                 fee_state: key(14),
                 global_fee_wallet: key(15),
                 system_program: solana_system_interface::program::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::EndLiquidation.data(),
-        };
+            },
+        );
         vec![
             ComputeBudgetInstruction::set_compute_unit_price(50_000),
             start,
