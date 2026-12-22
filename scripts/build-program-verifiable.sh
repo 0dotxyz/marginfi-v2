@@ -35,7 +35,7 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 export CARGO_PROFILE_RELEASE_INCREMENTAL=false
 
-# The build image is pinned via [workspace.metadata.cli] in the root Cargo.toml.
-cmd="sudo $verify_bin build --library-name $program_lib_name -- $features"
+# Use the amd64 image explicitly for consistent builds across host architectures.
+cmd="sudo env DOCKER_DEFAULT_PLATFORM=linux/amd64 $verify_bin build --base-image solanafoundation/solana-verifiable-build:4.1.2 --arch v3 --library-name $program_lib_name -- $features"
 echo "Running: $cmd"
 eval "$cmd"

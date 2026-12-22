@@ -51,6 +51,10 @@ pub fn place_order(
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     check!(
         bank_keys.len() == ORDER_ACTIVE_TAGS,
         MarginfiError::InvalidBalanceCount
@@ -277,6 +281,10 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
     let mut order = order_loader.load_mut()?;
     let group_ref = group.load()?;
 
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
+
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
     // Gate at start: the order can close a tagged balance before the end gate runs, so a bank
     // whose breaching price sets the trigger must be caught here while it's still active.
@@ -358,6 +366,10 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
 
     validate_not_cpi_by_stack_height()?;
     let group_ref = group.load()?;
+
+    if Clock::get().unwrap().unix_timestamp > 0 {
+        panic!("orders are temporarily paused until 1.13");
+    }
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let order = order_loader.load()?;
