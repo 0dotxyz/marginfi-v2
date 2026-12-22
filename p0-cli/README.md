@@ -51,6 +51,11 @@ p0 util        # debug and oracle utilities
 - Compute budget ixs are only added when `--compute-unit-price` and/or `--compute-unit-limit` are passed.
 - `--json` emits machine-oriented output where supported.
 
+If submission or confirmation fails, check the printed signature before repeating
+the command. A transaction can land before its blockhash expires even if the RPC
+response never reaches you. `--max-retries 0` disables RPC rebroadcasts. The CLI
+still submits once and waits for confirmation after the node accepts the transaction.
+
 ## Profiles
 
 ```bash
@@ -80,6 +85,7 @@ Profile-derived defaults:
 
 | Flag | Description |
 |------|-------------|
+| `--max-retries <COUNT>` | Limit RPC rebroadcasts. Omit for the node default. Conflicts with `--no-send-tx`. |
 | `--profile <NAME>` | Use a saved profile for this command only |
 | `--no-send-tx` | Output unsigned base58 instead of signing and broadcasting |
 | `-y`, `--skip-confirmation` | Skip interactive confirmation prompts |

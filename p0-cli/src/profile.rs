@@ -130,6 +130,7 @@ impl Profile {
         Ok(Config {
             cluster,
             fee_payer,
+            max_retries: global_options.and_then(|opts| opts.max_retries),
             multisig,
             program_id,
             commitment,

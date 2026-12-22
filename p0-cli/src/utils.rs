@@ -231,7 +231,7 @@ pub fn send_tx(config: &Config, ixs: Vec<Instruction>, signers: &[&Keypair]) -> 
         TxMode::SendTx => {
             let vtx = VersionedTransaction::try_new(versioned_message, signers)?;
             simulate_versioned_and_log(&rpc_client, &vtx)?;
-            let sig = rpc_client.send_and_confirm_transaction_with_spinner(&vtx)?;
+            let sig = crate::submission::submit(&rpc_client, &vtx, config.max_retries)?;
             println!("Transaction confirmed: https://solscan.io/tx/{}", sig);
             Ok(sig)
         }
