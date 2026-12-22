@@ -16,6 +16,7 @@ pub const DELEVERAGE_START: u32 = 32;
 pub const INIT_COMPUTED: u32 = 64;
 pub const MAINT_COMPUTED: u32 = 128;
 pub const EQUITY_COMPUTED: u32 = 256;
+pub const SPOT_INIT_UNHEALTHY: u32 = 512;
 const RECEIVERSHIP_START_MASK: u32 = LIQUIDATION_START | DELEVERAGE_START;
 
 /// The operation that produced the health cache at the start of receivership.
@@ -136,7 +137,13 @@ pub struct HealthCache {
     /// * INIT COMPUTED = 64 - `asset_value`, `liability_value` and `prices` were computed.
     /// * MAINT COMPUTED = 128 - `asset_value_maint` and `liability_value_maint` were computed.
     /// * EQUITY COMPUTED = 256 - `asset_value_equity` and `liability_value_equity` were computed.
-    /// * 512, 1024, etc - reserved for future use
+    /// * SPOT INIT UNHEALTHY = 512 - The account has debt and passes Initial health at the EMA, but
+    ///   its Initial health at spot prices is negative: Initial weights, without the
+    ///   `total_asset_value_init_limit` discount, applied to Pyth spot prices instead of the EMA.
+    ///   While this holds, borrows, and withdrawals and flashloans that leave debt, fail with
+    ///   `OracleMaxSpotEmaSpreadExceeded`. Never set while Initial health at the EMA fails. Only
+    ///   written by `pulse_health`.
+    /// * 1024, 2048, etc - reserved for future use
     pub flags: u32,
     /// Only written by `pulse_health`: the error code of its initial-health pass, if any. This is
     /// also where a risk engine rejection (6009, `RiskEngineInitRejected`) appears when ENGINE
@@ -242,6 +249,19 @@ impl HealthCache {
             self.flags |= EMODE_BOOSTED;
         } else {
             self.flags &= !EMODE_BOOSTED;
+        }
+    }
+
+    /// True if `SPOT_INIT_UNHEALTHY` is set. See the flag's docs.
+    pub fn is_spot_init_unhealthy(&self) -> bool {
+        self.flags & SPOT_INIT_UNHEALTHY != 0
+    }
+
+    pub fn set_spot_init_unhealthy(&mut self, unhealthy: bool) {
+        if unhealthy {
+            self.flags |= SPOT_INIT_UNHEALTHY;
+        } else {
+            self.flags &= !SPOT_INIT_UNHEALTHY;
         }
     }
 

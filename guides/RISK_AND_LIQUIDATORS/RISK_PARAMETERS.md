@@ -94,6 +94,55 @@ For health calculations, the protocol applies a price bias:
 
 This ensures health calculations are conservative even when oracle prices are uncertain.
 
+### Initial health at spot
+
+Pyth feeds publish a spot price and an EMA, a slower average of the spot price. Initial health
+uses the EMA and Maintenance health (and so liquidation) uses spot. While the two are far apart,
+an action Initial health allows at the EMA could leave the account at, or near, the liquidation
+line at spot.
+
+A borrow, a withdrawal, or the end of a flashloan that leaves the account with debt must therefore
+pass Initial health twice, in the same pass over the account: once at the EMA as always, and once
+at spot. The second total uses the same Initial weights, e-mode, and zero-value rules (Paused and
+ReduceOnly banks, collateral without borrow power, unusable oracles), and projects liability
+premiums at the spot price. If it is negative the action fails with
+`OracleMaxSpotEmaSpreadExceeded`.
+
+- Each total covers the whole account, so balances offset each other within each price set. For
+  example, SOL collateral against LST debt that both trade 4% below their EMA is valued 4% lower on
+  both sides at spot, not at spot for one and EMA for the other.
+- Asset weights are `init <= maint` and liability weights `init >= maint` for every bank and e-mode
+  entry, so an account that passes keeps at least the full gap between its Initial and Maintenance
+  weights before it can be liquidated at spot, exactly as it would if spot equaled the EMA.
+- The `total_asset_value_init_limit` discount applies only at the EMA. Maintenance health never
+  applies it, so leaving it out at spot keeps the guarantee above.
+- The spot price is read exactly as Maintenance health reads it: moved by its confidence band (2.12
+  times the confidence, capped at 5% of the price), and rejected when that band is past the bank's
+  `oracle_max_confidence`. A rejected spot price means the position could not be liquidated
+  against either, so it backs no new risk: such collateral counts zero (other collateral can still
+  cover the account), and such debt fails the action with `OracleMaxConfidenceExceeded`. This holds
+  even when the EMA's own confidence is narrow enough for Initial health at the EMA.
+- Feeds with a single price (Switchboard, Scope, fixed) are unaffected.
+
+For example, take 10 SOL with weights 0.8/0.9 and an EMA of $10, against $10 of USDC debt. With
+SOL spot at $8.50, Initial health is $80 at the EMA and $68 at spot, so the account can borrow
+up to $58 more. It then has $76.50 - $68 = $8.50 of Maintenance health at spot, the same 0.1
+weight gap on $85 of SOL it would have at any price.
+
+Repays and deposits never run the check, nor do withdrawals that leave no debt. Liquidation,
+receivership and deleverage are not subject to it, and neither is the liquidator's account in
+`lending_account_liquidate`. A liquidator funded by a flashloan is checked at the end of the
+flashloan like any other account with debt. `lending_account_pulse_health` never fails on it, but
+sets `SPOT_INIT_UNHEALTHY` (512) in the health cache while an account with debt passes Initial
+health at the EMA but not at spot: the state in which only this check blocks it.
+
+The same totals clear a liquidation tag: positive Initial health at spot, with no collateral left
+unpriced, means Maintenance health at spot is positive too. Only otherwise does a tagged account run
+a separate Maintenance pass.
+
+Order execution caps the keeper's take at spot as well as at the EMA, see
+[Orders](../USER/ORDERS.md#spot-and-ema-prices).
+
 ## Risk Tiers
 
 | Tier | Value | Effect |
