@@ -22,7 +22,7 @@ GitHub release builds are published for tagged versions:
 gh release download p0-v0.1.9 --pattern 'p0-*'
 ```
 
-The CLI decodes marginfi instructions with the IDL in `assets/marginfi_idl.json`. After a program change, copy `target/idl/marginfi.json` from `anchor build` over it. CI fails when the two differ.
+The CLI decodes marginfi instructions with the IDL in `assets/marginfi_idl.json`. Before each program pre-release, copy `target/idl/marginfi.json` from `anchor build` over it.
 
 ## Help
 

@@ -13,7 +13,7 @@ use {
     std::{collections::HashMap, str::FromStr},
 };
 
-/// marginfi's IDL. CI fails when it differs from the IDL `anchor build` generates.
+/// marginfi's IDL, copied from `target/idl/marginfi.json` before each program pre-release.
 const MARGINFI_IDL: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/marginfi_idl.json"
