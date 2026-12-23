@@ -3,6 +3,7 @@ import {
   AccountMeta,
   PublicKey,
   TransactionInstruction,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
 } from "@solana/web3.js";
 import { Marginfi } from "../../target/types/marginfi";
 import {
@@ -1655,3 +1656,18 @@ export const configureDeleverageWithdrawalLimit = async (
 
   return ix;
 };
+
+/** Configure one group keeper slot. The fast group admin must sign. */
+export const configureGroupKeeper = (
+  program: Program<Marginfi>,
+  group: PublicKey,
+  admin: PublicKey,
+  keeper: PublicKey,
+  allowed: boolean,
+  index: number,
+  replace: boolean | null = null,
+) =>
+  program.methods
+    .lendingPoolConfigureGroupKeeper(keeper, allowed, index, replace)
+    .accounts({ group, admin, instructionSysvar: SYSVAR_INSTRUCTIONS_PUBKEY })
+    .instruction();

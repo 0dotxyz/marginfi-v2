@@ -19,6 +19,37 @@ pub mod mocks {
     use super::*;
     use std::io::Write as IoWrite;
 
+    /// Forward an instruction to marginfi to exercise its CPI restrictions in tests.
+    pub fn invoke_marginfi<'info>(
+        ctx: Context<'info, InvokeMarginfi<'info>>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        use anchor_lang::solana_program::{
+            instruction::{AccountMeta, Instruction},
+            program::invoke,
+        };
+        let accounts = ctx
+            .remaining_accounts
+            .iter()
+            .map(|account| {
+                if account.is_writable {
+                    AccountMeta::new(*account.key, account.is_signer)
+                } else {
+                    AccountMeta::new_readonly(*account.key, account.is_signer)
+                }
+            })
+            .collect();
+        let ix = Instruction {
+            program_id: ctx.accounts.marginfi_program.key(),
+            accounts,
+            data,
+        };
+        let mut infos = ctx.remaining_accounts.to_vec();
+        infos.push(ctx.accounts.marginfi_program.to_account_info());
+        invoke(&ix, &infos)?;
+        Ok(())
+    }
+
     /// Do nothing
     pub fn do_nothing(ctx: Context<DoNothing>) -> Result<()> {
         instructions::do_nothing::do_nothing(ctx)
@@ -79,4 +110,10 @@ pub mod mocks {
     ) -> Result<()> {
         instructions::handle_bankruptcy::HandleBankruptcyViaCpi::handle_bankruptcy_via_cpi(ctx)
     }
+}
+
+#[derive(Accounts)]
+pub struct InvokeMarginfi<'info> {
+    /// CHECK: Target program for the test's forwarded instruction.
+    pub marginfi_program: UncheckedAccount<'info>,
 }

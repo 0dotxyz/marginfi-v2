@@ -1140,6 +1140,10 @@ async fn premium_order_execution_reweights_surviving_liability() -> anyhow::Resu
         };
         ctx.set_account(&keeper.pubkey(), &account.into());
     }
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_pyusd = test_f
         .pyusd_mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)

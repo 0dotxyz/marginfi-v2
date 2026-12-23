@@ -315,6 +315,17 @@ pub mod marginfi {
         marginfi_group::monitor_archive_upsert_batch(ctx, updates)
     }
 
+    /// (fast group admin only) Add, replace, or remove an authorized order keeper.
+    pub fn lending_pool_configure_group_keeper(
+        ctx: Context<LendingPoolConfigureGroupKeeper>,
+        keeper: Pubkey,
+        allowed: bool,
+        index: u8,
+        replace: Option<bool>,
+    ) -> MarginfiResult {
+        marginfi_group::lending_pool_configure_group_keeper(ctx, keeper, allowed, index, replace)
+    }
+
     /// (fast group admin only) Set one pair of the group's variable-borrow premium matrix:
     /// `rate > 0` inserts or updates the pair, `rate == 0` removes it.
     pub fn lending_pool_configure_group_premium(
@@ -516,7 +527,7 @@ pub mod marginfi {
         marginfi_account::close_rebalance_order(ctx)
     }
 
-    /// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
+    /// (registered keeper) Begin an auto-rebalance. `moves` declares each value relocation as
     /// `(src_index, dst_index, amount)` over participating banks; validates
     /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
     /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden. The indices skip a
@@ -529,7 +540,7 @@ pub mod marginfi {
         marginfi_account::start_rebalance(ctx, moves, execution_seq)
     }
 
-    /// (permissionless keeper) End an auto-rebalance. Re-checks dst >= src post-move, value
+    /// (registered keeper) End an auto-rebalance. Re-checks dst >= src post-move, value
     /// conservation, untouched balances, and health; the order persists. The keeper tip is escrowed
     /// into the record and paid later via `settle_rebalance_tip`.
     pub fn marginfi_account_end_rebalance<'info>(
@@ -565,7 +576,7 @@ pub mod marginfi {
         marginfi_account::set_keeper_close_flags(ctx, bank_keys_opt)
     }
 
-    /// (permissionless keeper) Begin Order execution
+    /// (registered keeper) Begin Order execution
     /// * Enables the Keeper to withdraw/repay associated positions until the end of the tx
     /// * Only one `StartExecuteOrder` is allowed per tx
     /// * Must appear before `EndExecuteOrder` in the tx, and before any instructions except certain
@@ -580,7 +591,7 @@ pub mod marginfi {
         marginfi_account::start_execute_order(ctx)
     }
 
-    /// (permissionless keeper) End Order execution
+    /// (registered keeper) End Order execution
     /// * Closes the Order (keeper keeps the rent)
     /// * Closes the borrow position involved in the Order; the lending balance slot remains open.
     ///   If its assets are emptied, its tag is cleared and other Orders sharing it are orphaned.

@@ -190,6 +190,7 @@ pub fn place_rebalance_order(
     amount: Option<u64>,
     keeper_tip: Option<u64>,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     // User-owned policy with sensible defaults: 5% min improvement, 24h cooldown, no budget cap,
     // no keeper tip.
     let min_improvement =
@@ -197,10 +198,6 @@ pub fn place_rebalance_order(
     let cooldown_seconds = cooldown_seconds.unwrap_or(REBALANCE_DEFAULT_COOLDOWN_SECONDS);
     let amount = amount.unwrap_or(0);
     let keeper_tip = keeper_tip.unwrap_or(0);
-
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
 
     let mut account = ctx.accounts.marginfi_account.load_mut()?;
     validate_allowlist_positions(&account, &allowed_banks)?;
@@ -277,6 +274,7 @@ pub struct PlaceRebalanceOrder<'info> {
 /// account was closed or disabled, or it holds no position in any allowed venue. Rent goes to
 /// `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let order = ctx.accounts.rebalance_order.load()?;
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
     let signer = ctx.accounts.authority.as_ref().map(|a| a.key());
@@ -369,6 +367,7 @@ pub fn update_rebalance_order(
     amount: Option<u64>,
     keeper_tip: Option<u64>,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let account = ctx.accounts.marginfi_account.load()?;
     check!(
         !account.get_flag(ACCOUNT_IN_REBALANCE),
@@ -480,6 +479,7 @@ pub fn top_up_rebalance_fee_pool(
     ctx: Context<TopUpRebalanceFeePool>,
     amount: u64,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     // Top the pool up to its rent-exempt reserve, then add `amount`. Seeding the shortfall (not just
     // when the balance is 0) means a dust transfer pre-sent to the PDA can't skip the reserve and
     // leave the pool rent-paying, which would zero out `spendable` and make it reap-eligible.
@@ -537,6 +537,7 @@ pub fn withdraw_rebalance_fee_pool(
     ctx: Context<WithdrawRebalanceFeePool>,
     amount: u64,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let balance = ctx.accounts.fee_pool.lamports();
     let amount = amount.min(balance);
     let amount = if balance.saturating_sub(amount) < Rent::get()?.minimum_balance(0) {
@@ -740,6 +741,7 @@ pub fn start_rebalance<'info>(
     moves: Vec<RebalanceMove>,
     execution_seq: u64,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
         check_eq!(
@@ -752,10 +754,6 @@ pub fn start_rebalance<'info>(
     let clock = Clock::get()?;
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
-
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
 
     check!(
         !moves.is_empty() && moves.len() <= MAX_REBALANCE_MOVES,
@@ -1059,7 +1057,8 @@ pub struct StartRebalance<'info> {
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     #[account(has_one = marginfi_account @ MarginfiError::Unauthorized)]
     pub rebalance_order: AccountLoader<'info, RebalanceOrder>,
-    /// CHECK: the keeper; gains temporary withdraw/deposit authority for the sandwich.
+    /// CHECK: The registered executor signs the matching end instruction.
+    #[account(constraint = group.load()?.is_keeper(executor.key) @ MarginfiError::KeeperNotWhitelisted)]
     pub executor: UncheckedAccount<'info>,
     #[account(
         init,
@@ -1092,9 +1091,6 @@ impl<'info> Hashable for StartRebalance<'info> {
 pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> MarginfiResult {
     validate_not_cpi_by_stack_height()?;
     let clock = Clock::get()?;
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;
 
@@ -1411,6 +1407,7 @@ impl<'info> Hashable for EndRebalance<'info> {
 pub fn settle_rebalance_tip<'info>(
     ctx: Context<'info, SettleRebalanceTip<'info>>,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let clock = Clock::get()?;
     let group_key = ctx.accounts.group.key();
     let remaining = ctx.remaining_accounts;

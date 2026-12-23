@@ -123,6 +123,15 @@ pub struct LendingPoolBankCollectFeesEvent {
 }
 
 #[event]
+pub struct LendingPoolGroupKeeperConfigureEvent {
+    pub header: GroupEventHeader,
+    pub keeper: Pubkey,
+    pub allowed: bool,
+    pub index: u8,
+    pub old_keeper: Pubkey,
+}
+
+#[event]
 pub struct LendingPoolGroupPremiumConfigureEvent {
     pub header: GroupEventHeader,
     pub collateral_tag: u16,

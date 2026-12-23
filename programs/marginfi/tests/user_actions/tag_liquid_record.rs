@@ -753,6 +753,10 @@ async fn setup_tagged_order_account(
         };
         ctx.set_account(&keeper.pubkey(), &account.into());
     }
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc = test_f
         .usdc_mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 100)
