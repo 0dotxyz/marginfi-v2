@@ -251,6 +251,17 @@ export const blankBankConfigOptRaw = () => {
   return bankConfigOpt;
 };
 
+/** Bank config that only enables the circuit breaker. */
+export const circuitBreakerConfigOptRaw = () => {
+  const config = blankBankConfigOptRaw();
+  config.circuitBreakerEnabled = true;
+  config.cbDeviationBpsTiers = [500, 1000, 2500];
+  config.cbTierDurationsSeconds = [600, 3600, 14400];
+  config.cbEscalationWindowMult = 2;
+  config.cbEmaAlphaBps = 1000;
+  return config;
+};
+
 /**
  * The default interest config has
  * * optimalUtilizationRate (point at .5, .6) = .5

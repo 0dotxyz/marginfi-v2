@@ -22,7 +22,9 @@ use marginfi_type_crate::{
         ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
         ASSET_TAG_SOLEND, ASSET_TAG_STAKED, BANKRUPT_THRESHOLD, BANK_SAME_ASSET_EMODE_ELIGIBLE,
         CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, JUPLEND_EMERGENCY, KAMINO_MARKET_EMERGENCY,
-        MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
+        MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, POSITION_BASE_COST,
+        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET, POSITION_SOMEWHAT_COSTLY,
+        POSITION_VERY_COSTLY, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
@@ -31,7 +33,8 @@ use marginfi_type_crate::{
         OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
         ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
         ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, BALANCE_CIRCUIT_BREAKER, BALANCE_COST_FLAGS,
+        BALANCE_COST_INITIALIZED, BALANCE_SOMEWHAT_COSTLY, BALANCE_VERY_COSTLY,
     },
 };
 use std::{
@@ -2449,6 +2452,90 @@ pub struct BankAccountWrapper<'a> {
     pub bank: &'a mut Bank,
 }
 
+/// Snapshot a bank's position costs. Integration and staked classifications take precedence
+/// over the oracle classification.
+pub fn position_cost_flags(bank: &Bank) -> u8 {
+    let mut flags = BALANCE_COST_INITIALIZED;
+    if is_integration_asset_tag(bank.config.asset_tag) || bank.config.asset_tag == ASSET_TAG_STAKED
+    {
+        flags |= BALANCE_VERY_COSTLY;
+    } else {
+        // Exhaustive on purpose: a new oracle setup must pick its cost tier here.
+        flags |= match bank.config.oracle_setup {
+            OracleSetup::None
+            | OracleSetup::PythLegacy
+            | OracleSetup::SwitchboardV2
+            | OracleSetup::PythPushOracle
+            | OracleSetup::SwitchboardPull
+            | OracleSetup::Fixed
+            | OracleSetup::Scope => 0,
+            OracleSetup::PythMSOL
+            | OracleSetup::PythLST
+            | OracleSetup::PTPyth
+            | OracleSetup::PTFixed => BALANCE_SOMEWHAT_COSTLY,
+            // Integration and staked oracles, normally classified by the asset tag above
+            OracleSetup::StakedWithPythPush
+            | OracleSetup::KaminoPythPush
+            | OracleSetup::KaminoSwitchboardPull
+            | OracleSetup::DriftPythPull
+            | OracleSetup::DriftSwitchboardPull
+            | OracleSetup::SolendPythPull
+            | OracleSetup::SolendSwitchboardPull
+            | OracleSetup::FixedKamino
+            | OracleSetup::FixedDrift
+            | OracleSetup::JuplendPythPull
+            | OracleSetup::JuplendSwitchboardPull
+            | OracleSetup::FixedJuplend
+            | OracleSetup::KaminoMSOL
+            | OracleSetup::JuplendMSOL
+            | OracleSetup::KaminoLST
+            | OracleSetup::JuplendLST
+            | OracleSetup::ScopeKamino
+            | OracleSetup::ScopeJuplend => BALANCE_VERY_COSTLY,
+        };
+    }
+    if bank.get_flag(CIRCUIT_BREAKER_ENABLED) {
+        flags |= BALANCE_CIRCUIT_BREAKER;
+    }
+    flags
+}
+
+/// Uninitialized legacy balances count at the base cost until backfilled.
+pub fn position_cost(flags: u8) -> u32 {
+    let cost = if flags & BALANCE_VERY_COSTLY != 0 {
+        POSITION_VERY_COSTLY
+    } else if flags & BALANCE_SOMEWHAT_COSTLY != 0 {
+        POSITION_SOMEWHAT_COSTLY
+    } else {
+        POSITION_BASE_COST
+    };
+    let breaker = if flags & BALANCE_CIRCUIT_BREAKER != 0 {
+        POSITION_CIRCUIT_BREAKER_SURCHARGE
+    } else {
+        0
+    };
+    cost + breaker
+}
+
+pub fn check_position_cost_budget(lending_account: &LendingAccount, bank: &Bank) -> MarginfiResult {
+    let current_cost: u32 = lending_account
+        .balances
+        .iter()
+        .filter(|balance| balance.is_active())
+        .map(|balance| position_cost(balance.flags))
+        .sum();
+    check!(
+        current_cost + position_cost(position_cost_flags(bank)) <= POSITION_COST_BUDGET,
+        MarginfiError::PositionCostBudgetExceeded
+    );
+    Ok(())
+}
+
+/// Refresh only cost flags, preserving unrelated flags such as receivership eligibility.
+pub fn refresh_balance_cost_flags(balance: &mut Balance, bank: &Bank) {
+    balance.flags = (balance.flags & !BALANCE_COST_FLAGS) | position_cost_flags(bank);
+}
+
 impl<'a> BankAccountWrapper<'a> {
     // Find existing user lending account balance by bank address.
     pub fn find(
@@ -2487,6 +2574,7 @@ impl<'a> BankAccountWrapper<'a> {
                 Ok(Self { balance, bank })
             }
             None => {
+                check_position_cost_budget(lending_account, bank)?;
                 // Enforce the costly-position limit before creating a new one. Integration and
                 // staked balances both cost 3-5 remaining accounts each against a 64-account
                 // transaction, and they never mix on one account, so one shared cap covers both.
@@ -2521,7 +2609,7 @@ impl<'a> BankAccountWrapper<'a> {
                     liability_shares: I80F48::ZERO.into(),
                     premium_outstanding: I80F48::ZERO.into(),
                     last_update: Clock::get()?.unix_timestamp as u64,
-                    flags: 0,
+                    flags: position_cost_flags(bank),
                     _padding: [0; 7],
                 };
 
@@ -3231,6 +3319,111 @@ mod test {
 
         assert!(commit_health_cache(&mut account, HealthCache::zeroed(), 123).is_err());
         assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn position_cost_classifies_bank_and_refreshes_only_cost_flags() {
+        let mut bank = Bank::zeroed();
+        assert_eq!(position_cost(position_cost_flags(&bank)), 60_000);
+        for setup in [
+            OracleSetup::PythLST,
+            OracleSetup::PTPyth,
+            OracleSetup::PTFixed,
+            OracleSetup::PythMSOL,
+        ] {
+            bank.config.oracle_setup = setup;
+            assert_eq!(position_cost(position_cost_flags(&bank)), 120_000);
+        }
+        for tag in [
+            ASSET_TAG_KAMINO,
+            ASSET_TAG_DRIFT,
+            ASSET_TAG_SOLEND,
+            ASSET_TAG_JUPLEND,
+            ASSET_TAG_STAKED,
+        ] {
+            bank.config.asset_tag = tag;
+            // The integration tier takes precedence over the oracle tier.
+            assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
+        }
+        assert_eq!(
+            position_cost(BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY),
+            180_000
+        );
+        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
+        let mut balance = Balance::empty_deactivated();
+        balance.set_receivership_collateral(true);
+        refresh_balance_cost_flags(&mut balance, &bank);
+        assert_eq!(position_cost(balance.flags), 200_000);
+        assert!(balance.is_receivership_collateral());
+        assert_ne!(balance.flags & BALANCE_COST_INITIALIZED, 0);
+
+        bank.config.asset_tag = ASSET_TAG_DEFAULT;
+        bank.config.oracle_setup = OracleSetup::Fixed;
+        bank.update_flag(false, CIRCUIT_BREAKER_ENABLED);
+        refresh_balance_cost_flags(&mut balance, &bank);
+        assert_eq!(position_cost(balance.flags), 60_000);
+        assert!(balance.is_receivership_collateral());
+        assert_eq!(
+            balance.flags
+                & (BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY | BALANCE_CIRCUIT_BREAKER),
+            0
+        );
+    }
+
+    #[test]
+    fn position_budget_enforces_boundaries_and_grandfathers_existing_balances() {
+        let mut account = LendingAccount::zeroed();
+        let mut bank = Bank::zeroed();
+        for balance in account.balances.iter_mut().take(15) {
+            balance.active = 1; // Legacy uninitialized balances count 60k each.
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok());
+
+        bank.config.oracle_setup = OracleSetup::PTPyth;
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        for balance in account.balances.iter_mut().take(10) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 1.32M
+        account.balances[10].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[10], &bank);
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.44M
+
+        let existing_key = Pubkey::new_unique();
+        account.balances[0].bank_pk = existing_key;
+        assert!(BankAccountWrapper::find_or_create(&existing_key, &mut bank, &mut account).is_ok());
+        assert!(
+            BankAccountWrapper::find_or_create(&Pubkey::new_unique(), &mut bank, &mut account)
+                .is_err()
+        );
+
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        bank.config.asset_tag = ASSET_TAG_KAMINO;
+        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
+        for balance in account.balances.iter_mut().take(6) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // exactly 1.4M
+        account.balances[6].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[6], &bank);
+        bank.config.asset_tag = ASSET_TAG_DEFAULT;
+        bank.config.oracle_setup = OracleSetup::Fixed;
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.48M
+
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        for balance in account.balances.iter_mut().take(15) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 16 x 80k
     }
 
     #[test]

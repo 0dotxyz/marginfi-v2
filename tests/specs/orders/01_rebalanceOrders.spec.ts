@@ -23,6 +23,7 @@ import {
 } from "@solana/spl-token";
 import { assert } from "chai";
 import { Marginfi } from "../../../target/types/marginfi";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 import {
   bankrunContext,
   bankrunProgram,
@@ -2581,6 +2582,10 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
         ),
       ),
     );
+    const legacyBalances = new GrandfatheredBalances(bankrunContext, ownerAcc);
+    for (const d of drifts) await legacyBalances.park(d.bank);
+    await legacyBalances.park(driftBank);
+    await legacyBalances.park(kaminoBank);
     for (const bank of natives) {
       await sendOwner(
         new Transaction().add(
@@ -2593,6 +2598,7 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
         ),
       );
     }
+    await legacyBalances.restore();
 
     const acc = await program.account.marginfiAccount.fetch(ownerAcc);
     const active = acc.lendingAccount.balances.filter((b: any) => b.active);
