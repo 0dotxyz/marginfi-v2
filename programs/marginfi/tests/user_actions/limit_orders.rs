@@ -71,6 +71,10 @@ async fn setup_limit_order_fixture(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     let keeper_liab_account = liability_bank_f
         .mint

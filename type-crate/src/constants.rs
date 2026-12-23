@@ -305,6 +305,8 @@ pub mod ix_discriminators {
         pub const START_REBALANCE: [u8; 8] = [251, 122, 91, 161, 219, 98, 5, 236];
         pub const END_REBALANCE: [u8; 8] = [47, 225, 163, 216, 213, 214, 225, 155];
         pub const LENDING_ACCOUNT_DEPOSIT: [u8; 8] = [171, 94, 235, 103, 82, 64, 212, 140];
+        pub const MARGINFI_ACCOUNT_BACKFILL_POSITION_COSTS: [u8; 8] =
+            [185, 232, 186, 10, 59, 12, 59, 11];
         pub const ADMIN_CLOSE_ACCOUNT: [u8; 8] = [131, 60, 75, 215, 109, 34, 157, 26];
         pub const ADMIN_CLOSE_BANKRUPT_ACCOUNT: [u8; 8] = [232, 166, 73, 122, 237, 85, 170, 9];
         pub const CLOSE_BANK: [u8; 8] = [5, 98, 148, 223, 249, 112, 102, 111];
@@ -354,6 +356,8 @@ pub mod ix_discriminators {
             [134, 228, 127, 3, 117, 132, 85, 146];
         pub const LENDING_POOL_CONFIGURE_BANK_PREMIUM: [u8; 8] =
             [216, 82, 134, 217, 11, 240, 78, 42];
+        pub const LENDING_POOL_CONFIGURE_GROUP_KEEPER: [u8; 8] =
+            [69, 120, 23, 1, 104, 165, 123, 183];
         pub const LENDING_POOL_CONFIGURE_GROUP_PREMIUM: [u8; 8] =
             [184, 196, 245, 41, 203, 77, 75, 170];
         pub const LENDING_POOL_EMISSIONS_DEPOSIT: [u8; 8] = [121, 118, 123, 58, 59, 192, 74, 138];

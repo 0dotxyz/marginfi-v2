@@ -142,6 +142,10 @@ async fn limit_orders_overlap_ab_nearly_closes_a_ad_fails() -> anyhow::Result<()
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc_account = usdc_bank
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)
@@ -289,6 +293,10 @@ async fn limit_orders_overlap_ab_nearly_closes_a_no_withdraw_all_ok() -> anyhow:
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc_account = usdc_bank
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)
@@ -389,6 +397,10 @@ async fn limit_orders_overlap_ab_close_a_reopen_a_ad_fails() -> anyhow::Result<(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc_account = usdc_bank
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)
@@ -511,6 +523,10 @@ async fn limit_orders_overlap_ab_reduces_a_ad_fails_end() -> anyhow::Result<()> 
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc_account = usdc_bank
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 500.0)
@@ -673,6 +689,10 @@ async fn limit_orders_open_max_count() -> anyhow::Result<()> {
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     let mut keeper_asset_accounts: std::collections::HashMap<Pubkey, Pubkey> =
         std::collections::HashMap::new();

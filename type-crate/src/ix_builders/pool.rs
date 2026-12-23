@@ -1375,6 +1375,82 @@ pub fn lending_pool_configure_bank_premium_with_program_id(
     }
 }
 
+/// Fixed accounts for [`lending_pool_configure_group_keeper`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LendingPoolConfigureGroupKeeper {
+    pub group: Pubkey,
+    pub admin: Pubkey,
+    pub instruction_sysvar: Pubkey,
+}
+impl LendingPoolConfigureGroupKeeper {
+    pub const DISCRIMINATOR: [u8; 8] =
+        ix_discriminators::native::LENDING_POOL_CONFIGURE_GROUP_KEEPER;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![
+            AccountMeta::new(self.group, false),
+            AccountMeta::new_readonly(self.admin, true),
+            AccountMeta::new_readonly(self.instruction_sysvar, false),
+        ]
+    }
+}
+impl ToAccountMetas for LendingPoolConfigureGroupKeeper {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (fast group admin only) Add, replace, or remove an authorized order keeper.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn lending_pool_configure_group_keeper(
+    accounts: &LendingPoolConfigureGroupKeeper,
+    keeper: Pubkey,
+    allowed: bool,
+    index: u8,
+    replace: Option<bool>,
+) -> Instruction {
+    lending_pool_configure_group_keeper_with_program_id(
+        crate::ID,
+        accounts,
+        keeper,
+        allowed,
+        index,
+        replace,
+    )
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn lending_pool_configure_group_keeper_with_program_id(
+    program_id: Pubkey,
+    accounts: &LendingPoolConfigureGroupKeeper,
+    keeper: Pubkey,
+    allowed: bool,
+    index: u8,
+    replace: Option<bool>,
+) -> Instruction {
+    let mut data = LendingPoolConfigureGroupKeeper::DISCRIMINATOR.to_vec();
+    keeper
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    allowed
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    index
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    replace
+        .serialize(&mut data)
+        .expect("serializing into Vec cannot fail");
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`lending_pool_configure_group_premium`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LendingPoolConfigureGroupPremium {

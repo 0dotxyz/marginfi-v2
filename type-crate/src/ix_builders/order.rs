@@ -95,7 +95,7 @@ impl ToAccountMetas for MarginfiAccountEndExecuteOrder {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (permissionless keeper) End Order execution
+/// (registered keeper) End Order execution
 /// * Closes the Order (keeper keeps the rent)
 /// * Closes the borrow position involved in the Order; the lending balance slot remains open.
 /// If its assets are emptied, its tag is cleared and other Orders sharing it are orphaned.
@@ -351,7 +351,7 @@ impl ToAccountMetas for MarginfiAccountStartExecuteOrder {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (permissionless keeper) Begin Order execution
+/// (registered keeper) Begin Order execution
 /// * Enables the Keeper to withdraw/repay associated positions until the end of the tx
 /// * Only one `StartExecuteOrder` is allowed per tx
 /// * Must appear before `EndExecuteOrder` in the tx, and before any instructions except certain

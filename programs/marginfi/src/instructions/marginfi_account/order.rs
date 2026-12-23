@@ -42,6 +42,7 @@ pub fn place_order(
     bank_keys: Vec<Pubkey>,
     trigger: OrderTrigger,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let PlaceOrder {
         marginfi_account: marginfi_account_loader,
         order: order_loader,
@@ -50,10 +51,6 @@ pub fn place_order(
     } = &ctx.accounts;
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
-
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
 
     check!(
         bank_keys.len() == ORDER_ACTIVE_TAGS,
@@ -149,6 +146,7 @@ pub fn place_order(
 }
 
 pub fn close_order(ctx: Context<CloseOrder>) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let CloseOrder {
         marginfi_account: marginfi_account_loader,
         authority,
@@ -174,6 +172,7 @@ pub fn close_order(ctx: Context<CloseOrder>) -> MarginfiResult {
 }
 
 pub fn keeper_close_order(ctx: Context<KeeperCloseOrder>) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let KeeperCloseOrder {
         order: order_loader,
         marginfi_account,
@@ -228,6 +227,7 @@ pub fn set_keeper_close_flags(
     ctx: Context<SetKeeperCloseFlags>,
     bank_keys_opt: Option<Vec<Pubkey>>,
 ) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let SetKeeperCloseFlags {
         marginfi_account, ..
     } = &ctx.accounts;
@@ -266,6 +266,7 @@ pub fn set_keeper_close_flags(
 }
 
 pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>) -> MarginfiResult {
+    validate_not_cpi_by_stack_height()?;
     let StartExecuteOrder {
         marginfi_account: marginfi_account_loader,
         fee_payer: _fee_payer,
@@ -280,10 +281,6 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let mut order = order_loader.load_mut()?;
     let group_ref = group.load()?;
-
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
 
     marginfi_account.set_flag(ACCOUNT_IN_ORDER_EXECUTION, false);
     // Gate at start: the order can close a tagged balance before the end gate runs, so a bank
@@ -366,10 +363,6 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
 
     validate_not_cpi_by_stack_height()?;
     let group_ref = group.load()?;
-
-    if Clock::get().unwrap().unix_timestamp > 0 {
-        panic!("orders are temporarily paused until 1.13");
-    }
 
     let mut marginfi_account = marginfi_account_loader.load_mut()?;
     let order = order_loader.load()?;
@@ -759,7 +752,8 @@ pub struct StartExecuteOrder<'info> {
     /// This account will have the authority to withdraw/repay as if they are the user authority
     /// until the end of the tx.
     ///
-    /// CHECK: no checks whatsoever, executor decides this without restriction
+    /// CHECK: The registered executor is required to sign the matching end instruction.
+    #[account(constraint = group.load()?.is_keeper(executor.key) @ MarginfiError::KeeperNotWhitelisted)]
     pub executor: UncheckedAccount<'info>,
 
     #[account(

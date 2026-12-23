@@ -344,8 +344,12 @@ mod tests {
             MarginfiGroup::V1_LEN
         );
         assert_eq!(
-            offset_of!(MarginfiGroup, _padding_2),
+            offset_of!(MarginfiGroup, keepers),
             MarginfiGroup::V1_LEN + 32
+        );
+        assert_eq!(
+            offset_of!(MarginfiGroup, _padding_2),
+            MarginfiGroup::V1_LEN + 544
         );
 
         // PremiumSettings internals: 8 + 2 + 2 + 4 + 16 = 32, 8-aligned, no implicit padding
