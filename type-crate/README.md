@@ -71,7 +71,15 @@ bank is followed by its oracle and integration accounts; `pdas::bank_observation
 keys for the bank's configured oracle setup. Additional accounts may precede or follow those groups,
 for example the Token-2022 mint, transfer-hook accounts, or multiple health partitions. The
 instruction's implementation is the authority for the full layout. In particular, rebalance has
-its own positional layout and is not a generic health-account list.
+its own positional layout and is not a generic health-account list. Start takes every allowlisted
+bank block, but move indices refer to the ordered blocks after emergency venues are excluded. End
+and tip settlement use the participating bank blocks recorded at start; end also needs the full
+post-move health observation set, including any active balance in a skipped venue.
+JupLend emergency filtering uses the bank's cached flag, which must be refreshed with
+`propagate_juplend_emergency` after the venue's emergency state changes. Skipping a venue does not
+remove its active balances from the end-of-rebalance health check; unavailable or stale valuation
+accounts for those balances can still prevent a rebalance. The keeper tip pays for the share moved
+of what the account holds in all of the order's banks, skipped venues included.
 
 A CPI passes `AccountInfo`s in the same order, including every dynamically required account.
 `examples/native_cpi.rs` and `programs/native-cpi-example` in the repository are Anchor-free examples.

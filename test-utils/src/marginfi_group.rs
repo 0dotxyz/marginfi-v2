@@ -10,6 +10,7 @@ use anchor_spl::associated_token::spl_associated_token_account::instruction::cre
 use anyhow::Result;
 use bytemuck::bytes_of;
 use fixed::types::I80F48;
+use juplend_mocks::state::Lending;
 use marginfi::constants::{
     INIT_BANK_ORIGINATION_FEE_DEFAULT, LIQUIDATION_BONUS_FEE_MINIMUM, LIQUIDATION_FLAT_FEE_DEFAULT,
     ORDER_EXECUTION_MAX_FEE, ORDER_INIT_FLAT_FEE_DEFAULT,
@@ -19,6 +20,7 @@ use marginfi_type_crate::constants::{
     SAME_ASSET_EMODE_REGISTRY_SEED, STAKED_SETTINGS_SEED,
 };
 use marginfi_type_crate::ix_builders;
+use marginfi_type_crate::pdas::derive_juplend_liquidity;
 use marginfi_type_crate::types::WrappedI80F48;
 use marginfi_type_crate::types::{
     Bank, BankConfig, BankConfigCompact, BankConfigFast, BankConfigGov, BankConfigOpt,
@@ -1021,6 +1023,33 @@ impl MarginfiGroupFixture {
             ctx.banks_client.get_latest_blockhash().await.unwrap(),
         );
 
+        ctx.banks_client.process_transaction(tx).await
+    }
+
+    /// Permissionlessly refresh a JupLend bank's emergency flag from JupLend's current state.
+    pub async fn try_propagate_juplend_emergency(
+        &self,
+        bank: &BankFixture,
+    ) -> Result<(), BanksClientError> {
+        let lending_key = bank.load().await.integration_acc_1;
+        let lending: Lending = load_and_deserialize(self.ctx.clone(), &lending_key).await;
+        let ix = ix_builders::juplend::propagate_juplend_emergency(
+            &ix_builders::juplend::PropagateJuplendEmergency {
+                lending: lending_key,
+                liquidity: derive_juplend_liquidity().0,
+                token_reserve: lending.token_reserves_liquidity,
+                supply_position: lending.supply_position_on_liquidity,
+                bank: bank.key,
+            },
+        );
+
+        let ctx = self.ctx.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await.unwrap(),
+        );
         ctx.banks_client.process_transaction(tx).await
     }
 

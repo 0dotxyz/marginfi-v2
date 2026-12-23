@@ -38,7 +38,10 @@ NEW_SETUP_NOTE = (
     "Remaining accounts: the oracle and integration accounts of the new setup, in the order a "
     "health check takes them."
 )
-REBALANCE_BLOCKS = "the same bank blocks as `marginfi_account_start_rebalance`, in the same order"
+REBALANCE_BLOCKS = (
+    "the participating bank blocks recorded by `marginfi_account_start_rebalance`, in the same "
+    "order (excluding banks whose venues were in emergency at start)"
+)
 REMAINING_NOTES = {
     "admin_close_bankrupt_account": (
         "Remaining accounts: one writable bank per active balance, in balance order; then for "
@@ -117,8 +120,9 @@ REMAINING_NOTES = {
         "Remaining accounts: the oracle, the LST mint, the SOL pool, then the on-ramp."
     ),
     "marginfi_account_start_rebalance": (
-        "Remaining accounts: one block per bank in the order's allowlist; `moves` refer to "
-        "blocks by index. Each block is the bank, then JupLend's `TokenReserve` for JupLend "
+        "Remaining accounts: one block per bank in the order's allowlist. `moves` index the "
+        "ordered blocks after excluding banks whose venues are in emergency. Each block is "
+        "the bank, then JupLend's `TokenReserve` for JupLend "
         "banks, then the venue's reward accounts, then the bank's oracle and integration accounts."
     ),
     "marginfi_account_end_rebalance": (

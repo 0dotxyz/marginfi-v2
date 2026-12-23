@@ -244,7 +244,7 @@ fn ensure_juplend_lending_fresh(lending: &JuplendLending, clock: &Clock) -> Marg
     Ok(())
 }
 
-fn kamino_price_multiplier(reserve: &MinimalReserve) -> MarginfiResult<I80F48> {
+pub(crate) fn kamino_price_multiplier(reserve: &MinimalReserve) -> MarginfiResult<I80F48> {
     let (total_liq, total_col) = reserve.scaled_supplies()?;
     if total_col > I80F48::ZERO {
         Ok(total_liq / total_col)
@@ -261,7 +261,7 @@ fn drift_price_multiplier(spot_market: &MinimalSpotMarket) -> MarginfiResult<I80
         .ok_or_else(math_error!())?)
 }
 
-fn juplend_price_multiplier(lending: &JuplendLending) -> MarginfiResult<I80F48> {
+pub(crate) fn juplend_price_multiplier(lending: &JuplendLending) -> MarginfiResult<I80F48> {
     Ok(I80F48::from_num(lending.token_exchange_price)
         .checked_div(I80F48::from_num(EXCHANGE_PRICES_PRECISION))
         .ok_or_else(math_error!())?)
