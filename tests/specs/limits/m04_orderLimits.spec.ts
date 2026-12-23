@@ -137,6 +137,8 @@ SCENARIOS.forEach(
     describe(
       scenarioName(kaminoDeposits, driftDeposits, juplendDeposits),
       () => {
+        // Orders and rebalance are temporarily paused (#794).
+        return;
         let banks: PublicKey[] = [];
         let kaminoBanks: PublicKey[] = [];
         let driftBanks: PublicKey[] = [];

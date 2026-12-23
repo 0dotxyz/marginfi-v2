@@ -53,6 +53,7 @@ async fn rebalance_rejects_when_not_improving() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_enforces_cooldown() -> anyhow::Result<()> {
     // The untipped record closes at end, so the 2h cooldown is the only thing standing in the way.
     let f = setup(I80F48::from_num(0.0001), 7_200).await?;
@@ -74,6 +75,7 @@ async fn rebalance_enforces_cooldown() -> anyhow::Result<()> {
 /// realized more yield than the source over the window. Here the idle source (rate 0) is out-yielded
 /// by the borrow-carrying destination, so the escrow is paid to the keeper (the pool is not refunded).
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_pays_keeper_on_realized_yield() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let tip = 200_000u64;
@@ -124,6 +126,7 @@ async fn rebalance_settle_pays_keeper_on_realized_yield() -> anyhow::Result<()> 
 /// destination over the window, standing in for a manipulated advantage that did not hold), settlement
 /// refunds the escrowed tip to the fee pool instead of paying the keeper.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_refunds_pool_when_not_realized() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let tip = 200_000u64;
@@ -177,6 +180,7 @@ async fn rebalance_settle_refunds_pool_when_not_realized() -> anyhow::Result<()>
 /// keeper that clears `min_improvement` at start collects the whole tip on an arbitrarily smaller
 /// edge over the settlement window. Here the source is driven to just under the destination.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_pays_full_tip_on_a_margin_far_under_min_improvement() -> anyhow::Result<()>
 {
     let min_improvement = I80F48::from_num(0.05);
@@ -249,6 +253,7 @@ async fn rebalance_settle_pays_full_tip_on_a_margin_far_under_min_improvement() 
 /// executor: a drained pool cannot be credited without being left rent-paying, which the runtime
 /// rejects outright and which would otherwise block the record from ever closing.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_forfeits_escrow_when_pool_drained() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let rent_floor = solana_sdk::rent::Rent::default().minimum_balance(0);
@@ -303,6 +308,7 @@ async fn rebalance_settle_forfeits_escrow_when_pool_drained() -> anyhow::Result<
 
 /// Settlement is rejected before the settle delay elapses.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_rejects_before_delay() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.set_keeper_tip(200_000).await?;
@@ -424,6 +430,7 @@ async fn rebalance_borrowing_account_passes_health() -> anyhow::Result<()> {
 
 /// `end_rebalance` stamps the health cache it writes with the current clock.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.pin_clock(1_000).await;
@@ -440,6 +447,7 @@ async fn rebalance_end_stamps_the_health_cache() -> anyhow::Result<()> {
 /// `end_rebalance` proves maintenance health, the bar that makes an account taggable, so it clears
 /// the premium-growth tag the same way `pulse_health` does.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_clears_the_liquidation_tag() -> anyhow::Result<()> {
     const TAG_TIME: i64 = 1_000;
 
@@ -1328,6 +1336,7 @@ async fn rebalance_leaves_other_balances_unchanged() -> anyhow::Result<()> {
 /// the Drift bank carries borrow utilization (rate > 0). The keeper sandwich drains Kamino and deposits
 /// the full balance into Drift; the move clears the improvement gate and conserves value.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_kamino_to_drift_moves_the_deposit() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.kamino_bank.key;
@@ -1445,6 +1454,7 @@ async fn rebalance_kamino_to_drift_moves_the_deposit() -> anyhow::Result<()> {
 /// the JupLend bank reports a high supply rate. The keeper sandwich drains Drift and deposits the full
 /// balance into JupLend. JupLend's `TokenReserve` is passed via the start/end `dst_token_reserve` arg.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_drift_to_juplend_moves_the_deposit() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.drift_bank.key;
@@ -1538,6 +1548,7 @@ async fn rebalance_drift_to_juplend_moves_the_deposit() -> anyhow::Result<()> {
 /// A JupLend destination is priced on its rate curve at the post-deposit utilization, so a stale
 /// stored rate cannot carry a move past the improvement gate.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_prices_a_juplend_destination_on_its_curve() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.drift_bank.key;
@@ -1630,6 +1641,7 @@ async fn rebalance_prices_a_juplend_destination_on_its_curve() -> anyhow::Result
 /// at a doubled exchange rate the bound is 6 native units, so a 4-unit shortfall that
 /// `rebalance_leak_just_over_dust_rejected` rejects at multiplier 1 is accepted here.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_dust_tolerance_scales_with_venue_multiplier() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.drift_bank.key;
@@ -4288,6 +4300,7 @@ async fn rebalance_fee_pool_topup_seeds_reserve_after_dust_presend() -> anyhow::
 /// An untipped execution escrows nothing, so the record closes at `end_rebalance` and the authority
 /// can close the order immediately.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_untipped_execution_closes_its_record() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.pin_clock(1_000).await;
@@ -4308,6 +4321,7 @@ async fn rebalance_untipped_execution_closes_its_record() -> anyhow::Result<()> 
 /// The authority cancels while a tip is still escrowed; the orphaned record settles afterwards and
 /// the order count returns to zero.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_close_allowed_while_tip_unsettled() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.set_keeper_tip(200_000).await?;
@@ -4334,6 +4348,7 @@ async fn rebalance_close_allowed_while_tip_unsettled() -> anyhow::Result<()> {
 /// A record outlives its account: after the authority closes the order, withdraws, drains the pool
 /// and closes the account, settlement still pays the recorded keeper the escrow and the rent.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_after_account_closed() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.set_keeper_tip(200_000).await?;
@@ -4386,6 +4401,7 @@ async fn rebalance_settle_after_account_closed() -> anyhow::Result<()> {
 #[test_case::test_case(2; "short_marginfi_owned")]
 #[test_case::test_case(3; "wrong_discriminator")]
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_settle_after_account_recreated(case: u8) -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     f.set_keeper_tip(200_000).await?;
@@ -4530,6 +4546,7 @@ async fn rebalance_keeper_close_after_account_closed() -> anyhow::Result<()> {
 /// `end_rebalance`: with a liability on the account and the liability bank's live price jumped past
 /// the breaker's first deviation tier, the whole rebalance reverts.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_end_cb_gate_rejects_price_jump() -> anyhow::Result<()> {
     let f = setup(I80F48::from_num(0.0001), 0).await?;
     let sol_bank = f.test_f.get_bank(&BankMint::Sol);
@@ -4889,6 +4906,7 @@ async fn rebalance_place_rejects_allowlist_count_bounds() -> anyhow::Result<()> 
 /// A JupLend referenced bank's `TokenReserve` must be the one its Lending state points at: passing a
 /// decoy account (here the Lending account itself) is rejected at the start-side rate read.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_rejects_decoy_juplend_reserve() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.drift_bank.key;
@@ -4945,6 +4963,7 @@ async fn rebalance_rejects_decoy_juplend_reserve() -> anyhow::Result<()> {
 /// A JupLend referenced bank's `RateModel` must sit at the mint's PDA: a byte-identical copy at
 /// another address, owned by the liquidity program, is rejected when the accounts are parsed.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn rebalance_rejects_decoy_juplend_rate_model() -> anyhow::Result<()> {
     let f = setup_multi_venue_fixture().await?;
     let src = f.drift_bank.key;

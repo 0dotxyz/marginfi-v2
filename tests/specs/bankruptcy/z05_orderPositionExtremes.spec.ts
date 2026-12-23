@@ -70,6 +70,8 @@ import { assert } from "chai";
  * limit (MAX_EXECUTE_RECORD_BALANCES = MAX_LENDING_ACCOUNT_BALANCES - 2 = 14 non-order balances).
  */
 describe("Order position extremes (16 balances, mixed normal + integration)", () => {
+  // Orders and rebalance are temporarily paused (#794).
+  return;
   const startingSeed = 950;
   // Keypair.fromSeed requires exactly 32 bytes.
   const groupBuff = Buffer.from("MARGINFI_GROUP_SEED_ORDER_XTREME");

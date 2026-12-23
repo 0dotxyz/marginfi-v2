@@ -807,6 +807,7 @@ async fn execute_order_fails_health_check(
 #[test_case(5.0, -160.0, false ; "stays_unhealthy_rejected")]
 #[test_case(5.45, -22.3, true ; "rescued_to_healthy_succeeds")]
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn execute_order_must_leave_account_healthy_under_ema_skew(
     btc_price: f64,
     expected_maint_health_before: f64,
@@ -998,6 +999,7 @@ async fn execute_order_must_leave_account_healthy_under_ema_skew(
 #[test_case(1_000.0, false ; "spot_gain_past_share_rejected")]
 #[test_case(950.0, true ; "spot_gain_within_share_succeeds")]
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn execute_order_caps_executor_take_at_spot(
     usdc_withdrawn: f64,
     expect_success: bool,
@@ -2650,6 +2652,7 @@ async fn keeper_close_order_success_after_set_flags(
 /// active set, so the breaching bank is caught even though the exploit's `repay_all` removes it
 /// from the end-of-order gate scan.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn start_execute_order_gates_breaching_tagged_liability() -> anyhow::Result<()> {
     let (
         test_f,

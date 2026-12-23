@@ -996,6 +996,7 @@ async fn premium_direct_liquidation_refreshes_snapshots() -> anyhow::Result<()> 
 /// Order execution must re-weight surviving liabilities: the end-of-order health pass owns the
 /// snapshot refresh that withdraw deferred while ACCOUNT_IN_ORDER_EXECUTION was set.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn premium_order_execution_reweights_surviving_liability() -> anyhow::Result<()> {
     // USDC: surviving premium-active debt. PyUSD: order debt (closed by the keeper).
     // SOL: tagged order collateral. SolEq: untagged (0% leg) bystander collateral.
