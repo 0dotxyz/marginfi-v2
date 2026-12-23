@@ -23,8 +23,8 @@ use marginfi_type_crate::{
         ASSET_TAG_SOLEND, ASSET_TAG_STAKED, BANKRUPT_THRESHOLD, BANK_SAME_ASSET_EMODE_ELIGIBLE,
         CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, JUPLEND_EMERGENCY, KAMINO_MARKET_EMERGENCY,
         MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, POSITION_BASE_COST,
-        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET, PREMIUM_ACTIVE,
-        ZERO_AMOUNT_THRESHOLD,
+        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET, POSITION_SOMEWHAT_COSTLY,
+        POSITION_VERY_COSTLY, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
@@ -2502,19 +2502,19 @@ pub fn position_cost_flags(bank: &Bank) -> u8 {
 
 /// Uninitialized legacy balances count at the base cost until backfilled.
 pub fn position_cost(flags: u8) -> u32 {
-    let multiplier = if flags & BALANCE_VERY_COSTLY != 0 {
-        3
+    let cost = if flags & BALANCE_VERY_COSTLY != 0 {
+        POSITION_VERY_COSTLY
     } else if flags & BALANCE_SOMEWHAT_COSTLY != 0 {
-        2
+        POSITION_SOMEWHAT_COSTLY
     } else {
-        1
+        POSITION_BASE_COST
     };
     let breaker = if flags & BALANCE_CIRCUIT_BREAKER != 0 {
         POSITION_CIRCUIT_BREAKER_SURCHARGE
     } else {
         0
     };
-    POSITION_BASE_COST * multiplier + breaker
+    cost + breaker
 }
 
 pub fn check_position_cost_budget(lending_account: &LendingAccount, bank: &Bank) -> MarginfiResult {
@@ -3342,9 +3342,13 @@ mod test {
             ASSET_TAG_STAKED,
         ] {
             bank.config.asset_tag = tag;
-            // An integration bank costs 3x whatever its oracle.
+            // The integration tier takes precedence over the oracle tier.
             assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
         }
+        assert_eq!(
+            position_cost(BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY),
+            180_000
+        );
         bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
         let mut balance = Balance::empty_deactivated();
         balance.set_receivership_collateral(true);

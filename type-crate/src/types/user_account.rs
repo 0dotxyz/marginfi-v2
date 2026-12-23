@@ -371,7 +371,7 @@ pub struct Balance {
     /// * (1) - BALANCE_RECEIVERSHIP_COLLATERAL, transient, used in liquidation/deleverage
     ///   internally
     /// * (2/4/8) - CU cost flags, tracking approximately worst-case CU usage of this kind of
-    ///   position: BALANCE_SOMEWHAT_COSTLY costs 2x the base, BALANCE_VERY_COSTLY 3x, and
+    ///   position: BALANCE_SOMEWHAT_COSTLY and BALANCE_VERY_COSTLY select cost tiers, and
     ///   BALANCE_CIRCUIT_BREAKER adds a surcharge on top.
     /// * 16 - BALANCE_COST_INITIALIZED - true if backfill has ever executed, but does NOT guarantee
     ///   the flags are current (e.g. a bank may enable/disable breakers after this runs)
