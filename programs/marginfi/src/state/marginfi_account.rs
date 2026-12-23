@@ -26,12 +26,13 @@ use marginfi_type_crate::{
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
-        u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, EmodeConfig, HealthCache,
-        HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
-        OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
-        ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
-        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, CollateralEquity,
+        EmodeConfig, HealthCache, HealthPriceMode, LendingAccount, LiquidationPriceCache,
+        MarginfiAccount, MarginfiGroup, OracleFeedFamily, OraclePriceType,
+        OraclePriceWithConfidence, OracleSetup, PriceBias, ReceivershipCacheOrigin,
+        ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
+        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 use std::{
@@ -881,21 +882,18 @@ fn calc_weighted_value_cached_for_balance(
     }
 }
 
-/// Adds a balance to the collateral equity totals in `liq_cache`: `asset_val`, its Equity asset
-/// value, and its value at the real-time price the maintenance pass recorded for it.
+/// Adds a balance to the collateral equity `totals`: `asset_val`, its Equity asset value, and its
+/// value at `price_rt`, the real-time price the maintenance pass recorded for it at start.
 #[inline(always)]
 fn collect_collateral_equity_value(
-    liq_cache: &mut LiquidationPriceCache,
+    totals: &mut CollateralEquity,
     balance: &Balance,
     bank: &Bank,
     reconciled_emode_config: &ReconciledEmodeConfig,
-    position_index: usize,
+    price_rt: OraclePriceWithConfidence,
     asset_val: I80F48,
     now: u64,
 ) -> MarginfiResult {
-    let Some(price_rt) = liq_cache.get_price(OraclePriceType::RealTime, position_index) else {
-        return Ok(());
-    };
     let (asset_val_rt, liab_val_rt, price, _) = calc_weighted_value_cached_for_balance(
         balance,
         bank,
@@ -905,20 +903,20 @@ fn collect_collateral_equity_value(
     )?;
     let liab_premium_val_rt =
         calc_premium_liab_value(balance, bank, RequirementType::Equity, price, now)?;
-    let (collateral, collateral_rt, liabilities_rt) = liq_cache.get_collateral_equity();
-    liq_cache.record_collateral_equity(
-        collateral
-            .checked_add(asset_val)
-            .ok_or_else(math_error!())?,
-        collateral_rt
-            .checked_add(asset_val_rt)
-            .ok_or_else(math_error!())?,
-        liabilities_rt
-            .checked_add(liab_val_rt)
-            .ok_or_else(math_error!())?
-            .checked_add(liab_premium_val_rt)
-            .ok_or_else(math_error!())?,
-    );
+    totals.collateral_value_equity = totals
+        .collateral_value_equity
+        .checked_add(asset_val)
+        .ok_or_else(math_error!())?;
+    totals.collateral_value_equity_rt = totals
+        .collateral_value_equity_rt
+        .checked_add(asset_val_rt)
+        .ok_or_else(math_error!())?;
+    totals.liability_value_equity_rt = totals
+        .liability_value_equity_rt
+        .checked_add(liab_val_rt)
+        .ok_or_else(math_error!())?
+        .checked_add(liab_premium_val_rt)
+        .ok_or_else(math_error!())?;
     Ok(())
 }
 
@@ -1452,12 +1450,14 @@ fn get_health_components_with_spot<'info>(
         MarginfiError::AccountInFlashloan
     );
 
-    let (is_cached, mut liq_cache, clock) = match price_mode {
-        HealthPriceMode::Live { liq_cache } => (false, liq_cache, Clock::get()?),
+    let (is_cached, mut liq_cache, mut collateral_equity_left, clock) = match price_mode {
+        HealthPriceMode::Live { liq_cache } => (false, liq_cache, None, Clock::get()?),
         // Cached mode is only used on-chain (receivership close), where Clock is available;
         // the timestamp is needed to project pending premium.
-        HealthPriceMode::Cached => (true, None, Clock::get()?),
-        HealthPriceMode::Client(clock) => (false, None, clock),
+        HealthPriceMode::Cached { collateral_equity } => {
+            (true, None, collateral_equity, Clock::get()?)
+        }
+        HealthPriceMode::Client(clock) => (false, None, None, clock),
     };
     check!(
         spot_totals.is_none()
@@ -1696,12 +1696,33 @@ fn get_health_components_with_spot<'info>(
                 && (balance.is_empty(BalanceSide::Assets)
                     || cache.is_receivership_collateral(balance_index))
             {
+                if let Some(price_rt) = cache.get_price(OraclePriceType::RealTime, position_index) {
+                    collect_collateral_equity_value(
+                        cache.collateral_equity_mut(),
+                        balance,
+                        &bank,
+                        &reconciled_emode_config,
+                        price_rt,
+                        asset_val,
+                        now,
+                    )?;
+                }
+            }
+        }
+        // Receivership end: the same totals over what the account holds now. A price the start
+        // did not record is cached as zero.
+        if let Some(totals) = collateral_equity_left.as_mut() {
+            let price_rt = get_cached_price_with_confidence(&bank, RequirementType::Maintenance);
+            if matches!(requirement_type, RequirementType::Equity)
+                && (balance.is_empty(BalanceSide::Assets) || balance.is_receivership_collateral())
+                && price_rt.price > I80F48::ZERO
+            {
                 collect_collateral_equity_value(
-                    cache,
+                    totals,
                     balance,
                     &bank,
                     &reconciled_emode_config,
-                    position_index,
+                    price_rt,
                     asset_val,
                     now,
                 )?;

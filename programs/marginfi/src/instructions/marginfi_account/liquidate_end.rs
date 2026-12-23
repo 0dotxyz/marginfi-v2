@@ -16,6 +16,7 @@ use crate::{
         },
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
     },
+    utils::i80f48_to_f64,
 };
 use anchor_lang::prelude::*;
 use bytemuck::Zeroable;
@@ -24,9 +25,10 @@ use fixed_macro::types::I80F48;
 use marginfi_type_crate::{
     constants::FEE_STATE_SEED,
     types::{
-        FeeState, HealthCache, HealthPriceMode, LiquidationRecord, MarginfiAccount, MarginfiGroup,
-        ReceivershipCacheOrigin, RequirementType, ACCOUNT_DISABLED, ACCOUNT_IN_DELEVERAGE,
-        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
+        CollateralEquity, FeeState, HealthCache, HealthPriceMode, LiquidationRecord,
+        MarginfiAccount, MarginfiGroup, ReceivershipCacheOrigin, RequirementType, ACCOUNT_DISABLED,
+        ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 
@@ -45,7 +47,8 @@ fn validate_receivership_cache(
 /// (Permissionless) Ends a liquidation. Records the liquidation event in the user's record. Debits a
 /// small flat sol fee to the global fee wallet.
 /// * Fails if the account lost more health than the value the liquidator took out of it
-/// * Fails if a solvent account would be left in bad debt
+/// * Fails if it leaves debt that the collateral left does not cover, at the EMA or at the spot
+///   price
 /// * Fails if liquidator earned too much profit (took more assets in exchange for repayment of
 ///   liabs that they were allowed). A tag grows that allowance over time, except on emode-boosted
 ///   collateral, which holds it at the configured base.
@@ -194,9 +197,14 @@ pub fn end_receivership<'info>(
             remaining_ais,
             None,
             &mut Some(&mut post_hc),
-            HealthPriceMode::Cached,
+            HealthPriceMode::Cached {
+                collateral_equity: None,
+            },
             may_end_healthy,
         )?;
+    // A liquidation that leaves debt must leave it covered, so the Equity pass totals what is left
+    let leaves_debt = premium_capped && marginfi_account.lending_account.has_liabilities();
+    let mut equity_left = CollateralEquity::default();
     let mut premium_scratch = PremiumScratch::default();
     let (post_assets_equity, post_liabilities_equity) = get_health_components(
         marginfi_account,
@@ -204,7 +212,9 @@ pub fn end_receivership<'info>(
         remaining_ais,
         RequirementType::Equity,
         &mut Some(&mut post_hc),
-        HealthPriceMode::Cached,
+        HealthPriceMode::Cached {
+            collateral_equity: leaves_debt.then_some(&mut equity_left),
+        },
         &mut Some(&mut premium_scratch),
     )?;
 
@@ -240,11 +250,16 @@ pub fn end_receivership<'info>(
             return err!(MarginfiError::WorseHealthPostLiquidation);
         }
 
-        if pre_assets_equity >= pre_liabs_equity && post_assets_equity < post_liabilities_equity {
+        if leaves_debt
+            && (equity_left.collateral_value_equity < post_liabilities_equity
+                || equity_left.collateral_value_equity_rt < equity_left.liability_value_equity_rt)
+        {
             msg!(
-                "premium leaves the account insolvent: {} < {}",
-                post_assets_equity,
-                post_liabilities_equity
+                "collateral left does not cover the debt left: {} < {} at the EMA or {} < {} at spot",
+                i80f48_to_f64(equity_left.collateral_value_equity),
+                i80f48_to_f64(post_liabilities_equity),
+                i80f48_to_f64(equity_left.collateral_value_equity_rt),
+                i80f48_to_f64(equity_left.liability_value_equity_rt)
             );
             return err!(MarginfiError::WorseHealthPostLiquidation);
         }

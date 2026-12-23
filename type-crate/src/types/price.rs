@@ -31,11 +31,18 @@ pub struct LiquidationPriceCache {
     time_weighted: [Option<OraclePriceWithConfidence>; MAX_LENDING_ACCOUNT_BALANCES],
     /// Raw balance slots with positive effective maintenance collateral weight at start.
     receivership_collateral: u16,
-    /// Summed by the Equity pass at start: the `receivership_collateral` slots at their Equity
-    /// value and at the `real_time` prices, and every liability at the `real_time` prices.
-    collateral_value_equity: I80F48,
-    collateral_value_equity_rt: I80F48,
-    liability_value_equity_rt: I80F48,
+    /// Summed by the Equity pass at start, over the `receivership_collateral` slots and every
+    /// liability.
+    collateral_equity: CollateralEquity,
+}
+
+/// The Equity value of what a receivership can seize and of the debt: the receivership collateral
+/// at the EMA and at the real-time price, and every liability at the real-time price.
+#[derive(Default)]
+pub struct CollateralEquity {
+    pub collateral_value_equity: I80F48,
+    pub collateral_value_equity_rt: I80F48,
+    pub liability_value_equity_rt: I80F48,
 }
 
 impl LiquidationPriceCache {
@@ -47,23 +54,12 @@ impl LiquidationPriceCache {
         self.receivership_collateral & (1u16 << balance_index) != 0
     }
 
-    pub fn record_collateral_equity(
-        &mut self,
-        collateral_value: I80F48,
-        collateral_value_rt: I80F48,
-        liability_value_rt: I80F48,
-    ) {
-        self.collateral_value_equity = collateral_value;
-        self.collateral_value_equity_rt = collateral_value_rt;
-        self.liability_value_equity_rt = liability_value_rt;
+    pub fn collateral_equity(&self) -> &CollateralEquity {
+        &self.collateral_equity
     }
 
-    pub fn get_collateral_equity(&self) -> (I80F48, I80F48, I80F48) {
-        (
-            self.collateral_value_equity,
-            self.collateral_value_equity_rt,
-            self.liability_value_equity_rt,
-        )
+    pub fn collateral_equity_mut(&mut self) -> &mut CollateralEquity {
+        &mut self.collateral_equity
     }
 
     pub fn record(
@@ -94,7 +90,11 @@ pub enum HealthPriceMode<'a> {
     Live {
         liq_cache: Option<&'a mut LiquidationPriceCache>,
     },
-    Cached,
+    /// The prices cached at the start of a receivership. With `collateral_equity`, the Equity
+    /// pass also totals the receivership collateral and debt the account holds now.
+    Cached {
+        collateral_equity: Option<&'a mut CollateralEquity>,
+    },
     #[cfg(feature = "anchor")]
     Client(anchor_lang::prelude::Clock),
 }

@@ -98,7 +98,9 @@ impl ToAccountMetas for EndLiquidation {
     }
 }
 /// (liquidation_receiver, set in start_liquidation) End receivership liquidation. Validates
-/// health improved and seized assets are within fee limits. Charges a flat SOL fee.
+/// health improved and seized assets are within fee limits. While any debt is left, the fee is
+/// also capped at the account's equity as a share of its debt, and the collateral left must
+/// cover the debt left. Charges a flat SOL fee.
 ///
 /// Remaining accounts: each active bank followed by its oracle and integration accounts, for the
 /// health check.
