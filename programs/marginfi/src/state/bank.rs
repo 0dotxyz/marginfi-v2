@@ -80,11 +80,16 @@ fn cb_confidence_adjusted_deviation_bps(
 }
 
 fn cb_deviation_bps(delta: I80F48, reference: I80F48) -> u64 {
-    // save CU by skipping the checked div if delta is zero (common case)
+    // Save CU by skipping the arithmetic if delta is zero (common case).
     if delta == I80F48::ZERO {
         return 0;
     }
-    (delta * I80F48::from_num(10_000u64) / reference).to_num::<u64>()
+    // An unrepresentable deviation must trip the breaker rather than wrap to a small value.
+    delta
+        .checked_mul(I80F48::from_num(10_000u64))
+        .and_then(|scaled| scaled.checked_div(reference))
+        .and_then(|bps| bps.checked_to_num::<u64>())
+        .unwrap_or(u64::MAX)
 }
 
 /// Returns the configured long-window parameter, or `default` when it is `0` (unset). Lets banks
@@ -1487,6 +1492,34 @@ mod cb_tests {
             confidence: I80F48::ZERO,
             source_time: 0,
         }
+    }
+
+    #[test]
+    fn deviation_overflow_trips_price_gate_and_breaker() {
+        let mut b = make_cb_bank();
+        let reference = price(10_000);
+        b.cb_reference_price = reference.into();
+        b.cb_window_reference_price = reference.into();
+
+        // The deviation is exactly 2^64 bps, which previously converted to zero.
+        let current = I80F48::from_num(1u128 << 64) + reference;
+        assert_eq!(cb_deviation_bps(current - reference, reference), u64::MAX);
+        assert!(b.cb_price_gate(obs(current)).is_err());
+        b.update_circuit_breaker(1_000, 1_000, obs(current))
+            .unwrap();
+        assert_eq!(b.cb_tier, 3);
+    }
+
+    #[test]
+    fn deviation_arithmetic_handles_bounds() {
+        assert_eq!(cb_deviation_bps(I80F48::ZERO, price(100)), 0);
+        assert_eq!(cb_deviation_bps(price(5), price(100)), 500);
+        assert_eq!(cb_deviation_bps(I80F48::MAX, price(1)), u64::MAX);
+        assert_eq!(
+            cb_deviation_bps(I80F48::from_num(10_000_000_000u64), I80F48::from_bits(1)),
+            u64::MAX
+        );
+        assert_eq!(cb_deviation_bps(price(1), I80F48::ZERO), u64::MAX);
     }
 
     /// Feed observations on distinct slots starting at `start_slot`, stepping by
