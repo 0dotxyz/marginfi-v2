@@ -15,7 +15,10 @@
 //! conserved per bank up to a small dust tolerance; every withdraw/deposit leg acts on the
 //! rebalanced account and one of the referenced banks; the non-referenced balance set is
 //! unchanged, neither altered nor added to; the account stays healthy at the maintenance
-//! requirement if it borrows; and a per-order cooldown.
+//! requirement if it borrows; and a per-order cooldown. A bank whose state refuses the deposit has
+//! no deposit capacity. A listed bank whose venue is in an emergency takes no part. The tip pays
+//! for the share of the position the keeper moved, and what the account holds in such a bank is
+//! part of that position.
 //!
 //! Supports native, Kamino, Drift, and JupLend legs; Solend banks are rate-visible but have no move
 //! legs and are rejected up front. Referenced banks arrive as a deduped, indexed stream in the
@@ -36,7 +39,6 @@
 use super::{check_order_close_state, load_marginfi_account_unless_closed};
 use crate::{
     check, check_eq,
-    constants::PROGRAM_VERSION,
     events::{
         AccountEventHeader, KeeperCloseRebalanceOrderEvent,
         MarginfiAccountCloseRebalanceOrderEvent, MarginfiAccountPlaceRebalanceOrderEvent,
@@ -49,16 +51,21 @@ use crate::{
     },
     math_error,
     prelude::*,
+    state::marginfi_account::run_cb_price_gate_skip_zero_weight,
     state::{
         bank::BankImpl,
         marginfi_account::{
-            calc_value, check_account_maint_health, get_remaining_accounts_per_bank,
-            run_cb_price_gate, LendingAccountImpl, MarginfiAccountImpl,
+            account_not_frozen_for_authority, calc_value, check_account_maint_health,
+            commit_health_cache, deposit_is_halt_safe, get_remaining_accounts_per_bank,
+            LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
         price::OraclePriceFeedAdapter,
-        rate::{self, rate_at, rate_of, NativeRateModel, RewardsAccounts},
+        rate::{
+            deposit_capacity_of, rate_at, rate_of, venue_in_emergency, venue_stored_multiplier,
+            NativeRateModel, RewardsAccounts,
+        },
         rebalance::{RebalanceOrderImpl, RebalanceRecordImpl},
     },
     utils::is_integration_asset_tag,
@@ -84,8 +91,8 @@ use marginfi_type_crate::{
     types::{
         BalanceSide, Bank, HealthCache, MarginfiAccount, MarginfiGroup, OraclePriceType,
         RebalanceMove, RebalanceOrder, RebalanceRecord, RebalanceRefBank, WrappedI80F48,
-        ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS, MAX_REBALANCE_MOVES,
-        ORDER_BLOCKING_FLAGS,
+        ACCOUNT_DISABLED, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, MAX_REBALANCE_BANKS,
+        MAX_REBALANCE_MOVES, ORDER_BLOCKING_FLAGS,
     },
 };
 
@@ -103,7 +110,6 @@ fn venue_multiplier<'info>(
         oracle_ais,
         clock,
         OraclePriceType::RealTime,
-        false,
     )?;
     Ok(priced.price_multiplier)
 }
@@ -128,32 +134,6 @@ fn yield_index_of(bank: &Bank, multiplier: I80F48) -> MarginfiResult<I80F48> {
     Ok(I80F48::from(bank.asset_share_value)
         .checked_mul(multiplier)
         .ok_or_else(math_error!())?)
-}
-
-/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
-/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
-fn deposit_capacity_of<'info>(
-    bank: &Bank,
-    multiplier: I80F48,
-    oracle_ais: &'info [AccountInfo<'info>],
-    clock: &Clock,
-) -> MarginfiResult<I80F48> {
-    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so it
-    // converts through the venue multiplier; the venue's is already in native units of the mint.
-    let own = match bank.get_remaining_deposit_capacity()? {
-        u64::MAX => I80F48::MAX,
-        native => underlying_of(I80F48::from_num(native), bank, multiplier)?,
-    };
-    let venue = match rate::venue_remaining_capacity(bank, oracle_ais, clock)? {
-        Some(u64::MAX) | None => I80F48::MAX,
-        Some(native) => calc_value(
-            I80F48::from_num(native),
-            I80F48::ONE,
-            bank.mint_decimals,
-            None,
-        )?,
-    };
-    Ok(own.min(venue))
 }
 
 /// A whole-token UI amount as raw native units of the mint, the form venue rate models take. Inverse
@@ -293,8 +273,9 @@ pub struct PlaceRebalanceOrder<'info> {
 }
 
 /// Close a rebalance order. The account authority may close their own order at any time (except
-/// mid-operation, see `check_order_close_state`). Permissionlessly, anyone may close a stale order once it can no longer act: the
-/// account was closed, or it holds no position in any allowed venue. Rent goes to `fee_recipient`.
+/// mid-operation, see `check_order_close_state`, or while the account is frozen). Permissionlessly, anyone may close a stale order once it can no longer act: the
+/// account was closed or disabled, or it holds no position in any allowed venue. Rent goes to
+/// `fee_recipient`.
 pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResult {
     let order = ctx.accounts.rebalance_order.load()?;
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
@@ -306,9 +287,16 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
             None => (Pubkey::default(), Pubkey::default(), false),
             Some(mut marginfi_account) => {
                 check_order_close_state(&marginfi_account)?;
-                // The authority may close their own order anytime; anyone else may close it only
-                // once it holds no position in any allowed venue.
+                // The authority may close their own order anytime (unless the account is frozen);
+                // anyone else may close it only once the account is disabled or holds no position
+                // in any allowed venue.
                 let by_authority = signer == Some(marginfi_account.authority);
+                if let Some(signer) = signer {
+                    check!(
+                        account_not_frozen_for_authority(&marginfi_account, signer),
+                        MarginfiError::AccountFrozen
+                    );
+                }
                 let allowed = &order.allowed_banks[..order.allowed_bank_count as usize];
                 let has_allowed_position = marginfi_account
                     .lending_account
@@ -316,7 +304,9 @@ pub fn close_rebalance_order(ctx: Context<CloseRebalanceOrder>) -> MarginfiResul
                     .iter()
                     .any(|b| b.is_active() && allowed.contains(&b.bank_pk));
                 check!(
-                    by_authority || !has_allowed_position,
+                    by_authority
+                        || !has_allowed_position
+                        || marginfi_account.get_flag(ACCOUNT_DISABLED),
                     MarginfiError::LiquidatorOrderCloseNotAllowed
                 );
                 marginfi_account.decrement_active_orders()?;
@@ -435,7 +425,13 @@ pub fn update_rebalance_order(
 
 #[derive(Accounts)]
 pub struct UpdateRebalanceOrder<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -448,7 +444,7 @@ pub struct UpdateRebalanceOrder<'info> {
 
 /// Transfer `amount` lamports out of a marginfi account's fee-pool PDA, which signs via its seeds.
 /// No-op for a zero amount.
-fn pay_from_fee_pool<'info>(
+pub(crate) fn pay_from_fee_pool<'info>(
     fee_pool: &SystemAccount<'info>,
     to: &AccountInfo<'info>,
     system_program: &Program<'info, System>,
@@ -573,7 +569,13 @@ pub fn withdraw_rebalance_fee_pool(
 
 #[derive(Accounts)]
 pub struct WithdrawRebalanceFeePool<'info> {
-    #[account(has_one = authority @ MarginfiError::Unauthorized)]
+    #[account(
+        has_one = authority @ MarginfiError::Unauthorized,
+        constraint = {
+            let a = marginfi_account.load()?;
+            account_not_frozen_for_authority(&a, authority.key())
+        } @ MarginfiError::AccountFrozen,
+    )]
     pub marginfi_account: AccountLoader<'info, MarginfiAccount>,
     pub authority: Signer<'info>,
     #[account(
@@ -771,15 +773,45 @@ pub fn start_rebalance<'info>(
     // The parsed set is the order's whole allowlist, not only the banks the moves touch.
     let bank_count = order.allowed_bank_count as usize;
     check!(
-        (2..=MAX_REBALANCE_BANKS).contains(&bank_count)
-            && referenced_bank_count(&moves) <= bank_count,
+        (2..=MAX_REBALANCE_BANKS).contains(&bank_count),
         MarginfiError::RebalanceBankNotAllowed
     );
     let allowed = &order.allowed_banks[..bank_count];
     let min_imp = I80F48::from(order.min_improvement);
 
-    let (banks, tail) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
+    let (listed, tail) = parse_rebalance_banks(remaining, &group_key, bank_count, true, true)?;
     check!(tail.is_empty(), MarginfiError::WrongNumberOfOracleAccounts);
+
+    // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
+    // membership here makes the parsed set the allowlist exactly.
+    let mut banks: Vec<ParsedBank> = Vec::with_capacity(listed.len());
+    // An emergency bank is kept only when the order pays a tip. What the account holds there is
+    // part of the total the tip is divided by.
+    let mut emergency_banks: Vec<ParsedBank> = Vec::new();
+    for parsed in listed {
+        check!(
+            allowed.contains(&parsed.key),
+            MarginfiError::RebalanceBankNotAllowed
+        );
+        let in_emergency = {
+            let bank = parsed.loader.load()?;
+            check!(
+                bank.mint == order.mint,
+                MarginfiError::RebalanceMintMismatch
+            );
+            venue_in_emergency(&bank, parsed.oracles, parsed.rewards)?
+        };
+        if !in_emergency {
+            banks.push(parsed);
+        } else if order.keeper_tip != 0 {
+            emergency_banks.push(parsed);
+        }
+    }
+    // The moves index the banks that take part.
+    check!(
+        referenced_bank_count(&moves) <= banks.len(),
+        MarginfiError::RebalanceBankNotAllowed
+    );
 
     // Freshen native banks before reading their rates (integration banks were refreshed by the
     // keeper's venue crank, enforced by the staleness check inside `rate_of`).
@@ -797,17 +829,7 @@ pub fn start_rebalance<'info>(
     // Native banks price from their own curve and totals, captured once here and reused below.
     let mut models: Vec<Option<NativeRateModel>> = Vec::with_capacity(banks.len());
     for parsed in banks.iter() {
-        // `parse_rebalance_banks` rejects duplicates and yields exactly `allowed.len()` banks, so
-        // membership here makes the parsed set the allowlist exactly.
-        check!(
-            allowed.contains(&parsed.key),
-            MarginfiError::RebalanceBankNotAllowed
-        );
         let bank = parsed.loader.load()?;
-        check!(
-            bank.mint == order.mint,
-            MarginfiError::RebalanceMintMismatch
-        );
         check!(
             bank.config.asset_tag != ASSET_TAG_SOLEND,
             MarginfiError::RebalanceVenueUnsupported
@@ -834,6 +856,7 @@ pub fn start_rebalance<'info>(
             &bank,
             multiplier,
             parsed.oracles,
+            deposit_is_halt_safe(&account, &parsed.key),
             &clock,
         )?);
         ref_banks.push(RebalanceRefBank {
@@ -846,6 +869,22 @@ pub fn start_rebalance<'info>(
             _pad0: [0; 6],
         });
         models.push(model);
+    }
+
+    let mut emergency_ref_banks: Vec<RebalanceRefBank> = Vec::new();
+    for parsed in emergency_banks.iter() {
+        let balance = match account.lending_account.get_balance(&parsed.key) {
+            Some(b) if !b.is_empty(BalanceSide::Assets) => b,
+            _ => continue,
+        };
+        let bank = parsed.loader.load()?;
+        let multiplier = venue_stored_multiplier(&bank, parsed.oracles)?;
+        emergency_ref_banks.push(RebalanceRefBank {
+            bank: parsed.key,
+            pre_underlying: bank_underlying(&account, &parsed.key, &bank, multiplier)?.into(),
+            tag: balance.tag,
+            _pad0: [0; 6],
+        });
     }
 
     // Tokens each bank receives across all declared moves. A bank may not be both a source and a
@@ -982,6 +1021,7 @@ pub fn start_rebalance<'info>(
             ctx.accounts.marginfi_account.key(),
             ctx.accounts.executor.key(),
             &ref_banks,
+            &emergency_ref_banks,
             &rates,
             &moves,
             &account,
@@ -1039,8 +1079,8 @@ pub struct StartRebalance<'info> {
     #[account(address = solana_instructions_sysvar::id())]
     pub instruction_sysvar: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
-    // Referenced banks follow in remaining_accounts, one block each (deduped, indexed by the moves):
-    // [bank, (JupLend reserve), oracles]...
+    // The order's allowed banks follow in remaining_accounts, one block each (deduped). The moves
+    // index those that take part: [bank, (JupLend reserve), oracles]...
 }
 
 impl<'info> Hashable for StartRebalance<'info> {
@@ -1094,7 +1134,6 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = clock.unix_timestamp;
     let (value_moved, tip_pending, move_yield_indices) = {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
 
@@ -1159,22 +1198,21 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
         // Per-withdraw health checks are skipped while ACCOUNT_IN_REBALANCE is set, so recompute
         // health once here over the post-move balance set. The bar is MAINTENANCE, so a move may
         // reduce initial-weighted collateral as long as the account stays non-liquidatable.
+        let group = ctx.accounts.group.load()?;
         check_rebalance_health_and_refresh_premium(
             &mut account,
-            &*ctx.accounts.group.load()?,
+            &group,
             health_obs,
             &mut health_cache,
             clock.unix_timestamp as u64,
         )?;
-        health_cache.program_version = PROGRAM_VERSION;
-        health_cache.set_engine_ok(true);
 
         // Re-arm the circuit-breaker price gate the per-leg withdraws skipped while deferring: a
         // risk-carrying rebalance reverts if any post-move bank's live price has jumped past the
         // breach threshold. A liability-free rebalance is price-independent (conservation is token
         // principal), so it skips the gate, matching the withdraw leg.
         if account.lending_account.has_liabilities() {
-            run_cb_price_gate(&account, health_obs)?;
+            run_cb_price_gate_skip_zero_weight(&account, &group, health_obs)?;
         }
 
         record.verify_others_unchanged(&account)?;
@@ -1246,7 +1284,7 @@ pub fn end_rebalance<'info>(ctx: Context<'info, EndRebalance<'info>>) -> Marginf
     }
     {
         let mut account = ctx.accounts.marginfi_account.load_mut()?;
-        account.set_health_cache(health_cache);
+        commit_health_cache(&mut account, health_cache, clock.unix_timestamp)?;
         account.liquidation_tagged_at = 0;
         account.unset_flag(ACCOUNT_IN_REBALANCE, false);
         account.lending_account.sort_balances();
@@ -1469,9 +1507,14 @@ pub fn settle_rebalance_tip<'info>(
     }
 
     let marginfi_account_info = ctx.accounts.marginfi_account.to_account_info();
-    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)? {
-        None => (Pubkey::default(), Pubkey::default()),
+    // Loading the account is only for event metadata. A closed legacy-keypair account may have been
+    // recreated with unrelated data, so a load failure must not prevent settlement.
+    let (authority, group) = match load_marginfi_account_unless_closed(&marginfi_account_info)
+        .ok()
+        .flatten()
+    {
         Some(account) => (account.authority, account.group),
+        None => (Pubkey::default(), Pubkey::default()),
     };
     emit!(RebalanceTipSettledEvent {
         header: AccountEventHeader {

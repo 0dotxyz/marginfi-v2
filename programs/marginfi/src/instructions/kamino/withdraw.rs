@@ -1,6 +1,5 @@
 use crate::{
     check,
-    constants::PROGRAM_VERSION,
     events::{AccountEventHeader, DeleverageWithdrawFlowEvent, LendingAccountWithdrawEvent},
     ix_utils::{get_discrim_hash, Hashable},
     optional_account,
@@ -8,8 +7,8 @@ use crate::{
         bank::BankImpl,
         marginfi_account::{
             account_not_frozen_for_authority, calc_value, check_account_init_health_and_clear_tag,
-            is_signer_authorized, run_cb_price_gate, BankAccountWrapper, LendingAccountImpl,
-            MarginfiAccountImpl,
+            commit_health_cache, is_signer_authorized, run_cb_price_gate_skip_zero_weight,
+            BankAccountWrapper, LendingAccountImpl, MarginfiAccountImpl,
         },
         marginfi_group::MarginfiGroupImpl,
         premium::{MarginfiAccountPremiumImpl, PremiumScratch},
@@ -31,11 +30,12 @@ use anchor_spl::token_interface::{
 use bytemuck::Zeroable;
 use fixed::types::I80F48;
 use kamino_mocks::kamino_lending::cpi::{
-    refresh_reserves_batch, withdraw_obligation_collateral_and_redeem_reserve_collateral_v2,
+    refresh_obligation, refresh_reserves_batch,
+    withdraw_obligation_collateral_and_redeem_reserve_collateral_v2,
 };
 use kamino_mocks::{
     kamino_lending::cpi::accounts::{
-        DepositFarmsAccounts, RefreshReservesBatch,
+        DepositFarmsAccounts, RefreshObligation, RefreshReservesBatch,
         WithdrawObligationCollateralAndRedeemReserveCollateral,
         WithdrawObligationCollateralAndRedeemReserveCollateralV2,
     },
@@ -71,12 +71,11 @@ use marginfi_type_crate::{
 ///    trying to calculate the exact amount.
 ///
 /// This function performs the following steps:
-/// 1. Gets the user's asset shares and initial obligation data
-/// 2. Calculates the appropriate number of collateral tokens to withdraw
-/// 3. Performs a CPI call to Kamino to withdraw tokens
-/// 4. Verifies the obligation deposit amount was reduced correctly
-/// 5. Transfers funds to the user's account
-/// 6. Updates the marginfi account's balance to reflect the withdrawal
+/// 1. Optionally refreshes the reserve and obligation
+/// 2. Calculates the collateral to withdraw and updates the marginfi balance
+/// 3. Calculates the expected liquidity and records the withdrawal outflow
+/// 4. Performs a CPI call to Kamino, then verifies the obligation and vault changes
+/// 5. Transfers funds to the user's account and checks health when required
 pub fn kamino_withdraw<'info>(
     ctx: Context<'info, KaminoWithdraw<'info>>,
     amount: u64, // Collateral token amount
@@ -88,6 +87,11 @@ pub fn kamino_withdraw<'info>(
     let flags = flags.unwrap_or(0);
     let withdraw_all = (flags & WITHDRAW_ALL_FLAG) != 0;
     let refresh_reserve = (flags & REFRESH_RESERVE_FLAG) != 0;
+
+    if refresh_reserve {
+        ctx.accounts.cpi_refresh_reserve()?;
+        ctx.accounts.cpi_refresh_obligation()?;
+    }
 
     // Get initial values to verify successful withdrawal later
     let pre_transfer_vault_balance =
@@ -128,10 +132,6 @@ pub fn kamino_withdraw<'info>(
         };
     }
 
-    if refresh_reserve {
-        ctx.accounts.cpi_refresh_reserve()?;
-    }
-
     let expected_liquidity_amount = ctx
         .accounts
         .integration_acc_1
@@ -154,7 +154,6 @@ pub fn kamino_withdraw<'info>(
                 &bank,
                 &clock,
                 ctx.remaining_accounts,
-                marginfi_account.get_flag(ACCOUNT_IN_DELEVERAGE),
             )?;
 
             // Validate price is non-zero during liquidation/deleverage to prevent exploits with stale oracles
@@ -241,7 +240,6 @@ pub fn kamino_withdraw<'info>(
     });
 
     let mut health_cache = HealthCache::zeroed();
-    health_cache.timestamp = clock.unix_timestamp;
 
     marginfi_account.lending_account.sort_balances();
     marginfi_account.sync_indexer_flags();
@@ -260,7 +258,6 @@ pub fn kamino_withdraw<'info>(
             &mut Some(&mut health_cache),
             &mut Some(&mut premium_scratch),
         )?;
-        health_cache.program_version = PROGRAM_VERSION;
 
         // Claim premium at the old rates and refresh every liability's premium rate snapshot
         // with the post-withdraw collateral mix.
@@ -270,6 +267,11 @@ pub fn kamino_withdraw<'info>(
             clock.unix_timestamp as u64,
             true,
         )?;
+
+        // Gate before the cache update can trip a halt on zero-weight collateral.
+        if marginfi_account.lending_account.has_liabilities() {
+            run_cb_price_gate_skip_zero_weight(&marginfi_account, &group, ctx.remaining_accounts)?;
+        }
 
         {
             let bank_loader = &ctx.accounts.bank;
@@ -285,14 +287,8 @@ pub fn kamino_withdraw<'info>(
             bank.update_cache_price(price_for_cache)?;
         }
 
-        health_cache.set_engine_ok(true);
-        marginfi_account.set_health_cache(health_cache);
-
-        // Inline CB gate: a risk-carrying withdraw reverts if any involved bank's live price
-        // has jumped past the breach threshold; a liability-free withdraw skips it.
-        if marginfi_account.lending_account.has_liabilities() {
-            run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
-        }
+        // No-op in a flashloan: end flashloan writes the cache instead.
+        commit_health_cache(&mut marginfi_account, health_cache, clock.unix_timestamp)?;
     } else {
         // Note: the caller can simply omit risk accounts since the risk check is ignored here, in
         // that case the cache doesn't update and this does nothing.
@@ -347,13 +343,12 @@ pub struct KaminoWithdraw<'info> {
         has_one = mint @ MarginfiError::InvalidMint,
         constraint = is_kamino_asset_tag(bank.load()?.config.asset_tag)
             @ MarginfiError::WrongAssetTagForKaminoInstructions,
-        // Block withdraw of zero-weight assets during receivership - prevents unfair liquidation
+        // Protect zero-weight assets unless the start-of-receivership health check counted them.
         constraint = {
             let a = marginfi_account.load()?;
             let b = bank.load()?;
-            let weight: I80F48 = b.config.asset_weight_init.into();
-            !(a.get_flag(ACCOUNT_IN_RECEIVERSHIP) && weight == I80F48::ZERO)
-        } @MarginfiError::LiquidationPremiumTooHigh
+            crate::state::marginfi_account::receivership_withdraw_allowed(&a, &bank.key(), &b)
+        } @ MarginfiError::ZeroWeightCollateralNotSeizable
     )]
     pub bank: AccountLoader<'info, Bank>,
 
@@ -467,6 +462,18 @@ impl<'info> KaminoWithdraw<'info> {
             self.lending_market.to_account_info(),
         ]);
         refresh_reserves_batch(cpi_ctx, true)?;
+        Ok(())
+    }
+
+    pub fn cpi_refresh_obligation(&self) -> MarginfiResult {
+        let accounts = RefreshObligation {
+            lending_market: self.lending_market.to_account_info(),
+            obligation: self.integration_acc_2.to_account_info(),
+        };
+        let program = self.kamino_program.to_account_info();
+        let cpi_ctx = CpiContext::new(program.key(), accounts)
+            .with_remaining_accounts(vec![self.integration_acc_1.to_account_info()]);
+        refresh_obligation(cpi_ctx)?;
         Ok(())
     }
 

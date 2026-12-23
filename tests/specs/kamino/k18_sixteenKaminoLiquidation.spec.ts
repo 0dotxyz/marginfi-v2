@@ -10,6 +10,7 @@
  */
 
 import { BN } from "@coral-xyz/anchor";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 import {
   AddressLookupTableAccount,
   Keypair,
@@ -315,6 +316,7 @@ describe("k18: 16 Kamino position liquidation test", () => {
   it("(user 0) Deposits into 15 Kamino banks (leaves room for 1 borrow = 16 total)", async () => {
     const user = users[0];
     const userAccount = user.accounts.get(USER_ACCOUNT);
+    const legacyBalances = new GrandfatheredBalances(bankrunContext, userAccount);
     // Small deposit amount per position (15 * 5 = 75 TOKEN_A worth $750)
     const depositAmount = new BN(5 * 10 ** ecosystem.tokenADecimals);
 
@@ -356,7 +358,9 @@ describe("k18: 16 Kamino position liquidation test", () => {
       );
 
       await processBankrunTransaction(bankrunContext, tx, [user.wallet]);
+      await legacyBalances.park(bank);
     }
+    await legacyBalances.restore();
 
     // Verify all 15 positions were created
     const account = await bankrunProgram.account.marginfiAccount.fetch(

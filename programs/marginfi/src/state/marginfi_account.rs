@@ -1,7 +1,9 @@
 use super::price::{OraclePriceFeedAdapter, PriceAdapter};
 use crate::{
     allocator::{heap_pos, heap_restore},
-    check, check_eq, debug, live, math_error,
+    check, check_eq,
+    constants::PROGRAM_VERSION,
+    debug, live, math_error,
     prelude::{MarginfiError, MarginfiResult},
     state::bank::BankImpl,
     state::premium::{
@@ -19,23 +21,76 @@ use marginfi_type_crate::{
     constants::{
         ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
         ASSET_TAG_SOLEND, ASSET_TAG_STAKED, BANKRUPT_THRESHOLD, BANK_SAME_ASSET_EMODE_ELIGIBLE,
-        CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS,
-        PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
+        CIRCUIT_BREAKER_ENABLED, EXP_10_I80F48, JUPLEND_EMERGENCY, KAMINO_MARKET_EMERGENCY,
+        MAX_COSTLY_POSITIONS, ORDER_ACTIVE_TAGS, POSITION_BASE_COST,
+        POSITION_CIRCUIT_BREAKER_SURCHARGE, POSITION_COST_BUDGET, POSITION_SOMEWHAT_COSTLY,
+        POSITION_VERY_COSTLY, PREMIUM_ACTIVE, ZERO_AMOUNT_THRESHOLD,
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
         u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, EmodeConfig, HealthCache,
         HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
         OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
-        ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
-        ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
+        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, BALANCE_CIRCUIT_BREAKER, BALANCE_COST_FLAGS,
+        BALANCE_COST_INITIALIZED, BALANCE_SOMEWHAT_COSTLY, BALANCE_VERY_COSTLY,
     },
 };
 use std::{
     cmp::{max, min},
     collections::BTreeSet,
 };
+
+/// Stamps a health cache whose health computations all succeeded: sets `timestamp`,
+/// `program_version` and `ENGINE_OK`, and derives `ORACLE_OK` from `internal_err`. Call only after
+/// every health computation the instruction ran into `cache` has succeeded. `pulse_health`, which
+/// records engine failures instead of reverting, sets its flags itself.
+/// * Errors if no `*_COMPUTED` flag (set by `get_health_components`) is set: a cache that holds no
+///   computed components must never be stamped `ENGINE_OK`.
+///
+/// Use [`commit_health_cache`] to write the result; only the start and end of receivership, which
+/// write while the account is in receivership, call this directly.
+pub(crate) fn finalize_health_cache(cache: &mut HealthCache, now: i64) -> MarginfiResult {
+    check!(
+        cache.is_computed(RequirementType::Initial)
+            || cache.is_computed(RequirementType::Maintenance)
+            || cache.is_computed(RequirementType::Equity),
+        MarginfiError::InternalLogicError,
+        "Health cache has no computed components"
+    );
+    cache.timestamp = now;
+    cache.program_version = PROGRAM_VERSION;
+    cache.set_engine_ok(true);
+    // A pass that succeeds can still have valued a stale asset oracle at zero; it records why.
+    cache.set_oracle_ok(cache.internal_err == 0);
+    Ok(())
+}
+
+/// Finalizes `cache` (see [`finalize_health_cache`]) and writes it to the account, clearing any
+/// receivership-start provenance. Every health cache writer except `pulse_health` and the start and
+/// end of receivership goes through here.
+/// * Inside a flashloan, does nothing: risk checks are skipped there, so the pass computed nothing.
+///   End flashloan clears the flag first and writes the cache for the final balances.
+/// * Errors inside receivership: replacing the start-of-receivership cache would make the end of
+///   the receivership fail, so fail at the write that would cause it instead.
+pub(crate) fn commit_health_cache(
+    marginfi_account: &mut MarginfiAccount,
+    mut cache: HealthCache,
+    now: i64,
+) -> MarginfiResult {
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
+        return Ok(());
+    }
+    check!(
+        !marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP),
+        MarginfiError::UnexpectedLiquidationState,
+        "Only the start and end of receivership may write the health cache during it"
+    );
+    finalize_health_cache(&mut cache, now)?;
+    marginfi_account.set_health_cache(cache);
+    Ok(())
+}
 
 /// Returns the number of remaining accounts required for a bank (bank account + oracle/venue accounts).
 ///
@@ -91,7 +146,6 @@ pub trait MarginfiAccountImpl {
     fn unset_flag(&mut self, flag: u64, msg: bool);
     fn get_flag(&self, flag: u64) -> bool;
     fn defers_health_to_end_instruction(&self) -> bool;
-    fn prices_through_pt_emergency(&self) -> bool;
     fn increment_active_orders(&mut self) -> MarginfiResult;
     fn decrement_active_orders(&mut self) -> MarginfiResult;
     fn can_be_closed(&self) -> bool;
@@ -226,12 +280,58 @@ pub fn deposit_is_halt_safe(marginfi_account: &MarginfiAccount, bank_pk: &Pubkey
 /// a liability-free withdraw is treated as halt-safe.
 ///
 /// `remaining_ais` must be the standard bank+oracle layout used by the health computation.
+///
+/// Use this for Equity valuation, locked liquidation prices, and order execution.
 pub fn run_cb_price_gate<'info>(
     marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
     remaining_ais: &'info [AccountInfo<'info>],
 ) -> MarginfiResult<()> {
+    run_cb_price_gate_scoped(
+        marginfi_account,
+        group,
+        remaining_ais,
+        CbGateLegScope::AllEnabledLegs,
+    )
+}
+
+/// Skip live price checks for empty balances and collateral with zero Maintenance weight after
+/// e-mode boosts. Existing halts still block; liabilities are never skipped.
+/// Receivership keeps strict checks because it locks prices for later valuation.
+/// Callers must separately check prices used to transfer assets.
+pub fn run_cb_price_gate_skip_zero_weight<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+) -> MarginfiResult<()> {
+    let scope = if marginfi_account.get_flag(ACCOUNT_IN_RECEIVERSHIP) {
+        CbGateLegScope::AllEnabledLegs
+    } else {
+        CbGateLegScope::SkipZeroWeightLegs
+    };
+    run_cb_price_gate_scoped(marginfi_account, group, remaining_ais, scope)
+}
+
+// Check effective Maintenance weight, including e-mode boosts.
+const CB_GATE_ZERO_WEIGHT_REQUIREMENT: RequirementType = RequirementType::Maintenance;
+
+#[derive(Clone, Copy)]
+enum CbGateLegScope {
+    SkipZeroWeightLegs,
+    AllEnabledLegs,
+}
+
+fn run_cb_price_gate_scoped<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+    scope: CbGateLegScope,
+) -> MarginfiResult<()> {
     let clock = Clock::get()?;
-    let mut account_index = 0usize;
+
+    let mut emode_config_cache: Option<ReconciledEmodeConfig> = None;
+
+    let mut remaining_ais_cursor = 0usize;
     for balance in marginfi_account
         .lending_account
         .balances
@@ -239,7 +339,7 @@ pub fn run_cb_price_gate<'info>(
         .filter(|b| b.is_active())
     {
         let bank_ai = remaining_ais
-            .get(account_index)
+            .get(remaining_ais_cursor)
             .ok_or(MarginfiError::InvalidBankAccount)?;
         let bank_al = AccountLoader::<Bank>::try_from(bank_ai)?;
         let bank = bank_al.load()?;
@@ -255,33 +355,97 @@ pub fn run_cb_price_gate<'info>(
             MarginfiError::BankCircuitBreakerHalted
         );
 
-        let num_accounts = get_remaining_accounts_per_bank(&bank)?;
+        let accounts_per_bank = get_remaining_accounts_per_bank(&bank)?;
+        let oracle_start = remaining_ais_cursor + 1;
+        // Skipped banks must still advance the oracle-account cursor.
+        remaining_ais_cursor = remaining_ais_cursor.saturating_add(accounts_per_bank);
 
-        if bank.get_flag(CIRCUIT_BREAKER_ENABLED) {
-            let oracle_start = account_index + 1;
-            let oracle_end = oracle_start + num_accounts - 1;
-            require_gte!(
-                remaining_ais.len(),
-                oracle_end,
-                MarginfiError::WrongNumberOfOracleAccounts
-            );
-            let oracle_ais = &remaining_ais[oracle_start..oracle_end];
-            // The breaker tracks the multiplier-adjusted price (see `cb_observation`), so the gate
-            // must compare against the same effective price.
-            let (_, cache_price) =
-                OraclePriceFeedAdapter::get_price_and_confidence_and_cache_of_type(
-                    &bank,
-                    oracle_ais,
-                    &clock,
-                    OraclePriceType::RealTime,
-                    marginfi_account.prices_through_pt_emergency(),
-                )?;
-            bank.cb_price_gate(cache_price.cb_observation()?)?;
+        if !bank.get_flag(CIRCUIT_BREAKER_ENABLED) {
+            continue;
         }
 
-        account_index = account_index.saturating_add(num_accounts);
+        match scope {
+            CbGateLegScope::SkipZeroWeightLegs => {
+                if cb_gate_can_skip_leg(
+                    marginfi_account,
+                    group,
+                    remaining_ais,
+                    balance,
+                    &bank,
+                    &mut emode_config_cache,
+                ) {
+                    continue;
+                }
+            }
+            CbGateLegScope::AllEnabledLegs => {
+                // Validate all legs; don't skip any
+            }
+        }
+
+        let oracle_end = oracle_start + accounts_per_bank - 1;
+        require_gte!(
+            remaining_ais.len(),
+            oracle_end,
+            MarginfiError::WrongNumberOfOracleAccounts
+        );
+        let oracle_ais = &remaining_ais[oracle_start..oracle_end];
+        // The breaker tracks the multiplier-adjusted price (see `cb_observation`), so the gate
+        // must compare against the same effective price.
+        let (_, cache_price) = OraclePriceFeedAdapter::get_price_and_confidence_and_cache_of_type(
+            &bank,
+            oracle_ais,
+            &clock,
+            OraclePriceType::RealTime,
+        )?;
+        bank.cb_price_gate(cache_price.cb_observation()?)?;
     }
     Ok(())
+}
+
+fn reconcile_emode_config_releasing_heap<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+) -> ReconciledEmodeConfig {
+    let heap_checkpoint = heap_pos();
+    let same_asset_leverage =
+        same_asset_leverage_for_requirement(CB_GATE_ZERO_WEIGHT_REQUIREMENT, group);
+    let config = EmodeConfigIterator::new(
+        &marginfi_account.lending_account,
+        remaining_ais,
+        false,
+        CB_GATE_ZERO_WEIGHT_REQUIREMENT,
+        same_asset_leverage,
+        None,
+    )
+    .reconcile();
+    heap_restore(heap_checkpoint);
+    config
+}
+
+fn cb_gate_can_skip_leg<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+    balance: &Balance,
+    bank: &Bank,
+    emode_config_cache: &mut Option<ReconciledEmodeConfig>,
+) -> bool {
+    match balance.get_side() {
+        None => return true, // Exact withdrawals can leave an empty active slot.
+        Some(BalanceSide::Liabilities) => return false,
+        Some(BalanceSide::Assets) => {}
+    }
+    if bank.config.risk_tier == RiskTier::Isolated {
+        return true;
+    }
+    if I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO {
+        return false;
+    }
+    let emode = emode_config_cache.get_or_insert_with(|| {
+        reconcile_emode_config_releasing_heap(marginfi_account, group, remaining_ais)
+    });
+    has_zero_effective_asset_weight(balance, bank, CB_GATE_ZERO_WEIGHT_REQUIREMENT, emode)
 }
 
 impl MarginfiAccountImpl for MarginfiAccount {
@@ -325,11 +489,6 @@ impl MarginfiAccountImpl for MarginfiAccount {
         self.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_ORDER_EXECUTION | ACCOUNT_IN_REBALANCE)
     }
 
-    /// Risk-admin unwinds (deleverage, risk-admin liquidation) price PT banks through an Exponent
-    /// emergency.
-    fn prices_through_pt_emergency(&self) -> bool {
-        self.get_flag(ACCOUNT_IN_DELEVERAGE | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION)
-    }
     fn increment_active_orders(&mut self) -> MarginfiResult {
         // Note: Sanity check, expected to be unreachable, as this vastly exceeds max theoretical
         // orders one account can open.
@@ -540,24 +699,38 @@ fn calc_weighted_asset_value_cached_standalone(
     bank: &Bank,
     requirement_type: RequirementType,
     reconciled_emode_config: &ReconciledEmodeConfig,
-) -> MarginfiResult<(I80F48, I80F48)> {
+) -> MarginfiResult<(I80F48, I80F48, I80F48)> {
     match bank.config.risk_tier {
         RiskTier::Collateral => {
             if matches!(
-                (bank.config.operational_state, requirement_type),
+                (bank.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
                 )
             ) {
                 debug!("Paused/ReduceOnly bank assets worth 0 for Initial margin");
-                return Ok((I80F48::ZERO, I80F48::ZERO));
+                return Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO));
             }
 
             let mut asset_weight = bank.get_asset_weight(requirement_type, reconciled_emode_config);
 
             let price_with_confidence = get_cached_price_with_confidence(bank, requirement_type);
             let lower_price = apply_price_bias(price_with_confidence, PriceBias::Low)?;
+
+            let premium_price = price_with_confidence.price;
+
+            // Defense in depth: no current production path uses cached Initial health.
+            if matches!(requirement_type, RequirementType::Initial)
+                && match bank.config.asset_tag {
+                    ASSET_TAG_JUPLEND => bank.get_flag(JUPLEND_EMERGENCY),
+                    // The cached path cannot check the Kamino reserve's own emergency state.
+                    ASSET_TAG_KAMINO => bank.get_flag(KAMINO_MARKET_EMERGENCY),
+                    _ => false,
+                }
+            {
+                return Ok((I80F48::ZERO, lower_price, price_with_confidence.price));
+            }
 
             if matches!(requirement_type, RequirementType::Initial) {
                 if let Some(discount) = bank.maybe_get_asset_weight_init_discount(lower_price)? {
@@ -573,9 +746,9 @@ fn calc_weighted_asset_value_cached_standalone(
                 Some(asset_weight),
             )?;
 
-            Ok((value, lower_price))
+            Ok((value, lower_price, premium_price))
         }
-        RiskTier::Isolated => Ok((I80F48::ZERO, I80F48::ZERO)),
+        RiskTier::Isolated => Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO)),
     }
 }
 
@@ -620,10 +793,9 @@ fn calc_premium_liab_value(
 
 /// Record a balance into the premium scratch during the health loop.
 ///
-/// `premium_price` is the pass's biased health price, reused for free (accepted rate wobble
-/// — see the premium module docs). No risk weights; ReduceOnly always counts; isolated never
-/// does. Unpriceable legs weigh zero and keep the scratch incomplete
-/// (`err_code` / `unpriceable_leg`).
+/// `premium_price` is the unbiased oracle price for this asset. No risk weights;
+/// ReduceOnly always counts; isolated never does. Unpriceable legs
+/// weigh zero and keep the scratch incomplete (`err_code` / `unpriceable_leg`).
 #[inline(always)]
 fn collect_premium_scratch_entry(
     scratch: &mut PremiumScratch,
@@ -684,25 +856,25 @@ fn calc_weighted_value_cached_for_balance(
     bank: &Bank,
     requirement_type: RequirementType,
     reconciled_emode_config: &ReconciledEmodeConfig,
-) -> MarginfiResult<(I80F48, I80F48, I80F48)> {
+) -> MarginfiResult<(I80F48, I80F48, I80F48, I80F48)> {
     match balance.get_side() {
         Some(side) => match side {
             BalanceSide::Assets => {
-                let (value, price) = calc_weighted_asset_value_cached_standalone(
+                let (value, price, premium_price) = calc_weighted_asset_value_cached_standalone(
                     balance,
                     bank,
                     requirement_type,
                     reconciled_emode_config,
                 )?;
-                Ok((value, I80F48::ZERO, price))
+                Ok((value, I80F48::ZERO, price, premium_price))
             }
             BalanceSide::Liabilities => {
                 let (value, price) =
                     calc_weighted_liab_value_cached_standalone(balance, bank, requirement_type)?;
-                Ok((I80F48::ZERO, value, price))
+                Ok((I80F48::ZERO, value, price, I80F48::ZERO))
             }
         },
-        None => Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO)),
+        None => Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO, I80F48::ZERO)),
     }
 }
 /// Calculate the value of an asset, given its quantity with a decimal exponent, and a price with a decimal exponent, and an optional weight.
@@ -788,8 +960,9 @@ pub fn calc_amount(value: I80F48, price: I80F48, mint_decimals: u8) -> MarginfiR
 /// yielding one at a time keeps peak stack usage manageable across the 16-position limit.
 ///
 /// When `same_asset_leverage` is `Some`, `next()` also tracks the shared liability mint and the
-/// running lowest liability-side weight; the post-iteration `reconcile()` folds those into the
-/// returned `ReconciledEmodeConfig`.
+/// running lowest liability-side weight; for initial health it also tracks the lowest maintenance
+/// liability weight so the synthesized initial weight can be capped at the maintenance weight.
+/// The post-iteration `reconcile()` folds those into the returned `ReconciledEmodeConfig`.
 struct EmodeConfigIterator<'a, 'info> {
     lending_account: &'a LendingAccount,
     remaining_ais: &'info [AccountInfo<'info>],
@@ -798,11 +971,13 @@ struct EmodeConfigIterator<'a, 'info> {
     banks_only: bool,
     requirement_type: RequirementType,
     same_asset_leverage: Option<I80F48>,
+    same_asset_maint_leverage: Option<I80F48>,
     shared_mint: Option<Pubkey>,
     shared_oracle_key: Option<Pubkey>,
     shared_feed_family: Option<OracleFeedFamily>,
     shared_fixed_price: Option<I80F48>,
     lowest_liab_weight: Option<I80F48>,
+    lowest_maint_liab_weight: Option<I80F48>,
     same_asset_invalid: bool,
 }
 
@@ -813,6 +988,7 @@ impl<'a, 'info> EmodeConfigIterator<'a, 'info> {
         banks_only: bool,
         requirement_type: RequirementType,
         same_asset_leverage: Option<I80F48>,
+        same_asset_maint_leverage: Option<I80F48>,
     ) -> Self {
         Self {
             lending_account,
@@ -822,11 +998,13 @@ impl<'a, 'info> EmodeConfigIterator<'a, 'info> {
             banks_only,
             requirement_type,
             same_asset_leverage,
+            same_asset_maint_leverage,
             shared_mint: None,
             shared_oracle_key: None,
             shared_feed_family: None,
             shared_fixed_price: None,
             lowest_liab_weight: None,
+            lowest_maint_liab_weight: None,
             same_asset_invalid: false,
         }
     }
@@ -858,8 +1036,15 @@ impl<'a, 'info> EmodeConfigIterator<'a, 'info> {
             reconciled.same_asset.oracle_key = oracle_key;
             reconciled.same_asset.feed_family = Some(feed_family);
             reconciled.same_asset.fixed_price = fixed_price;
-            reconciled.same_asset.asset_weight =
-                compute_same_asset_emode_weight(leverage, liab_weight);
+            let mut asset_weight = compute_same_asset_emode_weight(leverage, liab_weight);
+            if let Some(maint_leverage) = self.same_asset_maint_leverage {
+                // A missing maintenance minimum must not grant an initial same-asset boost.
+                let maint_liab_weight = self.lowest_maint_liab_weight.unwrap_or(I80F48::ZERO);
+                let maint_weight =
+                    compute_same_asset_emode_weight(maint_leverage, maint_liab_weight);
+                asset_weight = min(asset_weight, maint_weight);
+            }
+            reconciled.same_asset.asset_weight = asset_weight;
         }
         reconciled
     }
@@ -910,6 +1095,16 @@ impl<'a, 'info> Iterator for EmodeConfigIterator<'a, 'info> {
                         liab_weight,
                     ) {
                         self.same_asset_invalid = true;
+                    } else if self.same_asset_maint_leverage.is_some() {
+                        let maint_liab_weight = bank
+                            .config
+                            .get_weight(RequirementType::Maintenance, BalanceSide::Liabilities);
+                        if self
+                            .lowest_maint_liab_weight
+                            .is_none_or(|lowest| maint_liab_weight < lowest)
+                        {
+                            self.lowest_maint_liab_weight = Some(maint_liab_weight);
+                        }
                     }
                 }
                 return Some(bank.emode.emode_config);
@@ -1062,8 +1257,6 @@ pub fn get_health_components<'info>(
         HealthPriceMode::Client(clock) => (false, None, clock),
     };
 
-    let ignore_pt_emergency = marginfi_account.prices_through_pt_emergency();
-
     let lending_account = &marginfi_account.lending_account;
 
     // =========================================================================
@@ -1071,6 +1264,10 @@ pub fn get_health_components<'info>(
     // =========================================================================
 
     let same_asset_leverage = same_asset_leverage_for_requirement(requirement_type, group);
+    // Initial health also tracks the lowest maintenance liability weight so the synthesized
+    // initial same-asset weight can be capped at the maintenance weight.
+    let same_asset_maint_leverage = matches!(requirement_type, RequirementType::Initial)
+        .then(|| u32_to_basis(group.same_asset_emode_maint_leverage));
     let emode_checkpoint = heap_pos();
     let reconciled_emode_config = EmodeConfigIterator::new(
         lending_account,
@@ -1078,6 +1275,7 @@ pub fn get_health_components<'info>(
         is_cached,
         requirement_type,
         same_asset_leverage,
+        same_asset_maint_leverage,
     )
     .reconcile();
     heap_restore(emode_checkpoint);
@@ -1135,91 +1333,92 @@ pub fn get_health_components<'info>(
             get_remaining_accounts_per_bank(&bank)?
         };
 
-        let (asset_val, liab_val, price, err_code, premium_price, leg_unpriceable) = if is_cached {
-            let (asset_val, liab_val, price) = calc_weighted_value_cached_for_balance(
-                balance,
-                &bank,
-                requirement_type,
-                &reconciled_emode_config,
-            )?;
-            // Premium weights reuse the biased health price, same as the live branch.
-            (asset_val, liab_val, price, 0, price, false)
-        } else {
-            // Load oracle (this is the heap-intensive operation)
-            let oracle_ai_idx = account_index + 1;
-            let end_idx = oracle_ai_idx + num_accounts - 1;
-            require_gte!(
-                remaining_ais.len(),
-                end_idx,
-                MarginfiError::WrongNumberOfOracleAccounts
-            );
-            let oracle_ais = &remaining_ais[oracle_ai_idx..end_idx];
-
-            // Create oracle adapter (heap allocation happens here)
-            let price_adapter_result = OraclePriceFeedAdapter::try_from_bank(
-                &bank,
-                oracle_ais,
-                &clock,
-                ignore_pt_emergency,
-            );
-
-            // Premium weights reuse the biased health price computed inside the calc — no
-            // extra adapter work (see the premium module docs for the accepted rate wobble).
-            // `price_for_premium` gate: skip when no computable rate can exist — empty
-            // matrix, or no premium-active liability on the account. Isolated legs are also
-            // skipped: they always weigh zero in the scratch.
-            let need_premium_price = premium_scratch.is_some()
-                && price_for_premium
-                && matches!(balance.get_side(), Some(BalanceSide::Assets))
-                && !matches!(bank.config.risk_tier, RiskTier::Isolated)
-                && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO;
-
-            // A countable collateral leg the premium weighting cannot price. The health pass
-            // may not flag this itself (ReduceOnly + Initial soft-zeroes; stale-skip only
-            // sets err_code), so mark the scratch directly — an incomplete pass must never
-            // plainly write rates (the withdraw paths ratchet instead). Zero-weight legs
-            // (`need_premium_price == false`) can't affect the mix, so their broken oracle
-            // doesn't taint the pass.
-            let leg_unpriceable = need_premium_price && price_adapter_result.is_err();
-            if leg_unpriceable {
-                if let Some(scratch) = premium_scratch.as_mut() {
-                    scratch.unpriceable_leg = true;
-                }
-            }
-
-            // Log heap usage per position for measurement/debugging
-            // Measured results: Pyth ~64 bytes, Switchboard ~128 bytes per position
-            #[cfg(target_os = "solana")]
-            {
-                let heap_after_oracle = heap_pos();
-                let _heap_used = heap_after_oracle.saturating_sub(heap_checkpoint);
-                debug!(
-                    "HEAP_MEASURE: position={} heap_used={} bytes",
-                    position_index, _heap_used
+        let (asset_val, liab_val, price, err_code, premium_price, premium_leg_unpriceable) =
+            if is_cached {
+                let (asset_val, liab_val, price, premium_price) =
+                    calc_weighted_value_cached_for_balance(
+                        balance,
+                        &bank,
+                        requirement_type,
+                        &reconciled_emode_config,
+                    )?;
+                (asset_val, liab_val, price, 0, premium_price, false)
+            } else {
+                // Load oracle (this is the heap-intensive operation)
+                let oracle_ai_idx = account_index + 1;
+                let end_idx = oracle_ai_idx + num_accounts - 1;
+                require_gte!(
+                    remaining_ais.len(),
+                    end_idx,
+                    MarginfiError::WrongNumberOfOracleAccounts
                 );
-            }
+                let oracle_ais = &remaining_ais[oracle_ai_idx..end_idx];
 
-            // Calculate weighted value for this position
-            let (asset_val, liab_val, price, err_code, premium_price) =
-                calc_weighted_value_for_balance(
-                    balance,
-                    &bank,
-                    &price_adapter_result,
-                    requirement_type,
-                    &reconciled_emode_config,
-                    &mut liq_cache,
-                    position_index,
-                    need_premium_price,
-                )?;
-            (
-                asset_val,
-                liab_val,
-                price,
-                err_code,
-                premium_price,
-                leg_unpriceable,
-            )
-        };
+                // Create oracle adapter (heap allocation happens here)
+                let price_adapter_result =
+                    OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
+
+                // Skip premium pricing when no rate can be computed or this leg cannot
+                // contribute to the mix.
+                let need_premium_price = premium_scratch.is_some()
+                    && price_for_premium
+                    && matches!(balance.get_side(), Some(BalanceSide::Assets))
+                    && !matches!(bank.config.risk_tier, RiskTier::Isolated)
+                    && I80F48::from(bank.config.asset_weight_maint) > I80F48::ZERO;
+
+                // Log heap usage per position for measurement/debugging
+                // Measured results: Pyth ~64 bytes, Switchboard ~128 bytes per position
+                #[cfg(target_os = "solana")]
+                {
+                    let heap_after_oracle = heap_pos();
+                    let _heap_used = heap_after_oracle.saturating_sub(heap_checkpoint);
+                    debug!(
+                        "HEAP_MEASURE: position={} heap_used={} bytes",
+                        position_index, _heap_used
+                    );
+                }
+
+                // Calculate weighted value for this position
+                let (asset_val, liab_val, price, err_code, premium_price) =
+                    calc_weighted_value_for_balance(
+                        balance,
+                        &bank,
+                        &price_adapter_result,
+                        requirement_type,
+                        &reconciled_emode_config,
+                        &mut liq_cache,
+                        position_index,
+                        need_premium_price,
+                    )?;
+
+                let premium_leg_unpriceable = need_premium_price
+                    && (price_adapter_result.is_err() || premium_price <= I80F48::ZERO);
+                if premium_leg_unpriceable {
+                    if let Some(scratch) = premium_scratch.as_mut() {
+                        scratch.unpriceable_leg = true;
+                    }
+                }
+                (
+                    asset_val,
+                    liab_val,
+                    price,
+                    err_code,
+                    premium_price,
+                    premium_leg_unpriceable,
+                )
+            };
+
+        // Receivership start: mark slots whose collateral backs maintenance health (see
+        // `receivership_withdraw_allowed`).
+        if let Some(cache) = liq_cache.as_mut() {
+            if matches!(requirement_type, RequirementType::Maintenance)
+                && !balance.is_empty(BalanceSide::Assets)
+                && matches!(bank.config.risk_tier, RiskTier::Collateral)
+                && bank.get_asset_weight(requirement_type, &reconciled_emode_config) > I80F48::ZERO
+            {
+                cache.record_receivership_collateral(balance_index);
+            }
+        }
 
         if emode_possible && !balance.is_empty(BalanceSide::Assets) {
             collateral_seen = true;
@@ -1236,8 +1435,11 @@ pub fn get_health_components<'info>(
         if err_code != 0 && first_err_index == NO_INDEX_FOUND {
             first_err_index = position_index;
             if let Some(cache) = health_cache.as_mut() {
-                cache.err_index = position_index as u8;
-                cache.internal_err = err_code;
+                // Multiple health passes may share a cache; preserve the first ignored error.
+                if cache.internal_err == 0 {
+                    cache.err_index = position_index as u8;
+                    cache.internal_err = err_code;
+                }
             }
         }
 
@@ -1259,7 +1461,7 @@ pub fn get_health_components<'info>(
                 &bank,
                 premium_price,
                 balance_index,
-                leg_unpriceable,
+                premium_leg_unpriceable,
             )?;
         }
 
@@ -1309,9 +1511,38 @@ pub fn get_health_components<'info>(
                 cache.liability_value_equity = total_liabilities.into();
             }
         }
+        cache.set_computed(requirement_type);
     }
 
     Ok((total_assets, total_liabilities))
+}
+
+/// Preserve the existing raw-initial-weight rule while allowing a balance that backed the
+/// account's maintenance health at the start of this receivership.
+pub fn receivership_withdraw_allowed(
+    account: &MarginfiAccount,
+    bank_key: &Pubkey,
+    bank: &Bank,
+) -> bool {
+    if !account.get_flag(ACCOUNT_IN_RECEIVERSHIP)
+        || I80F48::from(bank.config.asset_weight_init) != I80F48::ZERO
+    {
+        return true;
+    }
+    // Defence in depth: markers are rewritten at start and cleared at end, so the start origin is
+    // not strictly needed. Requiring it ties a marker to the cache start_receivership stamped.
+    // NOTE: any ordinary `set_health_cache` mid-receivership clears that origin, which would make
+    // marked zero-weight collateral unseizable again (fails closed).
+    let cache = &account.health_cache;
+    (cache.has_receivership_origin(ReceivershipCacheOrigin::Liquidation)
+        || cache.has_receivership_origin(ReceivershipCacheOrigin::Deleverage))
+        && account
+            .lending_account
+            .get_balance(bank_key)
+            .is_some_and(|balance| {
+                matches!(balance.get_side(), Some(BalanceSide::Assets))
+                    && balance.is_receivership_collateral()
+            })
 }
 
 /// Returns the total assets and liabilities restricted to the provided set of balance tags.
@@ -1335,6 +1566,7 @@ pub fn get_tagged_account_health_components<'info>(
         remaining_ais,
         false,
         RequirementType::Equity,
+        None,
         None,
     )
     .reconcile();
@@ -1386,7 +1618,7 @@ pub fn get_tagged_account_health_components<'info>(
 
         let (asset_val, liab_val) = {
             let price_adapter_result =
-                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock, false);
+                OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
@@ -1525,8 +1757,11 @@ pub fn check_account_bankrupt<'info>(
 
     let has_liabilities = equity_liabs > I80F48::ZERO;
     let below_bankruptcy_threshold = equity_assets < BANKRUPT_THRESHOLD;
-    let liabilities_exceed_assets = equity_liabs > equity_assets;
-    let is_bankrupt = has_liabilities && below_bankruptcy_threshold && liabilities_exceed_assets;
+    // Disabled accounts stay bankruptable: after one leg is settled, the remaining debt can drop
+    // below the leftover (sub-$0.10) collateral, and a disabled account can't repay it.
+    let is_bankrupt = has_liabilities
+        && below_bankruptcy_threshold
+        && (equity_liabs > equity_assets || marginfi_account.get_flag(ACCOUNT_DISABLED));
 
     if !is_bankrupt {
         return err!(MarginfiError::AccountNotBankrupt);
@@ -1877,9 +2112,36 @@ fn calc_weighted_value_for_balance(
     }
 }
 
+fn has_zero_effective_asset_weight(
+    balance: &Balance,
+    bank: &Bank,
+    requirement: RequirementType,
+    emode: &ReconciledEmodeConfig,
+) -> bool {
+    if !matches!(balance.get_side(), Some(BalanceSide::Assets)) {
+        return false;
+    }
+
+    bank.config.risk_tier == RiskTier::Isolated
+        || bank.get_asset_weight(requirement, emode) == I80F48::ZERO
+}
+
+fn read_premium_price_zero_if_unavailable(
+    feed: &OraclePriceFeedAdapter,
+    price_type: OraclePriceType,
+    need_premium_price: bool,
+) -> I80F48 {
+    if !need_premium_price {
+        return I80F48::ZERO;
+    }
+    // Keep the permissive confidence check, but leave its haircut out of the premium mix.
+    feed.get_price_and_confidence_of_type(price_type, u32::MAX)
+        .map(|price| price.price)
+        .unwrap_or(I80F48::ZERO)
+}
+
 /// Calculate weighted asset value (standalone version for heap reuse). Returns
-/// `(value, health_price, premium_price, err_code)`; `premium_price` is ZERO unless
-/// `need_premium_price`.
+/// `(value, health_price, premium_price, oracle_err_code)`.
 #[inline(always)]
 fn calc_weighted_asset_value_standalone(
     balance: &Balance,
@@ -1894,73 +2156,25 @@ fn calc_weighted_asset_value_standalone(
     match bank.config.risk_tier {
         RiskTier::Collateral => {
             // Paused/ReduceOnly banks should not be counted as collateral for Initial checks —
-            // for HEALTH. The premium scratch still counts this collateral, so its (biased,
-            // same-as-health) price is derived even on this early exit.
+            // for HEALTH. The premium scratch still counts this collateral, so its unhaircutted
+            // price is derived even on this early exit.
             if matches!(
-                (bank.config.operational_state, requirement_type),
+                (bank.cb_effective_operational_state(), requirement_type),
                 (
                     BankOperationalState::Paused | BankOperationalState::ReduceOnly,
                     RequirementType::Initial
                 )
             ) {
                 debug!("Paused/ReduceOnly bank assets worth 0 for Initial margin");
-                // Premium weighting only: health never prices this leg, so a wide confidence
-                // band must not revert the instruction. The bias still haircuts by the
-                // interval, capped at 5% of price.
-                let premium_price = match (need_premium_price, price_adapter_result) {
-                    (true, Ok(feed)) => feed.get_price_of_type_ignore_conf(
+                // Health never prices this leg; derive its unbiased premium price here.
+                let premium_price = match price_adapter_result {
+                    Ok(feed) => read_premium_price_zero_if_unavailable(
+                        feed,
                         requirement_type.get_oracle_price_type(),
-                        Some(PriceBias::Low),
-                    )?,
+                        need_premium_price,
+                    ),
                     // Err: caller marks `unpriceable_leg`; zero weight is never consumed.
-                    _ => I80F48::ZERO,
-                };
-                return Ok((I80F48::ZERO, I80F48::ZERO, premium_price, 0));
-            }
-
-            // Extract error code if oracle failed
-            let err_code = match price_adapter_result {
-                Ok(_) => 0,
-                Err(e) => match e {
-                    anchor_lang::error::Error::AnchorError(inner) => {
-                        inner.as_ref().error_code_number
-                    }
-                    anchor_lang::error::Error::ProgramError(inner) => {
-                        match inner.as_ref().program_error {
-                            ProgramError::Custom(code) => code,
-                            _ => MarginfiError::InternalLogicError as u32,
-                        }
-                    }
-                },
-            };
-
-            // Skip stale oracles for Initial requirement
-            if matches!(
-                (price_adapter_result, requirement_type),
-                (&Err(_), RequirementType::Initial)
-            ) {
-                debug!("Skipping stale oracle");
-                return Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO, err_code));
-            }
-
-            let price_feed = price_adapter_result
-                .as_ref()
-                .map_err(|_| error!(MarginfiError::from(err_code)))?;
-
-            // Worth nothing for new borrows, but keeps Maintenance value for liquidation. As with
-            // Paused/ReduceOnly above, the premium scratch still counts this collateral.
-            if !price_feed.has_borrow_power()
-                && matches!(requirement_type, RequirementType::Initial)
-            {
-                debug!("Bank without borrow power is worth 0 for Initial margin");
-                // Same as the Paused/ReduceOnly exit: premium-only read, confidence ignored.
-                let premium_price = if need_premium_price {
-                    price_feed.get_price_of_type_ignore_conf(
-                        requirement_type.get_oracle_price_type(),
-                        Some(PriceBias::Low),
-                    )?
-                } else {
-                    I80F48::ZERO
+                    Err(_) => I80F48::ZERO,
                 };
                 return Ok((I80F48::ZERO, I80F48::ZERO, premium_price, 0));
             }
@@ -1968,25 +2182,71 @@ fn calc_weighted_asset_value_standalone(
             // Determine asset weight (bank default, cross-asset e-mode, or same-asset e-mode)
             let mut asset_weight = bank.get_asset_weight(requirement_type, reconciled_emode_config);
 
-            let oracle_price_type = requirement_type.get_oracle_price_type();
-            let lower_price = if let Some(cache) = liq_cache.as_mut() {
-                let price_with_confidence = price_feed.get_price_and_confidence_of_type(
-                    oracle_price_type,
-                    bank.config.oracle_max_confidence,
-                )?;
-                cache.record(requirement_type, position_index, price_with_confidence);
-                apply_price_bias(price_with_confidence, PriceBias::Low)?
-            } else {
-                price_feed.get_price_of_type(
-                    oracle_price_type,
-                    Some(PriceBias::Low),
-                    bank.config.oracle_max_confidence,
-                )?
+            // Captured liquidation prices must stay valid.
+            let may_soft_zero_unusable_oracle = asset_weight == I80F48::ZERO && liq_cache.is_none();
+
+            // Extract error code if oracle failed
+            let oracle_err_code = match price_adapter_result {
+                Ok(_) => 0,
+                Err(e) => crate::errors::extract_anchor_error_code(e),
             };
-            // Premium weights reuse the biased health price — accepted rate skew, see the
-            // premium module docs.
+
+            // Ignore oracle load failures for Initial health or zero-weight collateral.
+            if price_adapter_result.is_err()
+                && (matches!(requirement_type, RequirementType::Initial)
+                    || may_soft_zero_unusable_oracle)
+            {
+                debug!("Skipping unusable oracle");
+                return Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO, oracle_err_code));
+            }
+
+            let price_feed = price_adapter_result
+                .as_ref()
+                .map_err(|_| error!(MarginfiError::from(oracle_err_code)))?;
+
+            // Worth nothing for new borrows, but keeps Maintenance value for liquidation. As with
+            // Paused/ReduceOnly above, the premium scratch still counts this collateral.
+            if !price_feed.has_borrow_power()
+                && matches!(requirement_type, RequirementType::Initial)
+            {
+                debug!("Bank without borrow power is worth 0 for Initial margin");
+                let premium_price = read_premium_price_zero_if_unavailable(
+                    price_feed,
+                    requirement_type.get_oracle_price_type(),
+                    need_premium_price,
+                );
+                return Ok((I80F48::ZERO, I80F48::ZERO, premium_price, 0));
+            }
+
+            let oracle_price_type = requirement_type.get_oracle_price_type();
+            let price_result = price_feed
+                .get_price_and_confidence_of_type(
+                    oracle_price_type,
+                    bank.config.oracle_max_confidence,
+                )
+                .and_then(|price| {
+                    let lower_price = apply_price_bias(price, PriceBias::Low)?;
+                    Ok((price, lower_price))
+                });
+            let (price_with_confidence, lower_price) = match price_result {
+                Ok(prices) => prices,
+                Err(err) if may_soft_zero_unusable_oracle => {
+                    let oracle_err_code = crate::errors::extract_anchor_error_code(&err);
+                    let premium_price = read_premium_price_zero_if_unavailable(
+                        price_feed,
+                        oracle_price_type,
+                        need_premium_price,
+                    );
+                    return Ok((I80F48::ZERO, I80F48::ZERO, premium_price, oracle_err_code));
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(cache) = liq_cache.as_mut() {
+                cache.record(requirement_type, position_index, price_with_confidence);
+            }
+            // Confidence haircuts must not change the premium collateral mix.
             let premium_price = if need_premium_price {
-                lower_price
+                price_with_confidence.price
             } else {
                 I80F48::ZERO
             };
@@ -2093,7 +2353,8 @@ impl LendingAccountImpl for LendingAccount {
 
     fn sort_balances(&mut self) {
         // Sort all balances in descending order by bank_pk
-        self.balances.sort_by(|a, b| b.bank_pk.cmp(&a.bank_pk));
+        self.balances
+            .sort_by_key(|balance| core::cmp::Reverse(balance.bank_pk));
     }
 
     /// Finds n free tags for new orders, starting with newer ones first
@@ -2179,9 +2440,100 @@ impl BalanceImpl for Balance {
     }
 }
 
+fn clear_stale_order_tag(balance: &mut Balance, side_before: Option<BalanceSide>) {
+    let side_after = balance.get_side();
+    if side_after.is_none() || side_after != side_before {
+        balance.tag = 0;
+    }
+}
+
 pub struct BankAccountWrapper<'a> {
     pub balance: &'a mut Balance,
     pub bank: &'a mut Bank,
+}
+
+/// Snapshot a bank's position costs. Integration and staked classifications take precedence
+/// over the oracle classification.
+pub fn position_cost_flags(bank: &Bank) -> u8 {
+    let mut flags = BALANCE_COST_INITIALIZED;
+    if is_integration_asset_tag(bank.config.asset_tag) || bank.config.asset_tag == ASSET_TAG_STAKED
+    {
+        flags |= BALANCE_VERY_COSTLY;
+    } else {
+        // Exhaustive on purpose: a new oracle setup must pick its cost tier here.
+        flags |= match bank.config.oracle_setup {
+            OracleSetup::None
+            | OracleSetup::PythLegacy
+            | OracleSetup::SwitchboardV2
+            | OracleSetup::PythPushOracle
+            | OracleSetup::SwitchboardPull
+            | OracleSetup::Fixed
+            | OracleSetup::Scope => 0,
+            OracleSetup::PythMSOL
+            | OracleSetup::PythLST
+            | OracleSetup::PTPyth
+            | OracleSetup::PTFixed => BALANCE_SOMEWHAT_COSTLY,
+            // Integration and staked oracles, normally classified by the asset tag above
+            OracleSetup::StakedWithPythPush
+            | OracleSetup::KaminoPythPush
+            | OracleSetup::KaminoSwitchboardPull
+            | OracleSetup::DriftPythPull
+            | OracleSetup::DriftSwitchboardPull
+            | OracleSetup::SolendPythPull
+            | OracleSetup::SolendSwitchboardPull
+            | OracleSetup::FixedKamino
+            | OracleSetup::FixedDrift
+            | OracleSetup::JuplendPythPull
+            | OracleSetup::JuplendSwitchboardPull
+            | OracleSetup::FixedJuplend
+            | OracleSetup::KaminoMSOL
+            | OracleSetup::JuplendMSOL
+            | OracleSetup::KaminoLST
+            | OracleSetup::JuplendLST
+            | OracleSetup::ScopeKamino
+            | OracleSetup::ScopeJuplend => BALANCE_VERY_COSTLY,
+        };
+    }
+    if bank.get_flag(CIRCUIT_BREAKER_ENABLED) {
+        flags |= BALANCE_CIRCUIT_BREAKER;
+    }
+    flags
+}
+
+/// Uninitialized legacy balances count at the base cost until backfilled.
+pub fn position_cost(flags: u8) -> u32 {
+    let cost = if flags & BALANCE_VERY_COSTLY != 0 {
+        POSITION_VERY_COSTLY
+    } else if flags & BALANCE_SOMEWHAT_COSTLY != 0 {
+        POSITION_SOMEWHAT_COSTLY
+    } else {
+        POSITION_BASE_COST
+    };
+    let breaker = if flags & BALANCE_CIRCUIT_BREAKER != 0 {
+        POSITION_CIRCUIT_BREAKER_SURCHARGE
+    } else {
+        0
+    };
+    cost + breaker
+}
+
+pub fn check_position_cost_budget(lending_account: &LendingAccount, bank: &Bank) -> MarginfiResult {
+    let current_cost: u32 = lending_account
+        .balances
+        .iter()
+        .filter(|balance| balance.is_active())
+        .map(|balance| position_cost(balance.flags))
+        .sum();
+    check!(
+        current_cost + position_cost(position_cost_flags(bank)) <= POSITION_COST_BUDGET,
+        MarginfiError::PositionCostBudgetExceeded
+    );
+    Ok(())
+}
+
+/// Refresh only cost flags, preserving unrelated flags such as receivership eligibility.
+pub fn refresh_balance_cost_flags(balance: &mut Balance, bank: &Bank) {
+    balance.flags = (balance.flags & !BALANCE_COST_FLAGS) | position_cost_flags(bank);
 }
 
 impl<'a> BankAccountWrapper<'a> {
@@ -2222,6 +2574,7 @@ impl<'a> BankAccountWrapper<'a> {
                 Ok(Self { balance, bank })
             }
             None => {
+                check_position_cost_budget(lending_account, bank)?;
                 // Enforce the costly-position limit before creating a new one. Integration and
                 // staked balances both cost 3-5 remaining accounts each against a 64-account
                 // transaction, and they never mix on one account, so one shared cap covers both.
@@ -2256,7 +2609,8 @@ impl<'a> BankAccountWrapper<'a> {
                     liability_shares: I80F48::ZERO.into(),
                     premium_outstanding: I80F48::ZERO.into(),
                     last_update: Clock::get()?.unix_timestamp as u64,
-                    _padding: [0; 1],
+                    flags: position_cost_flags(bank),
+                    _padding: [0; 7],
                 };
 
                 Ok(Self {
@@ -2539,7 +2893,7 @@ impl<'a> BankAccountWrapper<'a> {
     /// * A liability might still have dust asset shares. Pass what is leftover in
     ///   `insurance_fee_amount` so the shares are not orphaned but rather added to insurance.
     /// * Assets that still have a dust-liability will transform those dust shares into bad debt.
-    fn close_balance_internal(
+    pub(crate) fn close_balance_internal(
         &mut self,
         in_receivership: bool,
         insurance_fee_amount: I80F48,
@@ -2601,6 +2955,7 @@ impl<'a> BankAccountWrapper<'a> {
 
         let balance = &mut self.balance;
         let bank = &mut self.bank;
+        let side_before = balance.get_side();
         // Record if the balance was an asset/liability beforehand
         let had_assets =
             I80F48::from(balance.asset_shares).is_positive_with_tolerance(ZERO_AMOUNT_THRESHOLD);
@@ -2711,6 +3066,8 @@ impl<'a> BankAccountWrapper<'a> {
             balance.write_off_premium();
         }
 
+        clear_stale_order_tag(balance, side_before);
+
         let share_amount = match operation_type {
             BalanceIncreaseType::RepayOnly => liability_shares_decrease,
             BalanceIncreaseType::Any
@@ -2736,6 +3093,7 @@ impl<'a> BankAccountWrapper<'a> {
 
         let balance = &mut self.balance;
         let bank = &mut self.bank;
+        let side_before = balance.get_side();
         let had_assets =
             I80F48::from(balance.asset_shares).is_positive_with_tolerance(ZERO_AMOUNT_THRESHOLD);
         let had_liabs = I80F48::from(balance.liability_shares)
@@ -2844,6 +3202,8 @@ impl<'a> BankAccountWrapper<'a> {
             bank.decrement_borrowing_position_count();
         }
 
+        clear_stale_order_tag(balance, side_before);
+
         let share_amount = match operation_type {
             BalanceDecreaseType::BorrowOnly | BalanceDecreaseType::BypassBorrowLimit => {
                 liability_shares_increase
@@ -2860,8 +3220,264 @@ mod test {
     use super::*;
     use bytemuck::Zeroable;
     use fixed_macro::types::I80F48;
-    use marginfi_type_crate::types::basis_to_u32;
-    use solana_program::program_stubs::{set_syscall_stubs, SyscallStubs};
+    use marginfi_type_crate::types::{
+        basis_to_u32, ReconciledEmodeEntry, ACCOUNT_IN_DELEVERAGE, ENGINE_OK, ORACLE_OK,
+    };
+
+    #[test]
+    fn finalize_health_cache_sets_engine_and_oracle_ok_and_keeps_other_flags() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_emode_boosted(true);
+        cache.set_computed(RequirementType::Maintenance);
+        let flags_before = cache.flags;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert_eq!(cache.timestamp, 123);
+        assert_eq!(cache.program_version, PROGRAM_VERSION);
+        assert_eq!(cache.flags, flags_before | ENGINE_OK | ORACLE_OK);
+    }
+
+    #[test]
+    fn finalize_health_cache_clears_oracle_ok_after_an_ignored_oracle_error() {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache.set_oracle_ok(true);
+        // Any nonzero code: a stale asset oracle the pass valued at zero.
+        cache.internal_err = 6007;
+
+        finalize_health_cache(&mut cache, 123).unwrap();
+
+        assert!(cache.is_engine_ok());
+        assert!(!cache.is_oracle_ok());
+    }
+
+    #[test]
+    fn finalize_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut cache = HealthCache::zeroed();
+
+        assert!(finalize_health_cache(&mut cache, 123).is_err());
+        assert!(!cache.is_engine_ok());
+        assert_eq!(cache.timestamp, 0);
+    }
+
+    fn computed_cache() -> HealthCache {
+        let mut cache = HealthCache::zeroed();
+        cache.set_computed(RequirementType::Initial);
+        cache
+    }
+
+    #[test]
+    fn commit_health_cache_finalizes_writes_and_clears_receivership_origin() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut cache = computed_cache();
+        cache.set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+
+        commit_health_cache(&mut account, cache, 123).unwrap();
+
+        let written = account.health_cache;
+        assert_eq!(written.timestamp, 123);
+        assert_eq!(written.program_version, PROGRAM_VERSION);
+        assert!(written.is_engine_ok());
+        assert!(written.is_computed(RequirementType::Initial));
+        assert!(!written.has_receivership_origin(ReceivershipCacheOrigin::Liquidation));
+    }
+
+    #[test]
+    fn commit_health_cache_skips_the_write_in_a_flashloan() {
+        let mut account = MarginfiAccount::zeroed();
+        account.account_flags |= ACCOUNT_IN_FLASHLOAN;
+
+        // Even a cache with nothing computed is fine here: nothing is finalized or written.
+        commit_health_cache(&mut account, HealthCache::zeroed(), 123).unwrap();
+        commit_health_cache(&mut account, computed_cache(), 123).unwrap();
+
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_write_during_receivership() {
+        let mut account = MarginfiAccount::zeroed();
+        let mut start_cache = computed_cache();
+        start_cache.timestamp = 7;
+        account
+            .set_receivership_start_health_cache(start_cache, ReceivershipCacheOrigin::Deleverage);
+        account.account_flags |= ACCOUNT_IN_RECEIVERSHIP;
+
+        assert!(commit_health_cache(&mut account, computed_cache(), 123).is_err());
+
+        // The start-of-receivership cache, and its provenance, survive.
+        assert_eq!(account.health_cache.timestamp, 7);
+        assert!(account
+            .health_cache
+            .has_receivership_origin(ReceivershipCacheOrigin::Deleverage));
+    }
+
+    #[test]
+    fn commit_health_cache_rejects_a_cache_with_nothing_computed() {
+        let mut account = MarginfiAccount::zeroed();
+
+        assert!(commit_health_cache(&mut account, HealthCache::zeroed(), 123).is_err());
+        assert_eq!(account.health_cache, HealthCache::zeroed());
+    }
+
+    #[test]
+    fn position_cost_classifies_bank_and_refreshes_only_cost_flags() {
+        let mut bank = Bank::zeroed();
+        assert_eq!(position_cost(position_cost_flags(&bank)), 60_000);
+        for setup in [
+            OracleSetup::PythLST,
+            OracleSetup::PTPyth,
+            OracleSetup::PTFixed,
+            OracleSetup::PythMSOL,
+        ] {
+            bank.config.oracle_setup = setup;
+            assert_eq!(position_cost(position_cost_flags(&bank)), 120_000);
+        }
+        for tag in [
+            ASSET_TAG_KAMINO,
+            ASSET_TAG_DRIFT,
+            ASSET_TAG_SOLEND,
+            ASSET_TAG_JUPLEND,
+            ASSET_TAG_STAKED,
+        ] {
+            bank.config.asset_tag = tag;
+            // The integration tier takes precedence over the oracle tier.
+            assert_eq!(position_cost(position_cost_flags(&bank)), 180_000);
+        }
+        assert_eq!(
+            position_cost(BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY),
+            180_000
+        );
+        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
+        let mut balance = Balance::empty_deactivated();
+        balance.set_receivership_collateral(true);
+        refresh_balance_cost_flags(&mut balance, &bank);
+        assert_eq!(position_cost(balance.flags), 200_000);
+        assert!(balance.is_receivership_collateral());
+        assert_ne!(balance.flags & BALANCE_COST_INITIALIZED, 0);
+
+        bank.config.asset_tag = ASSET_TAG_DEFAULT;
+        bank.config.oracle_setup = OracleSetup::Fixed;
+        bank.update_flag(false, CIRCUIT_BREAKER_ENABLED);
+        refresh_balance_cost_flags(&mut balance, &bank);
+        assert_eq!(position_cost(balance.flags), 60_000);
+        assert!(balance.is_receivership_collateral());
+        assert_eq!(
+            balance.flags
+                & (BALANCE_SOMEWHAT_COSTLY | BALANCE_VERY_COSTLY | BALANCE_CIRCUIT_BREAKER),
+            0
+        );
+    }
+
+    #[test]
+    fn position_budget_enforces_boundaries_and_grandfathers_existing_balances() {
+        let mut account = LendingAccount::zeroed();
+        let mut bank = Bank::zeroed();
+        for balance in account.balances.iter_mut().take(15) {
+            balance.active = 1; // Legacy uninitialized balances count 60k each.
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok());
+
+        bank.config.oracle_setup = OracleSetup::PTPyth;
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        for balance in account.balances.iter_mut().take(10) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 1.32M
+        account.balances[10].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[10], &bank);
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.44M
+
+        let existing_key = Pubkey::new_unique();
+        account.balances[0].bank_pk = existing_key;
+        assert!(BankAccountWrapper::find_or_create(&existing_key, &mut bank, &mut account).is_ok());
+        assert!(
+            BankAccountWrapper::find_or_create(&Pubkey::new_unique(), &mut bank, &mut account)
+                .is_err()
+        );
+
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        bank.config.asset_tag = ASSET_TAG_KAMINO;
+        bank.update_flag(true, CIRCUIT_BREAKER_ENABLED);
+        for balance in account.balances.iter_mut().take(6) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // exactly 1.4M
+        account.balances[6].active = 1;
+        refresh_balance_cost_flags(&mut account.balances[6], &bank);
+        bank.config.asset_tag = ASSET_TAG_DEFAULT;
+        bank.config.oracle_setup = OracleSetup::Fixed;
+        assert!(check_position_cost_budget(&account, &bank).is_err()); // 1.48M
+
+        for balance in account.balances.iter_mut() {
+            *balance = Balance::empty_deactivated();
+        }
+        for balance in account.balances.iter_mut().take(15) {
+            balance.active = 1;
+            refresh_balance_cost_flags(balance, &bank);
+        }
+        assert!(check_position_cost_budget(&account, &bank).is_ok()); // 16 x 80k
+    }
+
+    #[test]
+    fn receivership_withdraw_uses_current_start_marker_for_the_asset_balance() {
+        let mut account = MarginfiAccount::zeroed();
+        let bank = Bank::zeroed();
+        let key = Pubkey::new_unique();
+        let other_key = Pubkey::new_unique();
+        let balance = &mut account.lending_account.balances[8];
+        balance.set_active(true);
+        balance.bank_pk = key;
+        balance.asset_shares = I80F48::ONE.into();
+        balance.flags = 2;
+        balance.set_receivership_collateral(true);
+
+        // A stale marker is ignored without the current receivership-start cache.
+        account.set_flag(ACCOUNT_IN_RECEIVERSHIP, false);
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+        account
+            .health_cache
+            .set_receivership_origin(ReceivershipCacheOrigin::Liquidation);
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+        assert!(!receivership_withdraw_allowed(&account, &other_key, &bank));
+        account
+            .health_cache
+            .set_receivership_origin(ReceivershipCacheOrigin::Deleverage);
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+
+        // Sorting preserves the marker with the bank, and cleanup preserves unrelated bits.
+        account.lending_account.sort_balances();
+        assert!(receivership_withdraw_allowed(&account, &key, &bank));
+        let balance = account
+            .lending_account
+            .balances
+            .iter_mut()
+            .find(|balance| balance.is_active() && balance.bank_pk == key)
+            .unwrap();
+        balance.set_receivership_collateral(false);
+        assert_eq!(balance.flags, 2);
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+
+        let balance = account
+            .lending_account
+            .balances
+            .iter_mut()
+            .find(|balance| balance.is_active() && balance.bank_pk == key)
+            .unwrap();
+        balance.set_receivership_collateral(true);
+        balance.close().unwrap();
+        assert!(!balance.is_receivership_collateral());
+        assert!(!receivership_withdraw_allowed(&account, &key, &bank));
+    }
+
+    use anchor_lang::compat::solana_sysvar::program_stubs::{set_syscall_stubs, SyscallStubs};
     use std::cell::Cell;
 
     thread_local! {
@@ -2934,6 +3550,618 @@ mod test {
         bank.config.liability_weight_maint = liab_weight.into();
         bank.update_flag(true, BANK_SAME_ASSET_EMODE_ELIGIBLE);
         bank
+    }
+
+    const BOOSTED_COLLATERAL_EMODE_TAG: u16 = 42;
+
+    fn emode_config_boosting_tag(weight: I80F48) -> ReconciledEmodeConfig {
+        let mut config = ReconciledEmodeConfig {
+            count: 1,
+            ..Default::default()
+        };
+        config.entries[0] = ReconciledEmodeEntry {
+            collateral_bank_emode_tag: BOOSTED_COLLATERAL_EMODE_TAG,
+            flags: 0,
+            asset_weight: weight,
+        };
+        config
+    }
+
+    fn fixed_price_bank_and_asset_balance(init: I80F48, maint: I80F48) -> (Bank, Balance) {
+        let mut bank = Bank::zeroed();
+        bank.config.risk_tier = RiskTier::Collateral;
+        bank.config.operational_state = BankOperationalState::Operational;
+        bank.config.oracle_setup = OracleSetup::Fixed;
+        bank.config.fixed_price = I80F48!(10).into();
+        bank.config.asset_weight_init = init.into();
+        bank.config.asset_weight_maint = maint.into();
+        bank.asset_share_value = I80F48::ONE.into();
+        bank.mint_decimals = 0;
+        let mut balance = Balance::empty_deactivated();
+        balance.set_active(true);
+        balance.asset_shares = I80F48!(1).into();
+        (bank, balance)
+    }
+
+    fn eval_weighted_asset_capturing_cache(
+        bank: &Bank,
+        balance: &Balance,
+        feed: &MarginfiResult<OraclePriceFeedAdapter>,
+        requirement: RequirementType,
+        emode: &ReconciledEmodeConfig,
+        capture_liquidation_cache: bool,
+        needs_premium_price: bool,
+    ) -> (
+        MarginfiResult<(I80F48, I80F48, I80F48, u32)>,
+        LiquidationPriceCache,
+    ) {
+        let mut cache = LiquidationPriceCache::default();
+        let result = {
+            let mut cache_ref = if capture_liquidation_cache {
+                Some(&mut cache)
+            } else {
+                None
+            };
+            calc_weighted_asset_value_standalone(
+                balance,
+                bank,
+                feed,
+                requirement,
+                emode,
+                &mut cache_ref,
+                0,
+                needs_premium_price,
+            )
+        };
+        (result, cache)
+    }
+
+    fn eval_weighted_asset(
+        bank: &Bank,
+        balance: &Balance,
+        feed: &MarginfiResult<OraclePriceFeedAdapter>,
+        requirement: RequirementType,
+        emode: &ReconciledEmodeConfig,
+        capture_liquidation_cache: bool,
+        needs_premium_price: bool,
+    ) -> MarginfiResult<(I80F48, I80F48, I80F48, u32)> {
+        eval_weighted_asset_capturing_cache(
+            bank,
+            balance,
+            feed,
+            requirement,
+            emode,
+            capture_liquidation_cache,
+            needs_premium_price,
+        )
+        .0
+    }
+
+    fn stale_oracle_result() -> MarginfiResult<OraclePriceFeedAdapter> {
+        Err(error!(MarginfiError::PythPushStalePrice))
+    }
+
+    fn confidence_breach_oracle_result() -> MarginfiResult<OraclePriceFeedAdapter> {
+        Err(error!(MarginfiError::OracleMaxConfidenceExceeded))
+    }
+
+    fn healthy_fixed_oracle_result(bank: &Bank) -> MarginfiResult<OraclePriceFeedAdapter> {
+        OraclePriceFeedAdapter::try_from_bank(bank, &[], &Clock::default())
+    }
+
+    struct OracleFailureCase {
+        name: &'static str,
+        weight_init: I80F48,
+        weight_maint: I80F48,
+        requirement: RequirementType,
+        with_emode_boost: bool,
+        capture_liquidation_cache: bool,
+        oracle_result_fn: fn() -> MarginfiResult<OraclePriceFeedAdapter>,
+        expected_error: MarginfiError,
+        expect_soft_zero: bool,
+        needs_premium_price: bool,
+    }
+
+    #[test]
+    fn oracle_failure_policy_matrix() {
+        use RequirementType::{Equity, Initial, Maintenance};
+
+        let zero = I80F48::ZERO;
+        let half_weight = I80F48!(0.5);
+        let no_emode_config = ReconciledEmodeConfig::default();
+        let boosted_emode_config = emode_config_boosting_tag(half_weight);
+
+        let cases = [
+            OracleFailureCase {
+                name: "zero weight, Maintenance, stale, premium price needed",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Maintenance,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: true,
+                needs_premium_price: true,
+            },
+            OracleFailureCase {
+                name: "zero weight, Maintenance, stale",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Maintenance,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: true,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "zero weight, Initial, adapter confidence error",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Initial,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: confidence_breach_oracle_result,
+                expected_error: MarginfiError::OracleMaxConfidenceExceeded,
+                expect_soft_zero: true,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "positive weight, Initial, stale (existing soft-zero)",
+                weight_init: half_weight,
+                weight_maint: half_weight,
+                requirement: Initial,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: true,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "positive weight, Maintenance",
+                weight_init: half_weight,
+                weight_maint: half_weight,
+                requirement: Maintenance,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: false,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "zero Initial only, Maintenance",
+                weight_init: zero,
+                weight_maint: half_weight,
+                requirement: Maintenance,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: false,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "e-mode boost, Maintenance",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Maintenance,
+                with_emode_boost: true,
+                capture_liquidation_cache: false,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: false,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "Equity, adapter confidence error",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Equity,
+                with_emode_boost: false,
+                capture_liquidation_cache: false,
+                oracle_result_fn: confidence_breach_oracle_result,
+                expected_error: MarginfiError::OracleMaxConfidenceExceeded,
+                expect_soft_zero: false,
+                needs_premium_price: false,
+            },
+            OracleFailureCase {
+                name: "receivership capture",
+                weight_init: zero,
+                weight_maint: zero,
+                requirement: Maintenance,
+                with_emode_boost: false,
+                capture_liquidation_cache: true,
+                oracle_result_fn: stale_oracle_result,
+                expected_error: MarginfiError::PythPushStalePrice,
+                expect_soft_zero: false,
+                needs_premium_price: false,
+            },
+        ];
+
+        for case in cases {
+            let (mut bank, balance) =
+                fixed_price_bank_and_asset_balance(case.weight_init, case.weight_maint);
+            let emode = if case.with_emode_boost {
+                bank.emode.emode_tag = BOOSTED_COLLATERAL_EMODE_TAG;
+                &boosted_emode_config
+            } else {
+                &no_emode_config
+            };
+            let feed_result = (case.oracle_result_fn)();
+            assert!(feed_result.is_err(), "{}: test feed must fail", case.name);
+            let expected_code = u32::from(case.expected_error);
+            let result = eval_weighted_asset(
+                &bank,
+                &balance,
+                &feed_result,
+                case.requirement,
+                emode,
+                case.capture_liquidation_cache,
+                case.needs_premium_price,
+            );
+            let name = case.name;
+            if case.expect_soft_zero {
+                let (value, health_price, premium_price, oracle_err_code) =
+                    result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert_eq!(
+                    (value, health_price, premium_price),
+                    (zero, zero, zero),
+                    "{name}"
+                );
+                assert_eq!(oracle_err_code, expected_code, "{name}: err_code");
+            } else {
+                let err = result.expect_err(name);
+                assert_eq!(
+                    crate::errors::extract_anchor_error_code(&err),
+                    expected_code,
+                    "{name}: error"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_weight_asset_with_healthy_oracle_keeps_price() {
+        let (bank, balance) = fixed_price_bank_and_asset_balance(I80F48::ZERO, I80F48::ZERO);
+        let feed = healthy_fixed_oracle_result(&bank);
+        for (capture, premium) in [(false, false), (false, true), (true, false)] {
+            let (result, cache) = eval_weighted_asset_capturing_cache(
+                &bank,
+                &balance,
+                &feed,
+                RequirementType::Maintenance,
+                &ReconciledEmodeConfig::default(),
+                capture,
+                premium,
+            );
+            let (value, health_price, premium_price, oracle_err_code) = result.unwrap();
+            assert_eq!(value, I80F48::ZERO);
+            if capture {
+                assert!(health_price > I80F48::ZERO);
+            } else {
+                assert_eq!(health_price, I80F48!(10));
+            }
+            assert_eq!(
+                premium_price,
+                if premium { I80F48!(10) } else { I80F48::ZERO }
+            );
+            assert_eq!(oracle_err_code, 0);
+            if capture {
+                let _captured = cache
+                    .get_price(OraclePriceType::RealTime, 0)
+                    .expect("Maintenance price must be captured even at zero weight");
+            }
+        }
+    }
+
+    #[test]
+    fn premium_price_is_unbiased_while_health_keeps_the_band() {
+        use crate::state::price::{PythPushOraclePriceFeed, ScopePriceFeed};
+        use pyth_solana_receiver_sdk::price_update::{
+            PriceFeedMessage, PriceUpdateV2, VerificationLevel,
+        };
+
+        let update = PriceUpdateV2 {
+            write_authority: Pubkey::new_unique(),
+            verification_level: VerificationLevel::Full,
+            price_message: PriceFeedMessage {
+                feed_id: [0; 32],
+                price: 100,
+                conf: 1,
+                exponent: 0,
+                publish_time: 0,
+                prev_publish_time: 0,
+                ema_price: 100,
+                ema_conf: 1,
+            },
+            posted_slot: 0,
+        };
+        let mut data = Vec::new();
+        update.try_serialize(&mut data).unwrap();
+        let key = Pubkey::new_unique();
+        let owner = pyth_solana_receiver_sdk::id();
+        let mut lamports = 1;
+        let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut data, &owner, false);
+        let pyth = PythPushOraclePriceFeed::load_checked(&ai, &Clock::default(), 100).unwrap();
+        let feeds = [
+            OraclePriceFeedAdapter::Scope(ScopePriceFeed::new_for_tests(I80F48!(100), true)),
+            OraclePriceFeedAdapter::PythPushOracle(pyth),
+        ];
+        let (mut bank, balance) = fixed_price_bank_and_asset_balance(I80F48::ONE, I80F48::ONE);
+        bank.config.oracle_max_confidence = u32::MAX;
+        let emode = ReconciledEmodeConfig::default();
+
+        for feed in feeds {
+            let feed = Ok(feed);
+            for requirement in [RequirementType::Initial, RequirementType::Maintenance] {
+                let (result, cache) = eval_weighted_asset_capturing_cache(
+                    &bank,
+                    &balance,
+                    &feed,
+                    requirement,
+                    &emode,
+                    true,
+                    true,
+                );
+                let (value, health_price, premium_price, err_code) = result.unwrap();
+                assert_eq!(err_code, 0);
+                assert!(health_price < I80F48!(100));
+                assert_eq!(value, health_price);
+                assert_eq!(premium_price, I80F48!(100));
+
+                let cached = cache
+                    .get_price(requirement.get_oracle_price_type(), 0)
+                    .unwrap();
+                bank.cache.liquidation_price_rt = cached.price.into();
+                bank.cache.liquidation_price_rt_confidence = cached.confidence.into();
+                bank.cache.liquidation_price_twap = cached.price.into();
+                bank.cache.liquidation_price_twap_confidence = cached.confidence.into();
+                assert_eq!(
+                    calc_weighted_asset_value_cached_standalone(
+                        &balance,
+                        &bank,
+                        requirement,
+                        &emode
+                    )
+                    .unwrap(),
+                    (value, health_price, premium_price)
+                );
+
+                let (uncached, _, uncached_premium, _) =
+                    eval_weighted_asset(&bank, &balance, &feed, requirement, &emode, false, true)
+                        .unwrap();
+                assert_eq!(uncached, value);
+                assert_eq!(uncached_premium, premium_price);
+            }
+
+            bank.config.operational_state = BankOperationalState::ReduceOnly;
+            let (value, health_price, premium_price, _) = eval_weighted_asset(
+                &bank,
+                &balance,
+                &feed,
+                RequirementType::Initial,
+                &emode,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!((value, health_price), (I80F48::ZERO, I80F48::ZERO));
+            assert_eq!(premium_price, I80F48!(100));
+            bank.config.operational_state = BankOperationalState::Operational;
+        }
+    }
+
+    #[test]
+    fn extract_anchor_error_code_covers_all_error_variants() {
+        use anchor_lang::error::Error;
+        use anchor_lang::solana_program::program_error::ProgramError;
+        let anchor: Error = error!(MarginfiError::OracleMaxConfidenceExceeded);
+        assert_eq!(
+            crate::errors::extract_anchor_error_code(&anchor),
+            u32::from(MarginfiError::OracleMaxConfidenceExceeded)
+        );
+        let custom: Error = ProgramError::Custom(7731).into();
+        assert_eq!(crate::errors::extract_anchor_error_code(&custom), 7731);
+        let non_custom: Error = ProgramError::InvalidArgument.into();
+        assert_eq!(
+            crate::errors::extract_anchor_error_code(&non_custom),
+            u32::from(MarginfiError::InternalLogicError)
+        );
+    }
+
+    #[test]
+    fn cb_gate_resolves_known_weights_without_reconciling_emode() {
+        let account = MarginfiAccount::zeroed();
+        let group = MarginfiGroup::default();
+        for (risk_tier, weight, skip) in [
+            (RiskTier::Collateral, I80F48::ONE, false),
+            (RiskTier::Isolated, I80F48::ZERO, true),
+        ] {
+            let (mut bank, balance) = fixed_price_bank_and_asset_balance(weight, weight);
+            bank.config.risk_tier = risk_tier;
+            let mut emode_cache = None;
+            assert_eq!(
+                cb_gate_can_skip_leg(&account, &group, &[], &balance, &bank, &mut emode_cache),
+                skip
+            );
+            assert!(emode_cache.is_none());
+        }
+    }
+
+    #[test]
+    fn has_zero_effective_asset_weight_cases() {
+        let maint = RequirementType::Maintenance;
+        let no_boost = ReconciledEmodeConfig::default();
+        let (mut bank, mut balance) =
+            fixed_price_bank_and_asset_balance(I80F48::ZERO, I80F48::ZERO);
+        assert!(has_zero_effective_asset_weight(
+            &balance, &bank, maint, &no_boost
+        ));
+
+        bank.config.asset_weight_maint = I80F48!(0.4).into();
+        assert!(!has_zero_effective_asset_weight(
+            &balance, &bank, maint, &no_boost
+        ));
+        bank.config.asset_weight_maint = I80F48::ZERO.into();
+
+        balance.asset_shares = I80F48::ZERO.into();
+        balance.liability_shares = I80F48!(1).into();
+        assert!(!has_zero_effective_asset_weight(
+            &balance, &bank, maint, &no_boost
+        ));
+        balance.liability_shares = I80F48::ZERO.into();
+        balance.asset_shares = I80F48!(1).into();
+
+        bank.emode.emode_tag = BOOSTED_COLLATERAL_EMODE_TAG;
+        let boosted_emode_config = emode_config_boosting_tag(I80F48!(0.5));
+        assert!(!has_zero_effective_asset_weight(
+            &balance,
+            &bank,
+            maint,
+            &boosted_emode_config
+        ));
+
+        bank.config.risk_tier = RiskTier::Isolated;
+        assert!(has_zero_effective_asset_weight(
+            &balance,
+            &bank,
+            maint,
+            &boosted_emode_config
+        ));
+        balance.asset_shares = I80F48::ZERO.into();
+        balance.liability_shares = I80F48::ONE.into();
+        assert!(!has_zero_effective_asset_weight(
+            &balance,
+            &bank,
+            maint,
+            &boosted_emode_config
+        ));
+    }
+
+    /// Exercise the real reconciliation iterator with bank accounts and active liabilities.
+    fn reconcile_test_liabilities(
+        banks: &[Bank],
+        group: &MarginfiGroup,
+        requirement: RequirementType,
+    ) -> ReconciledEmodeConfig {
+        let mut lending_account = LendingAccount::zeroed();
+        let keys: Vec<Pubkey> = banks.iter().map(|_| Pubkey::new_unique()).collect();
+        let mut lamports = vec![1; banks.len()];
+        // AccountLoader expects the payload to be aligned for zero-copy access.
+        let mut data = vec![vec![0u64; 1 + std::mem::size_of::<Bank>() / 8]; banks.len()];
+
+        for (i, bank) in banks.iter().enumerate() {
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut data[i]);
+            bytes[..8].copy_from_slice(<Bank as anchor_lang::Discriminator>::DISCRIMINATOR);
+            bytes[8..].copy_from_slice(bytemuck::bytes_of(bank));
+            lending_account.balances[i].set_active(true);
+            lending_account.balances[i].bank_pk = keys[i];
+            lending_account.balances[i].liability_shares = I80F48::ONE.into();
+        }
+
+        let accounts: Vec<AccountInfo<'_>> = keys
+            .iter()
+            .zip(lamports.iter_mut())
+            .zip(data.iter_mut())
+            .map(|((key, lamports), data)| {
+                AccountInfo::new(
+                    key,
+                    false,
+                    false,
+                    lamports,
+                    bytemuck::cast_slice_mut(data),
+                    &crate::ID,
+                    false,
+                )
+            })
+            .collect();
+        let maint_leverage = matches!(requirement, RequirementType::Initial)
+            .then(|| u32_to_basis(group.same_asset_emode_maint_leverage));
+        EmodeConfigIterator::new(
+            &lending_account,
+            &accounts,
+            true,
+            requirement,
+            same_asset_leverage_for_requirement(requirement, group),
+            maint_leverage,
+        )
+        .reconcile()
+    }
+
+    fn same_asset_test_group(init: I80F48, maint: I80F48) -> MarginfiGroup {
+        MarginfiGroup {
+            same_asset_emode_init_leverage: basis_to_u32(init),
+            same_asset_emode_maint_leverage: basis_to_u32(maint),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_asset_initial_weight_is_capped_using_both_liability_minima() {
+        let mint = Pubkey::new_unique();
+        let oracle = Pubkey::new_unique();
+        let mut a = same_asset_eligible_bank(mint, oracle, I80F48!(1.2));
+        a.config.liability_weight_maint = I80F48!(1.1).into();
+        let mut b = same_asset_eligible_bank(mint, oracle, I80F48!(1.3));
+        b.config.liability_weight_maint = I80F48!(1.0).into();
+        let group = same_asset_test_group(I80F48!(2), I80F48!(2.1));
+
+        let initial = reconcile_test_liabilities(&[a, b], &group, RequirementType::Initial);
+        let maintenance = reconcile_test_liabilities(&[a, b], &group, RequirementType::Maintenance);
+        assert!(initial.same_asset.is_enabled());
+        assert!(maintenance.same_asset.is_enabled());
+        // The initial minimum is bank A (1.2), but the maintenance minimum is bank B (1.0).
+        // The uncapped initial weight is 0.6; maintenance is approximately 1 - 1 / 2.1.
+        assert!((initial.same_asset.asset_weight - I80F48!(0.52381)).abs() < I80F48!(0.00001));
+        assert_eq!(
+            initial.same_asset.asset_weight,
+            maintenance.same_asset.asset_weight
+        );
+        let reversed = reconcile_test_liabilities(&[b, a], &group, RequirementType::Initial);
+        assert_eq!(
+            initial.same_asset.asset_weight,
+            reversed.same_asset.asset_weight
+        );
+
+        // With 205 collateral and debts of 99 and 1, the previously uncapped initial weight
+        // would yield positive health (123 - 120.1). The cap rejects that position.
+        let initial_health = I80F48!(205) * initial.same_asset.asset_weight
+            - (I80F48!(99) * I80F48!(1.2) + I80F48!(1.3));
+        assert!(initial_health < I80F48::ZERO);
+    }
+
+    #[test]
+    fn same_asset_initial_weight_preserves_valid_configs_and_handles_disabled_maintenance() {
+        let mut bank =
+            same_asset_eligible_bank(Pubkey::new_unique(), Pubkey::new_unique(), I80F48!(1));
+        bank.config.risk_tier = RiskTier::Collateral;
+        bank.config.operational_state = BankOperationalState::Operational;
+        bank.config.asset_weight_init = I80F48!(0.4).into();
+        let group = same_asset_test_group(I80F48!(2), I80F48!(3));
+        let initial = reconcile_test_liabilities(&[bank], &group, RequirementType::Initial);
+        let maintenance = reconcile_test_liabilities(&[bank], &group, RequirementType::Maintenance);
+        assert!((initial.same_asset.asset_weight - I80F48!(0.5)).abs() < I80F48!(0.00001));
+        assert!((maintenance.same_asset.asset_weight - I80F48!(0.666667)).abs() < I80F48!(0.00001));
+
+        // A one-sided legacy or invalid group must not grant an initial-only boost.
+        let disabled_maint = same_asset_test_group(I80F48!(2), I80F48!(1));
+        let initial =
+            reconcile_test_liabilities(&[bank], &disabled_maint, RequirementType::Initial);
+        assert_eq!(initial.same_asset.asset_weight, I80F48::ZERO);
+        assert_eq!(
+            bank.get_asset_weight(RequirementType::Initial, &initial),
+            I80F48!(0.4)
+        );
+
+        let mut ineligible = bank;
+        ineligible.update_flag(false, BANK_SAME_ASSET_EMODE_ELIGIBLE);
+        let initial =
+            reconcile_test_liabilities(&[bank, ineligible], &group, RequirementType::Initial);
+        assert!(!initial.same_asset.is_enabled());
     }
 
     #[test]
@@ -3137,7 +4365,7 @@ mod test {
             I80F48!(0.99)
         );
 
-        let (asset_value, price) = calc_weighted_asset_value_cached_standalone(
+        let (asset_value, price, premium_price) = calc_weighted_asset_value_cached_standalone(
             &balance,
             &bank,
             RequirementType::Initial,
@@ -3146,6 +4374,157 @@ mod test {
         .unwrap();
         assert_eq!(asset_value, I80F48::ZERO);
         assert_eq!(price, I80F48::ZERO);
+        assert_eq!(premium_price, I80F48::ZERO);
+    }
+
+    #[test]
+    fn circuit_broken_bank_assets_keep_their_pre_break_weight() {
+        let mint = Pubkey::new_unique();
+        let oracle = Pubkey::new_unique();
+        let mut reconciled = ReconciledEmodeConfig::default();
+        reconciled.same_asset.mint = mint;
+        reconciled.same_asset.oracle_key = oracle;
+        reconciled.same_asset.feed_family = Some(OracleFeedFamily::PythPush);
+        reconciled.same_asset.asset_weight = I80F48!(0.99);
+
+        for pre_break_state in [
+            BankOperationalState::Operational,
+            BankOperationalState::ReduceOnly,
+            BankOperationalState::ReduceOnlyWithBorrowingPower,
+            BankOperationalState::Paused,
+        ] {
+            let mut same_asset_bank = Bank::zeroed();
+            same_asset_bank.mint = mint;
+            same_asset_bank.config.risk_tier = RiskTier::Collateral;
+            same_asset_bank.config.oracle_setup = OracleSetup::PythPushOracle;
+            same_asset_bank.config.oracle_keys[0] = oracle;
+            same_asset_bank.update_flag(true, BANK_SAME_ASSET_EMODE_ELIGIBLE);
+            same_asset_bank.config.operational_state = pre_break_state;
+            let mut broken_same_asset_bank = same_asset_bank;
+            broken_same_asset_bank.config.operational_state = BankOperationalState::CircuitBroken;
+            broken_same_asset_bank.cb_pre_break_state = pre_break_state as u8;
+
+            let (mut bank, balance) = fixed_price_bank_and_asset_balance(I80F48::ONE, I80F48::ONE);
+            bank.config.operational_state = pre_break_state;
+            bank.cache.liquidation_price_rt = bank.config.fixed_price;
+            bank.cache.liquidation_price_twap = bank.config.fixed_price;
+            let feed = healthy_fixed_oracle_result(&bank);
+            let mut broken_bank = bank;
+            broken_bank.config.operational_state = BankOperationalState::CircuitBroken;
+            broken_bank.cb_pre_break_state = pre_break_state as u8;
+            let live = |bank: &Bank, requirement| {
+                calc_weighted_asset_value_standalone(
+                    &balance,
+                    bank,
+                    &feed,
+                    requirement,
+                    &reconciled,
+                    &mut None,
+                    0,
+                    true,
+                )
+                .unwrap()
+            };
+            let cached = |bank: &Bank, requirement| {
+                calc_weighted_asset_value_cached_standalone(
+                    &balance,
+                    bank,
+                    requirement,
+                    &reconciled,
+                )
+                .unwrap()
+            };
+
+            for requirement_type in [RequirementType::Initial, RequirementType::Maintenance] {
+                let expected_value = if matches!(
+                    (pre_break_state, requirement_type),
+                    (
+                        BankOperationalState::Paused | BankOperationalState::ReduceOnly,
+                        RequirementType::Initial
+                    )
+                ) {
+                    I80F48::ZERO
+                } else {
+                    I80F48!(10)
+                };
+                assert_eq!(
+                    broken_same_asset_bank.get_asset_weight(requirement_type, &reconciled),
+                    same_asset_bank.get_asset_weight(requirement_type, &reconciled)
+                );
+                assert_eq!(live(&broken_bank, requirement_type).0, expected_value);
+                assert_eq!(cached(&broken_bank, requirement_type).0, expected_value);
+                assert_eq!(
+                    live(&broken_bank, requirement_type),
+                    live(&bank, requirement_type)
+                );
+                assert_eq!(
+                    cached(&broken_bank, requirement_type),
+                    cached(&bank, requirement_type)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn propagated_emergency_cached_health_preserves_maintenance_and_equity() {
+        let mut bank = Bank::zeroed();
+        bank.config.risk_tier = RiskTier::Collateral;
+        bank.config.operational_state = BankOperationalState::Operational;
+        bank.config.asset_weight_init = I80F48!(0.8).into();
+        bank.config.asset_weight_maint = I80F48!(0.9).into();
+        bank.asset_share_value = I80F48::ONE.into();
+        bank.cache.liquidation_price_rt = I80F48::ONE.into();
+        bank.cache.liquidation_price_rt_confidence = I80F48!(0.01).into();
+        bank.cache.liquidation_price_twap = I80F48::ONE.into();
+        bank.cache.liquidation_price_twap_confidence = I80F48!(0.01).into();
+        let mut balance = Balance::empty_deactivated();
+        balance.set_active(true);
+        balance.asset_shares = I80F48::ONE.into();
+        let emode = ReconciledEmodeConfig::default();
+        let value = |bank: &Bank, requirement| {
+            calc_weighted_asset_value_cached_standalone(&balance, bank, requirement, &emode)
+                .unwrap()
+                .0
+        };
+        // Kamino's propagated flag covers the market, not the reserve's own emergency state.
+        for (asset_tag, emergency_flag, unrelated_flag) in [
+            (
+                ASSET_TAG_JUPLEND,
+                JUPLEND_EMERGENCY,
+                KAMINO_MARKET_EMERGENCY,
+            ),
+            (ASSET_TAG_KAMINO, KAMINO_MARKET_EMERGENCY, JUPLEND_EMERGENCY),
+        ] {
+            bank.config.asset_tag = asset_tag;
+            bank.flags = 0;
+            let maintenance = value(&bank, RequirementType::Maintenance);
+            let equity = value(&bank, RequirementType::Equity);
+            let initial = calc_weighted_asset_value_cached_standalone(
+                &balance,
+                &bank,
+                RequirementType::Initial,
+                &emode,
+            )
+            .unwrap();
+            assert!(initial.0 > I80F48::ZERO);
+            assert!(initial.1 < initial.2);
+            assert_eq!(initial.2, I80F48::ONE);
+
+            bank.flags = unrelated_flag;
+            assert_eq!(value(&bank, RequirementType::Initial), initial.0);
+
+            bank.flags = emergency_flag;
+            let emergency = calc_weighted_asset_value_cached_standalone(
+                &balance,
+                &bank,
+                RequirementType::Initial,
+                &emode,
+            )
+            .unwrap();
+            assert_eq!(emergency, (I80F48::ZERO, initial.1, initial.2));
+            assert_eq!(value(&bank, RequirementType::Maintenance), maintenance);
+            assert_eq!(value(&bank, RequirementType::Equity), equity);
+        }
     }
 
     #[test]
@@ -3567,6 +4946,100 @@ mod test {
             balance.asset_shares = asset_shares.into();
             balance.liability_shares = liability_shares.into();
             (bank, balance)
+        }
+
+        #[test]
+        fn liquidation_credit_clears_order_tag_on_full_repay_and_flip() {
+            for credit in [I80F48!(10), I80F48!(15)] {
+                let (mut bank, mut balance) =
+                    make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48::ZERO, I80F48!(10));
+                balance.tag = 17;
+                let mut wrapper = BankAccountWrapper {
+                    balance: &mut balance,
+                    bank: &mut bank,
+                };
+                // This is the liquidator's seized-collateral credit, which can repay or flip debt.
+                wrapper.deposit_ignore_deposit_cap(I80F48!(4)).unwrap();
+                assert_eq!(wrapper.balance.tag, 17);
+                wrapper
+                    .deposit_ignore_deposit_cap(credit - I80F48!(4))
+                    .unwrap();
+                assert_eq!(wrapper.balance.tag, 0);
+                assert_eq!(
+                    wrapper.balance.get_side(),
+                    if credit == I80F48!(10) {
+                        None
+                    } else {
+                        Some(BalanceSide::Assets)
+                    }
+                );
+                assert!(wrapper.balance.is_active());
+            }
+        }
+
+        #[test]
+        fn withdrawal_clears_order_tag_on_empty_and_liquidation_flip() {
+            for amount in [I80F48!(10), I80F48!(15)] {
+                let (mut bank, mut balance) =
+                    make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48!(10), I80F48::ZERO);
+                balance.tag = 23;
+                let mut wrapper = BankAccountWrapper {
+                    balance: &mut balance,
+                    bank: &mut bank,
+                };
+                wrapper.withdraw(I80F48!(4)).unwrap();
+                assert_eq!(wrapper.balance.tag, 23);
+                // Ordinary withdrawal can empty a slot; liquidation can also flip its side.
+                if amount == I80F48!(10) {
+                    wrapper.withdraw(I80F48!(6)).unwrap();
+                } else {
+                    wrapper.withdraw_ignore_borrow_cap(I80F48!(11)).unwrap();
+                }
+                assert_eq!(wrapper.balance.tag, 0);
+                assert_eq!(
+                    wrapper.balance.get_side(),
+                    if amount == I80F48!(10) {
+                        None
+                    } else {
+                        Some(BalanceSide::Liabilities)
+                    }
+                );
+                assert!(wrapper.balance.is_active());
+            }
+        }
+
+        #[test]
+        fn shared_repay_clears_tag_before_balance_is_borrowed_again() {
+            let (mut bank, mut balance) =
+                make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48::ZERO, I80F48!(10));
+            balance.tag = 42;
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper.repay(I80F48!(4)).unwrap();
+            assert_eq!(wrapper.balance.tag, 42);
+            wrapper.repay(I80F48!(6)).unwrap();
+            assert_eq!(wrapper.balance.get_side(), None);
+            assert_eq!(wrapper.balance.tag, 0);
+            wrapper.borrow(I80F48!(10)).unwrap();
+            assert_eq!(wrapper.balance.get_side(), Some(BalanceSide::Liabilities));
+            assert_eq!(wrapper.balance.tag, 0);
+        }
+
+        #[test]
+        fn withdrawal_clears_tag_when_remaining_shares_are_below_empty_threshold() {
+            let (mut bank, mut balance) =
+                make_bank_and_balance(I80F48::ONE, I80F48::ONE, I80F48!(10), I80F48::ZERO);
+            balance.tag = 9;
+            let mut wrapper = BankAccountWrapper {
+                balance: &mut balance,
+                bank: &mut bank,
+            };
+            wrapper.withdraw(I80F48!(9.5)).unwrap();
+            assert_eq!(I80F48::from(wrapper.balance.asset_shares), I80F48!(0.5));
+            assert_eq!(wrapper.balance.get_side(), None);
+            assert_eq!(wrapper.balance.tag, 0);
         }
 
         /// `withdraw` on a bank with fractional `asset_share_value`. Choose an

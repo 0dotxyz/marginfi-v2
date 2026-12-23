@@ -33,7 +33,7 @@ pub struct MarginfiAccount {
     ///
     /// Flags:MarginfiAccount
     /// - 1: `ACCOUNT_DISABLED` - Indicates that the account is disabled and no further actions can
-    /// be taken on it.
+    ///   be taken on it.
     /// - 2: `ACCOUNT_IN_FLASHLOAN` - Only set when an account is within a flash loan, e.g. when
     ///   start_flashloan is called, then unset when the flashloan ends.
     /// - 4: `ACCOUNT_FLAG_DEPRECATED` - Deprecated, available for future use
@@ -272,9 +272,6 @@ pub const ACCOUNT_IN_ORDER_EXECUTION: u64 = 1 << 7;
 /// The account is mid auto-rebalance (keeper moving one asset between same-mint venues). Transient,
 /// only set within a `start_rebalance`..`end_rebalance` sandwich.
 pub const ACCOUNT_IN_REBALANCE: u64 = 1 << 8;
-/// A liquidation signed by the risk admin, which (like deleverage) may price PT banks through an
-/// Exponent emergency. Transient: cleared within `lending_account_liquidate`, or at `end_liquidation`.
-pub const ACCOUNT_IN_RISK_ADMIN_LIQUIDATION: u64 = 1 << 9;
 
 /// Account states that block placing or starting an order/rebalance sandwich (disabled, in a
 /// flashloan, frozen, in receivership, or being deleveraged). The transient in-flight flags
@@ -286,6 +283,20 @@ pub const ORDER_BLOCKING_FLAGS: u64 = ACCOUNT_DISABLED
     | ACCOUNT_IN_DELEVERAGE;
 
 pub const MAX_LENDING_ACCOUNT_BALANCES: usize = 16;
+
+/// The balance had positive effective maintenance weight at the start of the current receivership.
+/// This is a transaction-scoped snapshot, not a persistent statement about the bank's weight.
+const BALANCE_RECEIVERSHIP_COLLATERAL: u8 = 1;
+/// Position cost flags. At most one of the two cost tier flags is set.
+pub const BALANCE_SOMEWHAT_COSTLY: u8 = 1 << 1;
+pub const BALANCE_VERY_COSTLY: u8 = 1 << 2;
+pub const BALANCE_CIRCUIT_BREAKER: u8 = 1 << 3;
+/// Set once cost flags have been initialized from the balance's bank.
+pub const BALANCE_COST_INITIALIZED: u8 = 1 << 4;
+pub const BALANCE_COST_FLAGS: u8 = BALANCE_SOMEWHAT_COSTLY
+    | BALANCE_VERY_COSTLY
+    | BALANCE_CIRCUIT_BREAKER
+    | BALANCE_COST_INITIALIZED;
 
 assert_struct_size!(LendingAccount, 1728);
 assert_struct_align!(LendingAccount, 8);
@@ -316,6 +327,7 @@ impl LendingAccount {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum BalanceSide {
     Assets,
     Liabilities,
@@ -355,11 +367,33 @@ pub struct Balance {
     /// Unix timestamp (u64) of the last premium accrual (claim) for this position. Set at
     /// balance creation and bumped on every `claim_premium`.
     pub last_update: u64,
-    /// Reserved for future use
-    pub _padding: [u64; 1],
+    /// Balance flags:
+    /// * (1) - BALANCE_RECEIVERSHIP_COLLATERAL, transient, used in liquidation/deleverage
+    ///   internally
+    /// * (2/4/8) - CU cost flags, tracking approximately worst-case CU usage of this kind of
+    ///   position: BALANCE_SOMEWHAT_COSTLY and BALANCE_VERY_COSTLY select cost tiers, and
+    ///   BALANCE_CIRCUIT_BREAKER adds a surcharge on top.
+    /// * 16 - BALANCE_COST_INITIALIZED - true if backfill has ever executed, but does NOT guarantee
+    ///   the flags are current (e.g. a bank may enable/disable breakers after this runs)
+    pub flags: u8,
+    /// Reserved for future use.
+    pub _padding: [u8; 7],
 }
 
 impl Balance {
+    /// Only meaningful while the owning account is in the current receivership.
+    pub fn is_receivership_collateral(&self) -> bool {
+        self.flags & BALANCE_RECEIVERSHIP_COLLATERAL != 0
+    }
+
+    pub fn set_receivership_collateral(&mut self, eligible: bool) {
+        if eligible {
+            self.flags |= BALANCE_RECEIVERSHIP_COLLATERAL;
+        } else {
+            self.flags &= !BALANCE_RECEIVERSHIP_COLLATERAL;
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.active != 0
     }
@@ -409,7 +443,8 @@ impl Balance {
             liability_shares: WrappedI80F48::from(I80F48::ZERO),
             premium_outstanding: WrappedI80F48::from(I80F48::ZERO),
             last_update: 0,
-            _padding: [0; 1],
+            flags: 0,
+            _padding: [0; 7],
         }
     }
 }

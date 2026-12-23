@@ -7,17 +7,19 @@ use crate::{
     },
     prelude::*,
     state::marginfi_account::{
-        check_account_init_health_and_clear_tag, run_cb_price_gate, LendingAccountImpl,
-        MarginfiAccountImpl,
+        check_account_init_health_and_clear_tag, commit_health_cache,
+        run_cb_price_gate_skip_zero_weight, LendingAccountImpl, MarginfiAccountImpl,
     },
     state::premium::{MarginfiAccountPremiumImpl, PremiumScratch},
 };
 use anchor_lang::prelude::*;
+use bytemuck::Zeroable;
 use marginfi_type_crate::{
-    constants::ix_discriminators::END_FLASHLOAN,
+    constants::ix_discriminators::native::END_FLASHLOAN,
     types::{
-        MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_DELEVERAGE,
-        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_RECEIVERSHIP,
+        HealthCache, MarginfiAccount, MarginfiGroup, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
+        ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 use solana_instructions_sysvar::load_instruction_at_checked;
@@ -88,7 +90,10 @@ pub fn check_flashloan_can_start(
     // Will error if ix doesn't exist
     let unchecked_end_fl_ix = load_instruction_at_checked(end_fl_idx, sysvar_ixs)?;
 
-    let discrim = &unchecked_end_fl_ix.data[..8];
+    let discrim = unchecked_end_fl_ix
+        .data
+        .get(..END_FLASHLOAN.len())
+        .ok_or(MarginfiError::IllegalFlashloan)?;
     if discrim != END_FLASHLOAN {
         msg!("discrim: {:?}, expected: {:?}", discrim, END_FLASHLOAN);
         return err!(MarginfiError::IllegalFlashloan);
@@ -124,12 +129,13 @@ pub fn lending_account_end_flashloan<'info>(
     marginfi_account.unset_flag(ACCOUNT_IN_FLASHLOAN, false);
 
     let group = ctx.accounts.group.load()?;
+    let mut health_cache = HealthCache::zeroed();
     let mut premium_scratch = PremiumScratch::default();
     check_account_init_health_and_clear_tag(
         &mut marginfi_account,
         &group,
         ctx.remaining_accounts,
-        &mut None,
+        &mut Some(&mut health_cache),
         &mut Some(&mut premium_scratch),
     )?;
 
@@ -151,8 +157,15 @@ pub fn lending_account_end_flashloan<'info>(
     )?;
 
     if marginfi_account.lending_account.has_liabilities() {
-        run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+        run_cb_price_gate_skip_zero_weight(&marginfi_account, &group, ctx.remaining_accounts)?;
     }
+
+    // The flashloan flag was cleared above, so this writes the cache for the final balances.
+    commit_health_cache(
+        &mut marginfi_account,
+        health_cache,
+        Clock::get()?.unix_timestamp,
+    )?;
 
     Ok(())
 }

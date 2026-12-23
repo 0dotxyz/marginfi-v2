@@ -293,6 +293,12 @@ pub enum MarginfiError {
     InvalidFastBankOperationalState, // 6143
     #[msg("Governance bank configuration may only transition a bank to Operational")]
     InvalidGovernanceBankOperationalState, // 6144
+    #[msg("Receivership cannot seize zero-weight collateral that did not back health at start")]
+    ZeroWeightCollateralNotSeizable, // 6145
+    #[msg("Calculated interest rate exceeds the maximum APR")]
+    InterestRateTooHigh, // 6146
+    #[msg("Position cost budget exceeded")]
+    PositionCostBudgetExceeded, // 6147
 
     // ************** BEGIN KAMINO ERRORS (starting at 6200)
     #[msg("Wrong asset tag for standard instructions, expected DEFAULT, SOL, or STAKED asset tag")]
@@ -450,6 +456,8 @@ pub enum MarginfiError {
     InvalidJuplendWithdrawIntermediaryAta, // 6512
     #[msg("Account is already at (or above) the target size")]
     InvalidResize, // 6513
+    #[msg("JupLend emergency account validation failed")]
+    JuplendEmergencyValidationFailed, // 6514
     // **************END JUPLEND ERRORS
 
     // ************** BEGIN CIRCUIT BREAKER ERRORS (starting at 6600)
@@ -459,9 +467,7 @@ pub enum MarginfiError {
     CircuitBreakerAdminOnly, // 6601
     #[msg("Invalid circuit breaker config")]
     CircuitBreakerInvalidConfig, // 6602
-    #[msg(
-        "Circuit breaker cannot be enabled until the oracle price cache is warm (call pulse first)"
-    )]
+    #[msg("Deprecated: enabling the circuit breaker no longer needs a cached price")]
     CircuitBreakerRequiresWarmCache, // 6603
     #[msg("Oracle price deviates too far from the circuit breaker reference; action rejected")]
     CircuitBreakerPriceJump, // 6604
@@ -712,6 +718,9 @@ impl From<u32> for MarginfiError {
             6142 => MarginfiError::MixedGroupConfigAuthority,
             6143 => MarginfiError::InvalidFastBankOperationalState,
             6144 => MarginfiError::InvalidGovernanceBankOperationalState,
+            6145 => MarginfiError::ZeroWeightCollateralNotSeizable,
+            6146 => MarginfiError::InterestRateTooHigh,
+            6147 => MarginfiError::PositionCostBudgetExceeded,
 
             // Kamino-specific errors (starting at 6200)
             6200 => MarginfiError::WrongAssetTagForStandardInstructions,
@@ -793,6 +802,7 @@ impl From<u32> for MarginfiError {
             6511 => MarginfiError::JuplendInitPositionDepositInsufficient,
             6512 => MarginfiError::InvalidJuplendWithdrawIntermediaryAta,
             6513 => MarginfiError::InvalidResize,
+            6514 => MarginfiError::JuplendEmergencyValidationFailed,
             6600 => MarginfiError::BankCircuitBreakerHalted,
             6601 => MarginfiError::CircuitBreakerAdminOnly,
             6602 => MarginfiError::CircuitBreakerInvalidConfig,
@@ -884,5 +894,15 @@ impl MarginfiError {
 
     pub fn is_risk_engine_rejection(&self) -> bool {
         matches!(self, MarginfiError::RiskEngineInitRejected)
+    }
+}
+
+pub(crate) fn extract_anchor_error_code(e: &anchor_lang::error::Error) -> u32 {
+    match e {
+        anchor_lang::error::Error::AnchorError(inner) => inner.error_code_number,
+        anchor_lang::error::Error::ProgramError(inner) => match inner.as_ref().program_error {
+            anchor_lang::solana_program::program_error::ProgramError::Custom(code) => code,
+            _ => u32::from(MarginfiError::InternalLogicError),
+        },
     }
 }

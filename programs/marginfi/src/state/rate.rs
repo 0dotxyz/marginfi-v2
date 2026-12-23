@@ -21,10 +21,13 @@
 
 use crate::state::bank::BankImpl;
 use crate::state::interest_rate::LendingCurve;
+use crate::state::marginfi_account::calc_value;
 use crate::state::price::{
-    load_drift_spot_market, load_juplend_lending, load_kamino_reserve, load_solend_reserve,
+    juplend_price_multiplier, kamino_price_multiplier, load_drift_spot_market,
+    load_juplend_lending, load_kamino_reserve, load_solend_reserve,
 };
-use crate::{check, math_error, prelude::*, utils::is_integration_asset_tag};
+use crate::utils::{is_integration_asset_tag, validate_bank_state, InstructionKind};
+use crate::{check, math_error, prelude::*};
 use anchor_lang::prelude::*;
 use anchor_spl::token_interface::Mint;
 use drift_mocks::state::MinimalSpotMarket;
@@ -32,10 +35,10 @@ use fixed::types::I80F48;
 use juplend_mocks::state::{
     LendingRewardsRateModel, RateModel, TokenReserve, EXCHANGE_PRICES_PRECISION,
 };
-use kamino_mocks::state::{MinimalLendingMarket, KLEND_SLOTS_PER_SECOND};
+use kamino_mocks::state::{MinimalLendingMarket, MinimalReserve, KLEND_SLOTS_PER_SECOND};
 use marginfi_type_crate::constants::{
     ASSET_TAG_DEFAULT, ASSET_TAG_DRIFT, ASSET_TAG_JUPLEND, ASSET_TAG_KAMINO, ASSET_TAG_SOL,
-    ASSET_TAG_SOLEND, ASSET_TAG_STAKED,
+    ASSET_TAG_SOLEND, ASSET_TAG_STAKED, JUPLEND_EMERGENCY,
 };
 use marginfi_type_crate::pdas::JUPLEND_LIQUIDITY_PROGRAM_ID;
 use marginfi_type_crate::types::{Bank, BankConfig};
@@ -134,17 +137,23 @@ fn check_drift_market_fresh(market: &MinimalSpotMarket, clock: &Clock) -> Margin
     Ok(())
 }
 
-/// The bank's rate-bearing venue account within `oracle_ais`: the LAST one, since the price oracle,
-/// if any, precedes it. Works for fixed and live-oracle variants alike; native banks have none.
+/// The bank's rate-bearing venue account within `oracle_ais`. Every integration oracle setup stores
+/// the venue (Kamino reserve, Drift spot market, Solend reserve, JupLend `Lending`) at
+/// `oracle_keys[1]`, which is also the key the venue loaders enforce, so it is located by key rather
+/// than by position: its index varies by setup (0 for `Fixed*`, 1 otherwise, with a trailing Marinade
+/// state or stake pool for the mSOL/LST setups). `None` for native banks, or if the venue is absent.
 fn venue_ai<'info>(
     bank: &Bank,
     oracle_ais: &'info [AccountInfo<'info>],
 ) -> Option<&'info AccountInfo<'info>> {
-    if is_integration_asset_tag(bank.config.asset_tag) {
-        oracle_ais.last()
-    } else {
-        None
+    if !is_integration_asset_tag(bank.config.asset_tag) {
+        return None;
     }
+    let venue = bank.config.oracle_keys[1];
+    // Note: this doesn't allow remaining accounts to be passed in arbitrary order (because logic
+    // elsewhere is still brittle and expects the assigned order), it's just a hack to find the ai
+    // at slot 0, 1, or wherever it is supposed to appear in the account packing
+    oracle_ais.iter().find(|ai| *ai.key == venue)
 }
 
 /// Supply APR for `bank` as it would read after `extra_native` NATIVE tokens are supplied to it,
@@ -225,6 +234,91 @@ pub fn venue_remaining_capacity<'info>(
     }
 }
 
+/// Whether the venue behind `bank` is in an emergency, where it takes no deposits or withdrawals.
+/// A Kamino market in emergency mode also rejects `refresh_reserve`. JupLend reads its cached flag.
+pub fn venue_in_emergency<'info>(
+    bank: &Bank,
+    oracle_ais: &'info [AccountInfo<'info>],
+    rewards: RewardsAccounts<'info>,
+) -> MarginfiResult<bool> {
+    match bank.config.asset_tag {
+        ASSET_TAG_KAMINO => {
+            let venue =
+                venue_ai(bank, oracle_ais).ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+            let loader = load_kamino_reserve(&bank.config, venue)?;
+            let reserve = loader.load()?;
+            let market = load_kamino_lending_market(&reserve, rewards)?;
+            let emergency = reserve.is_emergency_mode() || market.load()?.is_emergency_mode();
+            Ok(emergency)
+        }
+        ASSET_TAG_JUPLEND => Ok(bank.get_flag(JUPLEND_EMERGENCY)),
+        _ => Ok(false),
+    }
+}
+
+/// The exchange-rate multiplier last stored on the venue of a Kamino or JupLend `bank`, with no
+/// freshness check.
+pub fn venue_stored_multiplier<'info>(
+    bank: &Bank,
+    oracle_ais: &'info [AccountInfo<'info>],
+) -> MarginfiResult<I80F48> {
+    let venue = venue_ai(bank, oracle_ais).ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    match bank.config.asset_tag {
+        ASSET_TAG_KAMINO => {
+            let loader = load_kamino_reserve(&bank.config, venue)?;
+            let reserve = loader.load()?;
+            kamino_price_multiplier(&reserve)
+        }
+        ASSET_TAG_JUPLEND => {
+            let loader = load_juplend_lending(&bank.config, venue)?;
+            let lending = loader.load()?;
+            juplend_price_multiplier(&lending)
+        }
+        _ => err!(MarginfiError::InvalidOracleSetup),
+    }
+}
+
+/// Tokens a rebalance may still deliver into `bank`, in whole-token UI units (the units of
+/// `RebalanceMove.amount`): the tighter of marginfi's `deposit_limit` headroom and the venue's.
+pub fn deposit_capacity_of<'info>(
+    bank: &Bank,
+    multiplier: I80F48,
+    oracle_ais: &'info [AccountInfo<'info>],
+    is_halt_safe: bool,
+    clock: &Clock,
+) -> MarginfiResult<I80F48> {
+    if validate_bank_state(
+        bank,
+        InstructionKind::FailsIfPausedOrReduceState,
+        is_halt_safe,
+    )
+    .is_err()
+    {
+        return Ok(I80F48::ZERO);
+    }
+    // marginfi's headroom is in bank-accounting units (cTokens, Drift scaled balance, fTokens), so
+    // it converts through the venue multiplier; the venue's is already in native units of the mint.
+    let own = match bank.get_remaining_deposit_capacity()? {
+        u64::MAX => I80F48::MAX,
+        native => calc_value(
+            I80F48::from_num(native),
+            multiplier,
+            bank.get_balance_decimals(),
+            None,
+        )?,
+    };
+    let venue = match venue_remaining_capacity(bank, oracle_ais, clock)? {
+        Some(u64::MAX) | None => I80F48::MAX,
+        Some(native) => calc_value(
+            I80F48::from_num(native),
+            I80F48::ONE,
+            bank.mint_decimals,
+            None,
+        )?,
+    };
+    Ok(own.min(venue))
+}
+
 /// Shortest elapsed slice of an epoch that yields a usable pacing sample.
 const SLOT_PACING_MIN_SAMPLE_SECONDS: i64 = 3_600;
 /// Bounds a real chain has ever paced within; outside them the sample is treated as unusable.
@@ -265,6 +359,23 @@ fn measured_slots_per_second(clock: &Clock) -> I80F48 {
     .unwrap_or(nominal)
 }
 
+/// The reserve's `LendingMarket` from `rewards`, bound to the key the reserve stores.
+fn load_kamino_lending_market<'info>(
+    reserve: &MinimalReserve,
+    rewards: RewardsAccounts<'info>,
+) -> MarginfiResult<AccountLoader<'info, MinimalLendingMarket>> {
+    let market_ai = rewards
+        .lending_market
+        .ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
+    require_keys_eq!(
+        *market_ai.key,
+        reserve.lending_market,
+        MarginfiError::InvalidBankAccount
+    );
+    AccountLoader::<MinimalLendingMarket>::try_from(market_ai)
+        .map_err(|_| error!(MarginfiError::InvalidBankAccount))
+}
+
 // The venue account is supplied by a permissionless keeper, so it must be tied to the bank: these
 // loaders `require_keys_eq!(venue.key, bank_config.oracle_keys[1])` (and check owner+discriminator),
 // exactly as the pricing path does. Without this a keeper could pass a fabricated-rate account.
@@ -286,16 +397,7 @@ fn kamino_supply_apr<'info>(
 
     // Reward emissions land in the reserve's available liquidity, raising the cToken exchange rate,
     // so they add to the interest rate on the same base.
-    let market_ai = rewards
-        .lending_market
-        .ok_or(MarginfiError::WrongNumberOfOracleAccounts)?;
-    require_keys_eq!(
-        *market_ai.key,
-        r.lending_market,
-        MarginfiError::InvalidBankAccount
-    );
-    let market = AccountLoader::<MinimalLendingMarket>::try_from(market_ai)
-        .map_err(|_| error!(MarginfiError::InvalidBankAccount))?;
+    let market = load_kamino_lending_market(&r, rewards)?;
     let max_apr_bps = market.load()?.reserve_rewards_max_apr_bps;
     let rewards_apr = r
         .rewards_apr_at(max_apr_bps, extra, slots_per_second)
@@ -607,5 +709,132 @@ mod slot_pacing {
         );
         assert!(slots_per_second_from(3_599, 3_600).is_none());
         assert!(slots_per_second_from(14_401, 3_600).is_none());
+    }
+}
+
+/// `venue_ai` finds the rate-bearing account for every integration oracle setup, wherever the
+/// pricing path places it (#753: the mSOL/LST setups carry a trailing Marinade state / stake pool).
+#[cfg(test)]
+mod venue_selection {
+    use super::*;
+    use crate::state::marginfi_account::get_remaining_accounts_per_bank;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::types::OracleSetup;
+
+    /// Integration setups and where `price.rs` reads the venue within `oracle_ais`.
+    const SETUPS: &[(u8, OracleSetup, usize)] = &[
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoPythPush, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoSwitchboardPull, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::ScopeKamino, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::FixedKamino, 0),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoMSOL, 1),
+        (ASSET_TAG_KAMINO, OracleSetup::KaminoLST, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::DriftPythPull, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::DriftSwitchboardPull, 1),
+        (ASSET_TAG_DRIFT, OracleSetup::FixedDrift, 0),
+        (ASSET_TAG_SOLEND, OracleSetup::SolendPythPull, 1),
+        (ASSET_TAG_SOLEND, OracleSetup::SolendSwitchboardPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendPythPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendSwitchboardPull, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::ScopeJuplend, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::FixedJuplend, 0),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendMSOL, 1),
+        (ASSET_TAG_JUPLEND, OracleSetup::JuplendLST, 1),
+    ];
+
+    #[test]
+    fn venue_ai_finds_the_venue_for_every_integration_setup() {
+        let owner = Pubkey::new_unique();
+        for &(tag, setup, venue_index) in SETUPS {
+            let mut bank = Bank::zeroed();
+            bank.config.asset_tag = tag;
+            bank.config.oracle_setup = setup;
+            let n = get_remaining_accounts_per_bank(&bank).unwrap() - 1;
+            assert!(venue_index < n, "{setup:?}: venue index out of range");
+
+            let keys: Vec<Pubkey> = (0..n).map(|_| Pubkey::new_unique()).collect();
+            let venue = keys[venue_index];
+            bank.config.oracle_keys[1] = venue;
+            let mut lamports = vec![0u64; n];
+            let mut data: Vec<[u8; 0]> = vec![[]; n];
+            let ais: Vec<AccountInfo> = keys
+                .iter()
+                .zip(lamports.iter_mut())
+                .zip(data.iter_mut())
+                .map(|((k, l), d)| AccountInfo::new(k, false, false, l, d, &owner, false))
+                .collect();
+
+            assert_eq!(
+                venue_ai(&bank, &ais).map(|a| *a.key),
+                Some(venue),
+                "{setup:?}"
+            );
+            // Fails closed when the venue is missing: callers map `None` to an error.
+            let without: Vec<AccountInfo> =
+                ais.iter().filter(|a| *a.key != venue).cloned().collect();
+            assert!(venue_ai(&bank, &without).is_none(), "{setup:?}");
+        }
+    }
+
+    #[test]
+    fn venue_ai_is_none_for_native_banks() {
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let (mut lamports, mut data) = (0u64, []);
+        let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut data, &owner, false);
+        for tag in [ASSET_TAG_DEFAULT, ASSET_TAG_SOL, ASSET_TAG_STAKED] {
+            let mut bank = Bank::zeroed();
+            bank.config.asset_tag = tag;
+            bank.config.oracle_keys[1] = key;
+            assert!(venue_ai(&bank, std::slice::from_ref(&ai)).is_none());
+        }
+    }
+}
+
+/// `deposit_capacity_of` over every bank state, for a bank with no deposit limit and no venue.
+#[cfg(test)]
+mod deposit_capacity {
+    use super::*;
+    use bytemuck::Zeroable;
+    use marginfi_type_crate::types::BankOperationalState;
+
+    /// Operational state, the state stashed before a circuit break, the deposit's `is_halt_safe`,
+    /// and whether the bank has room.
+    const CASES: &[(BankOperationalState, BankOperationalState, bool, bool)] = {
+        use BankOperationalState::*;
+        &[
+            (Operational, Paused, true, true),
+            (Paused, Paused, true, false),
+            (ReduceOnly, Paused, true, false),
+            (ReduceOnlyWithBorrowingPower, Paused, true, false),
+            (KilledByBankruptcy, Paused, true, false),
+            (Uninitialized, Paused, true, false),
+            (CircuitBroken, Operational, true, true),
+            (CircuitBroken, Operational, false, false),
+            (CircuitBroken, Paused, true, false),
+            (CircuitBroken, ReduceOnly, true, false),
+            (CircuitBroken, ReduceOnlyWithBorrowingPower, true, false),
+            (CircuitBroken, KilledByBankruptcy, true, false),
+            (CircuitBroken, Uninitialized, true, false),
+        ]
+    };
+
+    #[test]
+    fn only_a_bank_that_takes_the_deposit_has_capacity() {
+        for &(state, pre_break_state, is_halt_safe, has_room) in CASES {
+            let mut bank = Bank::zeroed();
+            bank.config.deposit_limit = u64::MAX;
+            bank.config.operational_state = state;
+            bank.cb_pre_break_state = pre_break_state as u8;
+
+            let capacity =
+                deposit_capacity_of(&bank, I80F48::ONE, &[], is_halt_safe, &Clock::default())
+                    .unwrap();
+            let expected = if has_room { I80F48::MAX } else { I80F48::ZERO };
+            assert_eq!(
+                capacity, expected,
+                "{state:?} (pre-break {pre_break_state:?}), halt-safe {is_halt_safe}"
+            );
+        }
     }
 }

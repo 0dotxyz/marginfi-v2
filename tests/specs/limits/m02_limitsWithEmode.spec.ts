@@ -31,6 +31,7 @@ import { assert } from "chai";
 import {
   CONF_INTERVAL_MULTIPLE,
   blankBankConfigOptRaw,
+  circuitBreakerConfigOptRaw,
   defaultBankConfigOptRaw,
   MAX_BALANCES,
   newEmodeEntry,
@@ -266,7 +267,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
 
         const tx = new Transaction();
         tx.add(
-          ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
           ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }),
           await borrowIx(user.mrgnBankrunProgram, {
             marginfiAccount: userAccount,
@@ -327,6 +328,20 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       await banksClient.processTransaction(tx);
     });
 
+    it("(admin) Enables circuit breakers on all banks - the heaviest positions to liquidate", async () => {
+      for (const bank of banks) {
+        const tx = new Transaction().add(
+          await configureBank(groupAdmin.mrgnBankrunProgram, {
+            bank,
+            bankConfigOpt: circuitBreakerConfigOptRaw(),
+          })
+        );
+        tx.recentBlockhash = await getBankrunBlockhash(bankrunContext);
+        tx.sign(groupAdmin.wallet);
+        await banksClient.processTransaction(tx);
+      }
+    });
+
     it("(user 1) Liquidates user 0", async () => {
       const liquidatee = users[0];
       const liquidateeAccount = liquidatee.accounts.get(USER_ACCOUNT_THROWAWAY);
@@ -367,7 +382,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       const liquidateeAccounts = composeRemainingAccounts(remainingAccounts);
 
       tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await liquidateIx(liquidator.mrgnBankrunProgram, {
           assetBankKey: banks[0],
           liabilityBankKey: banks[MAX_BALANCES - 1],
@@ -460,7 +475,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       assertKeysEqual(recordBefore.marginfiAccount, liquidateeAccount);
 
       tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startLiquidationIx(liquidator.mrgnBankrunProgram, {
           marginfiAccount: liquidateeAccount,
           // liquidationRecord: liqRecord,
@@ -568,7 +583,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       assertKeysEqual(recordBefore.marginfiAccount, deleverageeAccount);
 
       let tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startDeleverageIx(riskAdmin.mrgnBankrunProgram, {
           marginfiAccount: deleverageeAccount,
           riskAdmin: riskAdmin.wallet.publicKey,
@@ -698,7 +713,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       assertKeysEqual(recordBefore.marginfiAccount, deleverageeAccount);
 
       let tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startDeleverageIx(riskAdmin.mrgnBankrunProgram, {
           marginfiAccount: deleverageeAccount,
           riskAdmin: riskAdmin.wallet.publicKey,
@@ -824,7 +839,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       const repayRemaining = composeRemainingAccounts(remainingAccounts);
 
       let tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startDeleverageIx(riskAdmin.mrgnBankrunProgram, {
           marginfiAccount: deleverageeAccount,
           riskAdmin: riskAdmin.wallet.publicKey,
@@ -933,7 +948,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       assertKeysEqual(recordBefore.marginfiAccount, liquidateeAccount);
 
       let tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startLiquidationIx(liquidator.mrgnBankrunProgram, {
           marginfiAccount: liquidateeAccount,
           // liquidationRecord: liqRecord,
@@ -1078,7 +1093,7 @@ ORACLE_CASES.forEach(({ label, oracleMode, groupSeed, accountName, oracleMaxConf
       const withdrawAllRemaining = composeRemainingAccounts(remainingWithBank2);
 
       const tx = new Transaction().add(
-        ComputeBudgetProgram.setComputeUnitLimit({ units: 2_000_000 }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
         await startDeleverageIx(riskAdmin.mrgnBankrunProgram, {
           marginfiAccount: deleverageeAccount,
           riskAdmin: riskAdmin.wallet.publicKey,

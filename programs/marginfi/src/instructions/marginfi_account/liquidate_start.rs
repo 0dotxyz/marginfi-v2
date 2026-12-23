@@ -1,7 +1,7 @@
 use crate::ix_utils;
 use crate::{
     check,
-    constants::{ASSOCIATED_TOKEN_KEY, COMPUTE_PROGRAM_KEY, JUP_KEY, TITAN_KEY},
+    constants::{ASSOCIATED_TOKEN_KEY, COMPUTE_PROGRAM_KEY, DFLOW_KEY, JUP_KEY, TITAN_KEY},
     ix_utils::{
         get_discrim_hash, load_and_validate_instructions, validate_ix_first, validate_ix_last,
         validate_ixes_exclusive, validate_not_cpi_by_stack_height, validate_not_cpi_with_sysvar,
@@ -10,8 +10,8 @@ use crate::{
     prelude::*,
     state::marginfi_account::{
         any_balance_bank_is_cb_halted, check_pre_liquidation_condition_and_get_account_health,
-        get_health_components, run_cb_price_gate, write_liquidation_price_cache_from,
-        MarginfiAccountImpl,
+        finalize_health_cache, get_health_components, run_cb_price_gate,
+        write_liquidation_price_cache_from, MarginfiAccountImpl,
     },
 };
 use anchor_lang::prelude::*;
@@ -25,7 +25,7 @@ use marginfi_type_crate::{
         HealthCache, HealthPriceMode, LiquidationPriceCache, LiquidationRecord, MarginfiAccount,
         MarginfiGroup, ReceivershipCacheOrigin, RequirementType, ACCOUNT_DISABLED,
         ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 
@@ -44,17 +44,13 @@ pub fn start_liquidation<'info>(ctx: Context<'info, StartLiquidation<'info>>) ->
     let mut liq_record = ctx.accounts.liquidation_record.load_mut()?;
     liq_record.liquidation_receiver = ctx.accounts.liquidation_receiver.key();
     let group = ctx.accounts.group.load()?;
-    let receiver = &ctx.accounts.liquidation_receiver;
-    if receiver.is_signer && receiver.key() == group.risk_admin {
-        marginfi_account.set_flag(ACCOUNT_IN_RISK_ADMIN_LIQUIDATION, false);
-    }
     check!(
         !any_balance_bank_is_cb_halted(&marginfi_account, ctx.remaining_accounts)?,
         MarginfiError::CircuitBreakerAdminOnly
     );
     // Inline CB gate: the live prices fetched below are locked into the liquidation cache for
     // the whole receivership and no later sub-step re-validates them.
-    run_cb_price_gate(&marginfi_account, ctx.remaining_accounts)?;
+    run_cb_price_gate(&marginfi_account, &group, ctx.remaining_accounts)?;
     start_receivership(
         &mut marginfi_account,
         &group,
@@ -67,8 +63,8 @@ pub fn start_liquidation<'info>(ctx: Context<'info, StartLiquidation<'info>>) ->
     validate_instructions(
         sysvar,
         ctx.program_id,
-        &ix_discriminators::START_LIQUIDATION,
-        &ix_discriminators::END_LIQUIDATION,
+        &ix_discriminators::native::START_LIQUIDATION,
+        &ix_discriminators::native::END_LIQUIDATION,
     )
 }
 
@@ -98,8 +94,8 @@ pub fn start_deleverage<'info>(ctx: Context<'info, StartDeleverage<'info>>) -> M
     validate_instructions(
         sysvar,
         ctx.program_id,
-        &ix_discriminators::START_DELEVERAGE,
-        &ix_discriminators::END_DELEVERAGE,
+        &ix_discriminators::native::START_DELEVERAGE,
+        &ix_discriminators::native::END_DELEVERAGE,
     )
 }
 
@@ -111,8 +107,10 @@ pub fn start_receivership<'info>(
     remaining_ais: &'info [AccountInfo<'info>],
     origin: ReceivershipCacheOrigin,
 ) -> MarginfiResult {
-    // Note: the receiver can use the health cache state after this ix concludes to plan their
-    // liquidation/deleverage strategy.
+    // Note: this cache holds maintenance and equity values but no initial values or per-balance
+    // `prices`; the prices this receivership is held to are in each bank's liquidation price cache
+    // (`bank.cache.liquidation_price_*`), written below. It is only observable inside the
+    // receivership transaction (e.g. in simulation): the end of the receivership overwrites it.
     let mut health_cache = HealthCache::zeroed();
     let mut liq_price_cache = LiquidationPriceCache::default();
     let (_pre_health, assets, liabs) = check_pre_liquidation_condition_and_get_account_health(
@@ -142,6 +140,19 @@ pub fn start_receivership<'info>(
     )?;
 
     write_liquidation_price_cache_from(marginfi_account, remaining_ais, &liq_price_cache)?;
+    // Replace every marker, including inactive slots, so only this start's maintenance pass can
+    // authorize a zero-base-weight withdrawal. The marker moves with its balance when sorted.
+    for (index, balance) in marginfi_account
+        .lending_account
+        .balances
+        .iter_mut()
+        .enumerate()
+    {
+        balance.set_receivership_collateral(liq_price_cache.is_receivership_collateral(index));
+    }
+    // Maintenance and equity only; the `*_COMPUTED` flags tell readers which values are present.
+    // The one writer that stamps receivership provenance, so it bypasses `commit_health_cache`.
+    finalize_health_cache(&mut health_cache, Clock::get()?.unix_timestamp)?;
     marginfi_account.set_receivership_start_health_cache(health_cache, origin);
     marginfi_account.set_flag(ACCOUNT_IN_RECEIVERSHIP, false);
     marginfi_account.indexer_flags.has_ever_been_liquidated = 1;
@@ -170,6 +181,7 @@ pub fn validate_instructions(
         juplend_mocks::juplend_earn::ID,
         JUP_KEY,
         TITAN_KEY,
+        DFLOW_KEY,
         ASSOCIATED_TOKEN_KEY,
     ];
     let ixes = load_and_validate_instructions(sysvar, Some(allowed_program_ids))?;
@@ -190,7 +202,10 @@ pub fn validate_instructions(
                 kamino_mocks::kamino_lending::ID,
                 kamino::RefreshObligation::DISCRIMINATOR,
             ),
-            (id_crate::ID, &ix_discriminators::INIT_LIQUIDATION_RECORD),
+            (
+                id_crate::ID,
+                &ix_discriminators::native::INIT_LIQUIDATION_RECORD,
+            ),
             (
                 drift_mocks::drift::ID,
                 drift::UpdateSpotMarketCumulativeInterest::DISCRIMINATOR,
@@ -211,12 +226,12 @@ pub fn validate_instructions(
         &[
             start_ix,
             end_ix,
-            &ix_discriminators::INIT_LIQUIDATION_RECORD,
-            &ix_discriminators::LENDING_ACCOUNT_WITHDRAW,
-            &ix_discriminators::LENDING_ACCOUNT_REPAY,
-            &ix_discriminators::KAMINO_WITHDRAW,
-            &ix_discriminators::DRIFT_WITHDRAW,
-            &ix_discriminators::JUPLEND_WITHDRAW,
+            &ix_discriminators::native::INIT_LIQUIDATION_RECORD,
+            &ix_discriminators::native::LENDING_ACCOUNT_WITHDRAW,
+            &ix_discriminators::native::LENDING_ACCOUNT_REPAY,
+            &ix_discriminators::integration::KAMINO_WITHDRAW,
+            &ix_discriminators::integration::DRIFT_WITHDRAW,
+            &ix_discriminators::integration::JUPLEND_WITHDRAW,
         ],
     )?;
     validate_not_cpi_by_stack_height()?;

@@ -1,5 +1,5 @@
-use crate::StakedSettingsEditConfig;
 use anchor_lang::prelude::*;
+use marginfi_type_crate::types::{StakedSettingsEditConfig, StakedSettingsEditConfigFast};
 use marginfi_type_crate::{
     constants::ORDER_ACTIVE_TAGS,
     types::{BankConfigOpt, HealthCache, OrderTriggerType, WrappedI80F48},
@@ -93,6 +93,12 @@ pub struct LendingPoolBankConfigureFrozenEvent {
 pub struct EditStakedSettingsEvent {
     pub group: Pubkey,
     pub settings: StakedSettingsEditConfig,
+}
+
+#[event]
+pub struct EditStakedSettingsFastEvent {
+    pub group: Pubkey,
+    pub settings: StakedSettingsEditConfigFast,
 }
 
 #[event]
@@ -420,6 +426,28 @@ pub struct RebalanceTipSettledEvent {
 pub struct AdminCloseAccountEvent {
     pub header: AccountEventHeader,
     pub global_fee_wallet: Pubkey,
+}
+
+/// One balance purged by `admin_close_bankrupt_account`: its shares before the purge, the premium
+/// written off, the debt value socialized among the bank's depositors, and the native tokens of an
+/// isolated deposit seized to the global fee wallet.
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Debug)]
+pub struct PurgedBalance {
+    pub bank: Pubkey,
+    pub asset_shares: f64,
+    pub liability_shares: f64,
+    pub premium_written_off: f64,
+    pub debt_socialized: f64,
+    pub isolated_seized: u64,
+}
+
+#[event]
+pub struct AdminCloseBankruptAccountEvent {
+    pub header: AccountEventHeader,
+    pub global_fee_wallet: Pubkey,
+    /// Lamports swept from the account's rebalance fee pool to the global fee wallet
+    pub fee_pool_swept: u64,
+    pub balances: Vec<PurgedBalance>,
 }
 
 #[event]

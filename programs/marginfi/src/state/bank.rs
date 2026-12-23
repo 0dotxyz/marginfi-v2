@@ -33,7 +33,7 @@ use marginfi_type_crate::{
     },
     types::{
         u32_to_centi, Bank, BankConfig, BankConfigOpt, BankOperationalState, MarginfiGroup,
-        OraclePriceWithConfidence,
+        OraclePriceWithConfidence, OracleSetup,
     },
 };
 
@@ -47,11 +47,6 @@ pub const CB_MIN_REF_PRICE: I80F48 = I80F48::from_bits(1 << 20);
 /// Consecutive tier-3 trips before the bank is forced to `CircuitBroken`.
 pub const CB_MAX_TIER3_BEFORE_CIRCUIT_BREAK: u8 = 3;
 
-/// Maximum age (seconds) of `cache.last_oracle_price_timestamp` accepted when enabling CB.
-/// Forces admin to bundle a fresh pulse with `configure_bank` so the EMA can't be seeded
-/// from an attacker-controlled stale price.
-pub const CB_ENABLE_MAX_PRICE_AGE_SECONDS: i64 = 30;
-
 /// Per-pulse cap on EMA reference movement, in basis points of the current reference. Bounds
 /// how fast a sustained attacker can reanchor the EMA even at maximum α.
 pub const CB_MAX_EMA_SHIFT_BPS_PER_PULSE: u64 = 500;
@@ -62,6 +57,17 @@ pub const CB_MAX_EMA_SHIFT_BPS_PER_PULSE: u64 = 500;
 pub const CB_WINDOW_SECONDS: i64 = 4 * 60 * 60;
 pub const CB_WINDOW_MAX_UP_BPS: u64 = 2_000;
 pub const CB_WINDOW_MAX_DOWN_BPS: u64 = 4_000;
+
+/// Confidence the breaker may discount from a move. A static band (`has_static_confidence`) is a
+/// pricing haircut set by the admin, not feed uncertainty, so it must not widen the breaker's
+/// tolerance; negative confidence is clamped to zero.
+fn cb_confidence(setup: OracleSetup, oracle: &OraclePriceWithConfidence) -> I80F48 {
+    if setup.has_static_confidence() {
+        I80F48::ZERO
+    } else {
+        oracle.confidence.max(I80F48::ZERO)
+    }
+}
 
 fn cb_confidence_adjusted_deviation_bps(
     current: I80F48,
@@ -74,7 +80,16 @@ fn cb_confidence_adjusted_deviation_bps(
 }
 
 fn cb_deviation_bps(delta: I80F48, reference: I80F48) -> u64 {
-    (delta * I80F48::from_num(10_000u64) / reference).to_num::<u64>()
+    // Save CU by skipping the arithmetic if delta is zero (common case).
+    if delta == I80F48::ZERO {
+        return 0;
+    }
+    // An unrepresentable deviation must trip the breaker rather than wrap to a small value.
+    delta
+        .checked_mul(I80F48::from_num(10_000u64))
+        .and_then(|scaled| scaled.checked_div(reference))
+        .and_then(|bps| bps.checked_to_num::<u64>())
+        .unwrap_or(u64::MAX)
 }
 
 /// Returns the configured long-window parameter, or `default` when it is `0` (unset). Lets banks
@@ -141,7 +156,7 @@ fn invoke_client_token_transfer<'info>(
     };
     account_infos.extend_from_slice(remaining_accounts);
 
-    solana_program::program::invoke_signed(&ix, &account_infos, signer_seeds)?;
+    anchor_lang::solana_program::program::invoke_signed(&ix, &account_infos, signer_seeds)?;
 
     Ok(())
 }
@@ -190,6 +205,9 @@ pub trait BankImpl {
     fn get_asset_amount(&self, shares: I80F48) -> MarginfiResult<I80F48>;
     fn get_liability_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
     fn get_asset_shares(&self, value: I80F48) -> MarginfiResult<I80F48>;
+    /// Conservative deposit allowance in whole bank-accounting units (Drift uses scaled balances).
+    /// Reserves one accounting unit of headroom, then rounds down. Returns 0 near or above the
+    /// ceiling and `u64::MAX` when unlimited. Accrue interest first to account for pending yield.
     fn get_remaining_deposit_capacity(&self) -> MarginfiResult<u64>;
     fn change_asset_shares(&mut self, shares: I80F48, bypass_deposit_limit: bool)
         -> MarginfiResult;
@@ -217,13 +235,14 @@ pub trait BankImpl {
     fn is_cb_halted(&self, now: i64) -> bool;
     fn cb_frozen_seconds(&self, from: i64, to: i64) -> u64;
     fn cb_price_gate(&self, oracle: OraclePriceWithConfidence) -> MarginfiResult<()>;
-    fn cb_effective_operational_state(&self) -> BankOperationalState;
     fn update_circuit_breaker(
         &mut self,
         now: i64,
         slot: u64,
         oracle: OraclePriceWithConfidence,
     ) -> MarginfiResult<()>;
+    fn set_circuit_breaker_enabled(&mut self, enabled: bool) -> MarginfiResult;
+    fn clear_cb_references(&mut self);
     fn reset_cb_runtime_state(&mut self, now: i64);
     fn trip_cb_halt(&mut self, now: i64, deviation_bps: u64, breached_tier: u8);
     fn deposit_spl_transfer<'info>(
@@ -356,13 +375,14 @@ impl BankImpl for Bank {
             I80F48::from_num(self.config.deposit_limit)
         };
 
-        if current_assets >= limit {
+        let headroom = limit
+            .checked_sub(current_assets)
+            .ok_or_else(math_error!())?;
+        if headroom <= I80F48::ONE {
             return Ok(0);
         }
 
-        let remaining = limit
-            .checked_sub(current_assets)
-            .ok_or_else(math_error!())?
+        let remaining = headroom
             .checked_sub(I80F48::ONE) // Subtract 1 to ensure we stay under limit
             .ok_or_else(math_error!())?
             .checked_floor()
@@ -569,47 +589,7 @@ impl BankImpl for Bank {
 
         if let Some(flag) = config.circuit_breaker_enabled {
             msg!("setting circuit breaker enabled: {:?}", flag);
-            let was_enabled = self.get_flag(CIRCUIT_BREAKER_ENABLED);
-            // Seed the EMA reference from the cached oracle price (must be non-zero and recent):
-            // a warm-cache sanity gate that also stops an attacker sandwiching the enable tx to
-            // pick the seed. NOT a defense against sustained manipulation — if the feed is
-            // already compromised, so is the cache. CB is meant to be enabled proactively under
-            // normal conditions; `clear_circuit_breaker` reseeds the reference if it ever ends
-            // up anchored badly.
-            if flag && !was_enabled {
-                let last: I80F48 = self.cache.last_oracle_price.into();
-                check!(
-                    last > I80F48::ZERO,
-                    MarginfiError::CircuitBreakerRequiresWarmCache
-                );
-                let now = Clock::get()?.unix_timestamp;
-                let age = now.saturating_sub(self.cache.last_oracle_price_timestamp);
-                check!(
-                    (0..=CB_ENABLE_MAX_PRICE_AGE_SECONDS).contains(&age),
-                    MarginfiError::CircuitBreakerRequiresWarmCache
-                );
-                // Seed with the multiplier-adjusted price so the reference matches the effective
-                // price observations feed (see `OraclePriceWithMultiplier::cb_observation`);
-                // seeding the raw price would spuriously trip the first observation on integration
-                // banks whose multiplier differs from one.
-                let multiplier: I80F48 = self.cache.price_multiplier.into();
-                let last_adjusted = last.checked_mul(multiplier).ok_or_else(math_error!())?;
-                let ref_price: I80F48 = self.cb_reference_price.into();
-                if ref_price == I80F48::ZERO {
-                    self.cb_reference_price = last_adjusted.into();
-                }
-                let window_ref_price: I80F48 = self.cb_window_reference_price.into();
-                if window_ref_price == I80F48::ZERO {
-                    self.cb_window_reference_price = last_adjusted.into();
-                    self.cb_window_started_at = now;
-                }
-            }
-            // Disable: zero halt + dedup state so a later re-enable starts clean.
-            // `cb_reference_price` is preserved; `clear_circuit_breaker` offers a reseed path.
-            if !flag && was_enabled {
-                self.reset_cb_runtime_state(Clock::get()?.unix_timestamp);
-            }
-            self.update_flag(flag, CIRCUIT_BREAKER_ENABLED);
+            self.set_circuit_breaker_enabled(flag)?;
         }
         set_if_some!(
             self.config.cb_deviation_bps_tiers,
@@ -865,36 +845,6 @@ impl BankImpl for Bank {
         overlap_end.saturating_sub(overlap_start).max(0) as u64
     }
 
-    /// The operational state whose deposit/repay/withdraw rules currently apply. For a
-    /// `CircuitBroken` bank this is the pre-break state (`cb_pre_break_state`) — so e.g. a bank
-    /// that was `ReduceOnly` before breaking does not silently re-enable deposits. For any
-    /// other bank it is just `operational_state`.
-    fn cb_effective_operational_state(&self) -> BankOperationalState {
-        if self.config.operational_state == BankOperationalState::CircuitBroken {
-            match self.cb_pre_break_state {
-                x if x == BankOperationalState::KilledByBankruptcy as u8 => {
-                    BankOperationalState::KilledByBankruptcy
-                }
-                x if x == BankOperationalState::Paused as u8 => BankOperationalState::Paused,
-                x if x == BankOperationalState::ReduceOnly as u8 => {
-                    BankOperationalState::ReduceOnly
-                }
-                x if x == BankOperationalState::ReduceOnlyWithBorrowingPower as u8 => {
-                    BankOperationalState::ReduceOnlyWithBorrowingPower
-                }
-                x if x == BankOperationalState::Operational as u8 => {
-                    BankOperationalState::Operational
-                }
-                x if x == BankOperationalState::Uninitialized as u8 => {
-                    BankOperationalState::Uninitialized
-                }
-                _ => BankOperationalState::Operational,
-            }
-        } else {
-            self.config.operational_state
-        }
-    }
-
     /// Read-only guard that rejects the current instruction when the live oracle price deviates
     /// from `cb_reference_price` by at least the first breach tier (`cb_deviation_bps_tiers[0]`),
     /// or from `cb_window_reference_price` by at least the long-window caps. The long-window
@@ -909,11 +859,10 @@ impl BankImpl for Bank {
         if !self.get_flag(CIRCUIT_BREAKER_ENABLED) {
             return Ok(());
         }
-        let confidence = oracle.confidence.max(I80F48::ZERO);
+        let confidence = cb_confidence(self.config.oracle_setup, &oracle);
 
-        // Without a usable reference there is nothing to compare against. The breaker seeds
-        // references at enable-time (warm-cache gate) or on the first observation, so this only
-        // skips genuinely cold banks.
+        // Without a usable reference there is nothing to compare against. The first observation
+        // after enable seeds the references, so this only skips banks not yet observed.
         let ref_price: I80F48 = self.cb_reference_price.into();
         let threshold = self.config.cb_deviation_bps_tiers[0];
         if ref_price > CB_MIN_REF_PRICE && threshold > 0 {
@@ -942,6 +891,7 @@ impl BankImpl for Bank {
             );
             let up_delta = (oracle.price - window_ref_price - confidence).max(I80F48::ZERO);
             let down_delta = (window_ref_price - oracle.price - confidence).max(I80F48::ZERO);
+            // At least one direction has zero deviation and skips division.
             let window_up_bps = cb_deviation_bps(up_delta, window_ref_price);
             let window_down_bps = cb_deviation_bps(down_delta, window_ref_price);
 
@@ -1019,8 +969,7 @@ impl BankImpl for Bank {
         let mut ref_price: I80F48 = self.cb_reference_price.into();
         let current = oracle.price;
 
-        // First-ever observation: seed the EMA and record dedup cursors. Normally already seeded
-        // at enable-time, but this path also covers banks that were never pulsed before enable.
+        // First observation after enable or a reseed: seed the references and dedup cursors.
         if ref_price == I80F48::ZERO {
             self.cb_reference_price = current.into();
             self.cb_window_reference_price = current.into();
@@ -1058,7 +1007,7 @@ impl BankImpl for Bank {
             return Ok(());
         }
 
-        let confidence = oracle.confidence.max(I80F48::ZERO);
+        let confidence = cb_confidence(self.config.oracle_setup, &oracle);
         let deviation_bps = cb_confidence_adjusted_deviation_bps(current, ref_price, confidence);
         let tiers = &self.config.cb_deviation_bps_tiers;
 
@@ -1383,6 +1332,28 @@ impl BankImpl for Bank {
         self.borrowing_position_count = self.borrowing_position_count.saturating_sub(1);
     }
 
+    /// Turns the circuit breaker on or off. Turning it on clears the references, and the next
+    /// price observation seeds them. Callers accrue interest before turning it off.
+    fn set_circuit_breaker_enabled(&mut self, enabled: bool) -> MarginfiResult {
+        let was_enabled = self.get_flag(CIRCUIT_BREAKER_ENABLED);
+        if enabled && !was_enabled {
+            self.clear_cb_references();
+        }
+        // Disable: zero halt + dedup state so a later re-enable starts clean.
+        if !enabled && was_enabled {
+            self.reset_cb_runtime_state(Clock::get()?.unix_timestamp);
+        }
+        self.update_flag(enabled, CIRCUIT_BREAKER_ENABLED);
+        Ok(())
+    }
+
+    /// Zeroes the EMA and long-window references. The next price observation seeds them.
+    fn clear_cb_references(&mut self) {
+        self.cb_reference_price = I80F48::ZERO.into();
+        self.cb_window_reference_price = I80F48::ZERO.into();
+        self.cb_window_started_at = 0;
+    }
+
     fn reset_cb_runtime_state(&mut self, now: i64) {
         // If the breaker escalated the bank into the non-expiring `CircuitBroken` end state,
         // restore the operational state it held beforehand (a no-op otherwise).
@@ -1455,6 +1426,42 @@ impl BankImpl for Bank {
 }
 
 #[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    fn bank(limit: u64, assets: f64) -> Bank {
+        let mut b = Bank::zeroed();
+        b.config.deposit_limit = limit;
+        b.asset_share_value = I80F48::ONE.into();
+        b.total_asset_shares = I80F48::from_num(assets).into();
+        b
+    }
+
+    #[test]
+    fn capacity_is_the_headroom_less_one_unit() {
+        assert_eq!(
+            bank(1_000, 998.0).get_remaining_deposit_capacity().unwrap(),
+            1
+        );
+        assert_eq!(
+            bank(1_000, 999.0).get_remaining_deposit_capacity().unwrap(),
+            0
+        );
+        assert_eq!(
+            bank(1_000, 999.5).get_remaining_deposit_capacity().unwrap(),
+            0
+        );
+        assert_eq!(
+            bank(1_000, 1_000.0)
+                .get_remaining_deposit_capacity()
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[cfg(test)]
 mod cb_tests {
     use super::*;
     use bytemuck::Zeroable;
@@ -1485,6 +1492,34 @@ mod cb_tests {
             confidence: I80F48::ZERO,
             source_time: 0,
         }
+    }
+
+    #[test]
+    fn deviation_overflow_trips_price_gate_and_breaker() {
+        let mut b = make_cb_bank();
+        let reference = price(10_000);
+        b.cb_reference_price = reference.into();
+        b.cb_window_reference_price = reference.into();
+
+        // The deviation is exactly 2^64 bps, which previously converted to zero.
+        let current = I80F48::from_num(1u128 << 64) + reference;
+        assert_eq!(cb_deviation_bps(current - reference, reference), u64::MAX);
+        assert!(b.cb_price_gate(obs(current)).is_err());
+        b.update_circuit_breaker(1_000, 1_000, obs(current))
+            .unwrap();
+        assert_eq!(b.cb_tier, 3);
+    }
+
+    #[test]
+    fn deviation_arithmetic_handles_bounds() {
+        assert_eq!(cb_deviation_bps(I80F48::ZERO, price(100)), 0);
+        assert_eq!(cb_deviation_bps(price(5), price(100)), 500);
+        assert_eq!(cb_deviation_bps(I80F48::MAX, price(1)), u64::MAX);
+        assert_eq!(
+            cb_deviation_bps(I80F48::from_num(10_000_000_000u64), I80F48::from_bits(1)),
+            u64::MAX
+        );
+        assert_eq!(cb_deviation_bps(price(1), I80F48::ZERO), u64::MAX);
     }
 
     /// Feed observations on distinct slots starting at `start_slot`, stepping by
@@ -2329,6 +2364,41 @@ mod cb_tests {
     }
 
     #[test]
+    fn static_confidence_band_does_not_widen_breaker() {
+        // Raw delta 6% with a 2% band: a Pyth bank discounts it to 4% (no breach), but a Scope or
+        // Switchboard band is an admin-set haircut, so the full 6% counts on both CB paths.
+        let banded = |p: u32| OraclePriceWithConfidence {
+            price: price(p),
+            confidence: I80F48::from_num(2),
+            source_time: 0,
+        };
+        for (setup, trips) in [
+            (OracleSetup::PythPushOracle, false),
+            (OracleSetup::Scope, true),
+            (OracleSetup::ScopeKamino, true),
+            (OracleSetup::ScopeJuplend, true),
+            (OracleSetup::SwitchboardPull, true),
+            (OracleSetup::KaminoSwitchboardPull, true),
+        ] {
+            let mut b = make_cb_bank();
+            b.config.oracle_setup = setup;
+            b.cb_reference_price = price(100).into();
+            assert_eq!(
+                b.cb_price_gate(banded(106)).is_err(),
+                trips,
+                "{setup:?} gate"
+            );
+
+            let mut b = make_cb_bank();
+            b.config.oracle_setup = setup;
+            b.update_circuit_breaker(1_000, 1_000, obs(price(100)))
+                .unwrap();
+            b.update_circuit_breaker(1_001, 1_002, banded(106)).unwrap();
+            assert_eq!(b.cb_tier != 0, trips, "{setup:?} pulse");
+        }
+    }
+
+    #[test]
     fn price_gate_trips_on_long_window_deviation() {
         // A slow-walked price keeps the EMA reference close to spot (per-pulse deviation is
         // small) while drifting far from the long-window anchor — the gate must still trip.
@@ -2355,6 +2425,33 @@ mod cb_tests {
         b.cb_reference_price = price(60).into();
         let err = b.cb_price_gate(obs(price(60))).unwrap_err();
         assert_eq!(err, error!(MarginfiError::CircuitBreakerPriceJump));
+    }
+
+    #[test]
+    fn price_gate_long_window_respects_confidence_in_both_directions() {
+        let mut b = make_cb_bank();
+        b.config.oracle_setup = OracleSetup::PythPushOracle;
+        b.cb_window_reference_price = price(100).into();
+        for (current, trips) in [
+            (98, false),
+            (102, false),
+            (121, false),
+            (122, true),
+            (59, false),
+            (58, true),
+        ] {
+            b.cb_reference_price = price(current).into();
+            assert_eq!(
+                b.cb_price_gate(OraclePriceWithConfidence {
+                    price: price(current),
+                    confidence: price(2),
+                    source_time: 0,
+                })
+                .is_err(),
+                trips,
+                "price {current}"
+            );
+        }
     }
 
     // Interest-freeze overlap (`cb_frozen_seconds`)
@@ -2444,45 +2541,6 @@ mod cb_tests {
     }
 
     // ---- Pre-break state restore -------------------------------------------------------------
-
-    #[test]
-    fn cb_effective_operational_state_resolves_pre_break() {
-        // For a non-`CircuitBroken` bank the effective state is just `operational_state`.
-        let mut b = make_cb_bank();
-        b.config.operational_state = BankOperationalState::ReduceOnly;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-
-        // For a `CircuitBroken` bank it resolves to the stashed pre-break state.
-        b.config.operational_state = BankOperationalState::CircuitBroken;
-        b.cb_pre_break_state = BankOperationalState::ReduceOnly as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnly
-        );
-        b.cb_pre_break_state = BankOperationalState::ReduceOnlyWithBorrowingPower as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::ReduceOnlyWithBorrowingPower
-        );
-        b.cb_pre_break_state = BankOperationalState::Operational as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Operational
-        );
-        b.cb_pre_break_state = BankOperationalState::Paused as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::Paused
-        );
-        b.cb_pre_break_state = BankOperationalState::KilledByBankruptcy as u8;
-        assert_eq!(
-            b.cb_effective_operational_state(),
-            BankOperationalState::KilledByBankruptcy
-        );
-    }
 
     #[test]
     fn reset_cb_runtime_state_restores_pre_break_state() {

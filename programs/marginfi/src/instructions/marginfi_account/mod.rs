@@ -1,8 +1,11 @@
 mod admin_close;
+mod admin_close_bankrupt;
+mod backfill_position_costs;
 mod borrow;
 mod close;
 mod close_balance;
 mod close_liquid_record;
+mod close_orphan_liquid_record;
 mod deposit;
 mod emissions;
 mod flashloan;
@@ -24,8 +27,8 @@ mod withdraw;
 
 use anchor_lang::{prelude::*, system_program};
 use marginfi_type_crate::types::{
-    MarginfiAccount, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
-    ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+    MarginfiAccount, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
+    ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
 };
 use std::cell::RefMut;
 
@@ -35,7 +38,7 @@ use crate::{check, check_eq, prelude::*};
 /// order closure eligibility.
 fn check_order_close_state(account: &MarginfiAccount) -> MarginfiResult {
     check!(
-        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_RISK_ADMIN_LIQUIDATION),
+        !account.get_flag(ACCOUNT_IN_RECEIVERSHIP | ACCOUNT_IN_DELEVERAGE),
         MarginfiError::UnexpectedLiquidationState
     );
     check!(
@@ -51,6 +54,22 @@ fn check_order_close_state(account: &MarginfiAccount) -> MarginfiResult {
         MarginfiError::IllegalAction
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod order_close_state_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn rejects_deleverage_and_receivership_independently() {
+        let mut account = MarginfiAccount::zeroed();
+        assert!(check_order_close_state(&account).is_ok());
+        for flag in [ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_DELEVERAGE] {
+            account.account_flags = flag;
+            assert!(check_order_close_state(&account).is_err());
+        }
+    }
 }
 
 /// Load a live marginfi account, or return `None` for a closed account.
@@ -77,10 +96,13 @@ fn load_marginfi_account_unless_closed<'a>(
 }
 
 pub use admin_close::*;
+pub use admin_close_bankrupt::*;
+pub use backfill_position_costs::*;
 pub use borrow::*;
 pub use close::*;
 pub use close_balance::*;
 pub use close_liquid_record::*;
+pub use close_orphan_liquid_record::*;
 pub use deposit::*;
 pub use emissions::*;
 pub use flashloan::*;

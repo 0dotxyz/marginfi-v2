@@ -14,12 +14,23 @@ pub mod utils;
 use anchor_lang::prelude::*;
 use instructions::*;
 use marginfi_type_crate::types::{
-    BankConfigCompact, BankConfigFast, BankConfigGov, EmodeEntry, InterestRateConfigOpt,
-    OrderTrigger, RebalanceMove, WrappedI80F48, MAX_EMODE_ENTRIES,
+    BankConfigCompact, BankConfigFast, BankConfigGov, DriftConfigCompact, EmodeEntry,
+    InterestRateConfigOpt, JuplendConfigCompact, KaminoConfigCompact, OrderTrigger, RebalanceMove,
+    SolendConfigCompact, WrappedI80F48, MAX_EMODE_ENTRIES,
 };
 use prelude::*;
 
 pub use id_crate::ID;
+
+// The type crate keeps its own copy of each network's program ID for clients built without Anchor.
+const _: () = {
+    let (program, sdk) = (ID.to_bytes(), marginfi_type_crate::ID.to_bytes());
+    let mut i = 0;
+    while i < program.len() {
+        assert!(program[i] == sdk[i]);
+        i += 1;
+    }
+};
 
 #[program]
 pub mod marginfi {
@@ -389,6 +400,14 @@ pub mod marginfi {
         marginfi_account::close_liquidation_record(ctx)
     }
 
+    /// (permissionless) Close a liquidation record whose marginfi account no longer links to it
+    /// (closed, or re-created at the same address). Rent goes to the global fee wallet.
+    pub fn marginfi_account_close_orphan_liq_record(
+        ctx: Context<CloseOrphanLiquidationRecord>,
+    ) -> MarginfiResult {
+        marginfi_account::close_orphan_liquidation_record(ctx)
+    }
+
     /// (permissionless) Tag an unhealthy account, growing the allowed liquidation premium over
     /// time. Calling it on an account that is healthy again clears its existing tag.
     pub fn marginfi_account_tag_liq_record<'info>(
@@ -498,9 +517,10 @@ pub mod marginfi {
     }
 
     /// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
-    /// `(src_index, dst_index, amount)` over the banks passed in remaining_accounts; validates
+    /// `(src_index, dst_index, amount)` over participating banks; validates
     /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
-    /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden.
+    /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden. The indices skip a
+    /// bank whose venue is in an emergency.
     pub fn marginfi_account_start_rebalance<'info>(
         ctx: Context<'info, StartRebalance<'info>>,
         moves: Vec<RebalanceMove>,
@@ -562,7 +582,8 @@ pub mod marginfi {
 
     /// (permissionless keeper) End Order execution
     /// * Closes the Order (keeper keeps the rent)
-    /// * Closes the borrow position involved in the Order, the lending position remains open
+    /// * Closes the borrow position involved in the Order; the lending balance slot remains open.
+    ///   If its assets are emptied, its tag is cleared and other Orders sharing it are orphaned.
     /// * User health must be "unchanged" (within Order requirements i.e. minus slippage). Keeper
     ///   may keep any slippage in excess of what was needed to complete the Order as profit.
     /// * `StartExecuteOrder` must appear earlier in the tx
@@ -574,6 +595,15 @@ pub mod marginfi {
     ) -> MarginfiResult {
         marginfi_account::end_execute_order(ctx)
     }
+    /// (permissionless) Refresh balance cost flags. Remaining accounts must contain one bank
+    /// per active balance, in balance order. No oracle accounts are required. Refresh affected
+    /// accounts again after changing a bank's circuit breaker setting.
+    pub fn marginfi_account_backfill_position_costs<'info>(
+        ctx: Context<'info, BackfillPositionCosts<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::backfill_position_costs(ctx)
+    }
+
     /// (account authority) Deposit assets into a bank. Accrues interest, records deposit, and
     /// transfers tokens from the signer's token account to the bank's liquidity vault.
     pub fn lending_account_deposit<'info>(
@@ -753,17 +783,32 @@ pub mod marginfi {
     ///
     /// * **NO USER** has a Balance in this bank (zero-shares on the bank  is not sufficient to
     ///   guarantee this, a user can have a zero-share Balance, this could brick their account.)
-    /// * fee and insurance vault balances are withdrawn (unless you don't care if they are lost
-    ///   **FOREVER**).
-    /// * all three vault token-account balances are zero (or you don't care if anything remaining
-    ///   is lost **FOREVER**), including the liquidity vault
-    /// * all three outstanding-fee fields are zero (or you don't care if anything remaining is lost
-    ///   **FOREVER**)
-    pub fn lending_pool_close_bank(
-        ctx: Context<LendingPoolCloseBank>,
+    ///
+    /// Sweeps the three vaults to the admin's token account and closes them. Program fees and
+    /// premium still owed block the close while the liquidity vault holds funds. Kamino/JupLend
+    /// banks use their own close instructions; Solend banks can't be closed. Drift banks close here,
+    /// leaving the Drift user and its entire position on Drift, including any backing for
+    /// destroyed shares.
+    pub fn close_bank(ctx: Context<CloseBank>, force_close: Option<bool>) -> MarginfiResult {
+        marginfi_group::close_bank(ctx, force_close)
+    }
+
+    /// (admin only) `close_bank` for a Kamino bank, withdrawing its seed position first. Harvest any
+    /// farm rewards with `kamino_harvest_reward` first: they can't be harvested once the bank is
+    /// closed.
+    pub fn close_bank_kamino(
+        ctx: Context<CloseBankKamino>,
         force_close: Option<bool>,
     ) -> MarginfiResult {
-        marginfi_group::lending_pool_close_bank(ctx, force_close)
+        marginfi_group::close_bank_kamino(ctx, force_close)
+    }
+
+    /// (admin only) `close_bank` for a JupLend bank, withdrawing its seed position first.
+    pub fn close_bank_juplend(
+        ctx: Context<CloseBankJuplend>,
+        force_close: Option<bool>,
+    ) -> MarginfiResult {
+        marginfi_group::close_bank_juplend(ctx, force_close)
     }
 
     /// (account authority) Transfer all positions to a new account under a new authority. The old
@@ -807,6 +852,17 @@ pub mod marginfi {
     /// blocking state flags. Rent is returned to the group's global fee wallet.
     pub fn admin_close_account(ctx: Context<AdminCloseAccount>) -> MarginfiResult {
         marginfi_account::admin_close_account(ctx)
+    }
+
+    /// (risk admin only) Close an account left disabled by `lending_pool_handle_bankruptcy`,
+    /// purging its residual balances and seizing isolated-tier deposits. Rent, the rebalance fee
+    /// pool and seized deposits go to the global fee wallet.
+    /// Remaining accounts: one writable bank per active balance, in balance order, then the
+    /// seizure accounts of each isolated deposit (see the handler).
+    pub fn admin_close_bankrupt_account<'info>(
+        ctx: Context<'info, AdminCloseBankruptAccount<'info>>,
+    ) -> MarginfiResult {
+        marginfi_account::admin_close_bankrupt_account(ctx)
     }
 
     /// (Permissionless) Refresh the internal risk engine health cache. Useful for liquidators and
@@ -928,12 +984,21 @@ pub mod marginfi {
         marginfi_group::initialize_staked_settings(ctx, settings)
     }
 
-    /// (slow governance_admin only) Edit the staked collateral settings for the group.
+    /// (slow governance_admin only) Edit the staked collateral settings for the group, other than
+    /// the circuit breaker (see `edit_staked_settings_fast`).
     pub fn edit_staked_settings(
         ctx: Context<EditStakedSettings>,
         settings: StakedSettingsEditConfig,
     ) -> MarginfiResult {
         marginfi_group::edit_staked_settings(ctx, settings)
+    }
+
+    /// (admin only) Edit the circuit breaker settings that staked collateral banks inherit.
+    pub fn edit_staked_settings_fast(
+        ctx: Context<EditStakedSettingsFast>,
+        settings: StakedSettingsEditConfigFast,
+    ) -> MarginfiResult {
+        marginfi_group::edit_staked_settings_fast(ctx, settings)
     }
 
     /// (permissionless) Propagate updated staked settings to a staked collateral bank.
@@ -1091,7 +1156,7 @@ pub mod marginfi {
     /// user anything. Only usable after all the debt has been settled on a bank in deleveraging
     /// mode, i.e. `TOKENLESS_REPAYMENTS_ALLOWED` and `TOKENLESS_REPAYMENTS_COMPLETE`. Used to clear
     /// abandoned lending positions in a now-worthless bank so it can be closed via
-    /// `lending_pool_close_bank`.
+    /// `close_bank`.
     pub fn purge_deleverage_balance(
         ctx: Context<LendingAccountPurgeDelevBalance>,
     ) -> MarginfiResult {
@@ -1114,6 +1179,10 @@ pub mod marginfi {
     /// (user) Deposit into a Kamino pool through a marginfi account
     /// * amount - in the liquidity token (e.g. if there is a Kamino USDC bank, pass the amount of
     ///   USDC desired), in native decimals.
+    /// * refresh_reserve - defaults to false. When true, refresh the reserve and then the
+    ///   obligation before calculating amounts. The reserve refresh skips oracle price updates;
+    ///   callers may need a separate Kamino price refresh. When false, callers must supply the
+    ///   necessary reserve and obligation refreshes before this instruction.
     pub fn kamino_deposit<'info>(
         ctx: Context<'info, KaminoDeposit<'info>>,
         amount: u64,
@@ -1124,12 +1193,15 @@ pub mod marginfi {
 
     /// (user) Withdraw from a Kamino pool through a marginfi account
     /// * amount - in the collateral token (NOT liquidity token), in native decimals. Must convert
-    ///     from collateral to liquidity token amounts using the current exchange rate.
+    ///   from collateral to liquidity token amounts using the current exchange rate.
     /// * if group rate limits are enabled, include the withdrawn bank's oracle group in
     ///   `remaining_accounts`
     /// * flags - optional bitflags:
     ///   - bit 0 (`0x01`): withdraw all
-    ///   - bit 1 (`0x02`): refresh reserve via batch refresh
+    ///   - bit 1 (`0x02`): refresh the reserve and then the obligation before calculating amounts
+    ///     (the reserve refresh skips oracle price updates)
+    ///   With bit 1 unset, callers must supply the necessary reserve and obligation refreshes.
+    ///   A separate Kamino price refresh may still be needed when bit 1 is set.
     pub fn kamino_withdraw<'info>(
         ctx: Context<'info, KaminoWithdraw<'info>>,
         amount: u64,
@@ -1142,10 +1214,16 @@ pub mod marginfi {
     /// accounts 0 and 1 respectively.
     pub fn lending_pool_add_bank_kamino(
         ctx: Context<LendingPoolAddBankKamino>,
-        bank_config: state::kamino::KaminoConfigCompact,
+        bank_config: KaminoConfigCompact,
         bank_seed: u64,
     ) -> MarginfiResult {
         kamino::lending_pool_add_bank_kamino(ctx, bank_config, bank_seed)
+    }
+
+    /// (permissionless) Refresh a JupLend bank's global, token and Earn-position emergency state.
+    /// Changes at Fluid take effect in health checks only after this instruction is called.
+    pub fn propagate_juplend_emergency(ctx: Context<PropagateJuplendEmergency>) -> MarginfiResult {
+        juplend::propagate_juplend_emergency(ctx)
     }
 
     /// (permissionless) Copy the emergency flag of a Kamino lending market onto a bank in that
@@ -1173,7 +1251,7 @@ pub mod marginfi {
     /// (governance_admin only) Add a Drift bank to the group.
     pub fn lending_pool_add_bank_drift(
         ctx: Context<LendingPoolAddBankDrift>,
-        bank_config: state::drift::DriftConfigCompact,
+        bank_config: DriftConfigCompact,
         bank_seed: u64,
     ) -> MarginfiResult {
         drift::lending_pool_add_bank_drift(ctx, bank_config, bank_seed)
@@ -1231,7 +1309,7 @@ pub mod marginfi {
     /// (slow governance_admin) Add a Solend bank to the marginfi group
     pub fn lending_pool_add_bank_solend(
         ctx: Context<LendingPoolAddBankSolend>,
-        bank_config: state::solend::SolendConfigCompact,
+        bank_config: SolendConfigCompact,
         bank_seed: u64,
     ) -> MarginfiResult {
         solend::lending_pool_add_bank_solend(ctx, bank_config, bank_seed)
@@ -1278,7 +1356,7 @@ pub mod marginfi {
     /// 1. JupLend `Lending` state
     pub fn lending_pool_add_bank_juplend(
         ctx: Context<LendingPoolAddBankJuplend>,
-        bank_config: state::juplend::JuplendConfigCompact,
+        bank_config: JuplendConfigCompact,
         bank_seed: u64,
     ) -> MarginfiResult {
         juplend::lending_pool_add_bank_juplend(ctx, bank_config, bank_seed)

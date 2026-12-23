@@ -2,7 +2,8 @@ use super::marginfi_account::MarginfiAccountFixture;
 #[cfg(feature = "transfer-hook")]
 use crate::transfer_hook::TEST_HOOK_ID;
 use crate::{
-    bank::BankFixture, kamino::KaminoFixture, marginfi_group::*, native, spl::*, utils::*,
+    bank::BankFixture, kamino::KaminoFixture, marginfi_group::*, native, native_cpi_example,
+    spl::*, utils::*,
 };
 
 use anchor_lang::{prelude::*, InstructionData, ToAccountMetas};
@@ -18,10 +19,8 @@ use juplend_mocks::liquidity::client as juplend_liquidity;
 use juplend_mocks::state::Lending as JuplendLending;
 use kamino_mocks::mock_kamino_lending_processor;
 use kamino_mocks::state::{MinimalLendingMarket, MinimalObligation, MinimalReserve};
-use marginfi::state::{
-    bank::BankImpl, drift::DriftConfigCompact, juplend::JuplendConfigCompact,
-    kamino::KaminoConfigCompact,
-};
+use marginfi::state::bank::BankImpl;
+use marginfi_type_crate::ix_builders;
 use marginfi_type_crate::pdas::{
     derive_bank_vault, derive_bank_vault_authority, derive_drift_insurance_fund_vault,
     derive_drift_signer, derive_drift_spot_market, derive_drift_spot_market_vault,
@@ -37,7 +36,8 @@ use marginfi_type_crate::{
     constants::{MAX_ORACLE_KEYS, PYTH_PUSH_MIGRATED_DEPRECATED},
     types::{
         centi_to_u32, make_points, milli_to_u32, BankConfig, BankOperationalState, BankVaultType,
-        InterestRateConfig, OracleSetup, RatePoint, RiskTier, INTEREST_CURVE_SEVEN_POINT,
+        DriftConfigCompact, InterestRateConfig, JuplendConfigCompact, KaminoConfigCompact,
+        OracleSetup, RatePoint, RiskTier, INTEREST_CURVE_SEVEN_POINT,
     },
 };
 use pyth_solana_receiver_sdk::price_update::{PriceUpdateV2, VerificationLevel};
@@ -46,7 +46,6 @@ use solana_sdk::{account::AccountSharedData, entrypoint::ProgramResult};
 use fixed_macro::types::I80F48;
 use lazy_static::lazy_static;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_program::{hash::Hash, sysvar};
 use solana_program_test::*;
 use solana_sdk::{
     account::Account,
@@ -55,9 +54,10 @@ use solana_sdk::{
     signer::Signer,
     transaction::Transaction,
 };
+use solana_sdk::{hash::Hash, sysvar};
 
+use anchor_lang::solana_program::clock::Clock;
 use anchor_lang::system_program;
-use solana_program::clock::Clock;
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 #[derive(Default, Debug, Clone)]
@@ -201,9 +201,10 @@ pub struct TestBankSetting {
     pub config: Option<BankConfig>,
 }
 
-#[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Default, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub enum BankMint {
     /// $1
+    #[default]
     Usdc,
     /// $2
     Fixed,
@@ -247,12 +248,6 @@ pub enum BankMint {
     KaminoUsdc,
 }
 
-impl Default for BankMint {
-    fn default() -> Self {
-        Self::Usdc
-    }
-}
-
 impl BankMint {
     pub fn is_integration_bank(&self) -> bool {
         matches!(self, Self::KaminoUsdc)
@@ -273,11 +268,72 @@ pub struct TestFixture {
     pub pyusd_mint: MintFixture,
 }
 
+/// Enables the circuit breaker on `bank` and trips it into an active halt with a large oracle
+/// spike. Afterward `feed` is back at `base_native` and every standard feed reads fresh.
+pub async fn enable_cb_and_trip_halt(
+    test_f: &TestFixture,
+    bank: &BankFixture,
+    feed: Pubkey,
+    base_native: i64,
+) -> anyhow::Result<()> {
+    let warm_time: i64 = 100;
+    let warm_slot: u64 = 1_000;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, warm_time)
+        .await;
+    test_f.set_clock(warm_slot, warm_time).await;
+    bank.update_config(standard_cb_config(), None).await?;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // A single +100% spike trips a halt on the first breaching pulse.
+    let trip_time = warm_time + 1;
+    test_f.set_clock(warm_slot + 10, trip_time).await;
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native.saturating_mul(2), 0, trip_time)
+        .await;
+    test_f
+        .marginfi_group
+        .try_pulse_bank_price_cache(bank)
+        .await?;
+
+    // Restore the feed so callers don't trip the inline price gate, and refresh the standard
+    // feeds so post-trip borrows/withdraws see fresh oracles.
+    test_f
+        .set_pyth_oracle_price_native(feed, base_native, 0, trip_time)
+        .await;
+    for refreshed in [PYTH_SOL_FEED, PYTH_USDC_FEED, PYTH_PYUSD_FEED] {
+        test_f.set_pyth_oracle_timestamp(refreshed, trip_time).await;
+    }
+    Ok(())
+}
+
 pub struct KaminoBankSetup {
     pub test_f: TestFixture,
     pub bank_f: BankFixture,
     pub obligation: Pubkey,
     pub reserve_liquidity_supply: Pubkey,
+}
+
+/// Select external and internal Kamino refreshes independently.
+#[derive(Clone, Copy, Debug)]
+pub struct KaminoRefreshOptions {
+    pub external: bool,
+    pub internal: bool,
+    /// Use a batch reserve refresh without oracle updates for the external refresh.
+    pub skip_external_price_updates: bool,
+}
+
+impl Default for KaminoRefreshOptions {
+    fn default() -> Self {
+        Self {
+            external: true,
+            internal: false,
+            skip_external_price_updates: false,
+        }
+    }
 }
 
 impl KaminoBankSetup {
@@ -307,35 +363,16 @@ impl KaminoBankSetup {
             .await
     }
 
-    /// Put the reserve into emergency mode, in the state a later `refresh_reserve` leaves it:
-    /// current slot, not stale, price status cleared.
     pub async fn set_reserve_emergency_mode(&self) {
-        let slot = self.test_f.get_clock().await.slot;
-        let reserve_key = self.bank_f.load().await.integration_acc_1;
-        let mut account = self.test_f.try_load(&reserve_key).await.unwrap().unwrap();
-        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
-        reserve.config.emergency_mode = 1;
-        reserve.slot = slot;
-        reserve.stale = 0;
-        reserve.price_status = 0;
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&reserve_key, &AccountSharedData::from(account));
+            .set_kamino_reserve_emergency_mode(&self.bank_f)
+            .await;
     }
 
-    /// Flip `LendingMarket.emergency_mode` on the market behind this bank, as Kamino's
-    /// `update_lending_market` would. Writes the one byte directly: the rest of the account is
-    /// real klend state the mock must keep.
     pub async fn set_market_emergency_mode(&self, on: bool) {
-        let market_key = self.load_reserve().await.lending_market;
-        let mut account = self.test_f.try_load(&market_key).await.unwrap().unwrap();
-        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
-        account.data[offset] = u8::from(on);
         self.test_f
-            .context
-            .borrow_mut()
-            .set_account(&market_key, &AccountSharedData::from(account));
+            .set_kamino_market_emergency_mode(&self.bank_f, on)
+            .await;
     }
 
     /// Permissionlessly copy the market's emergency flag onto the bank.
@@ -346,16 +383,13 @@ impl KaminoBankSetup {
         let lending_market = self.load_reserve().await.lending_market;
         let ctx = self.test_f.context.borrow_mut();
 
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::PropagateKaminoMarketEmergency {
+        let ix = ix_builders::kamino::propagate_kamino_market_emergency(
+            &ix_builders::kamino::PropagateKaminoMarketEmergency {
                 reserve: reserve_key,
                 lending_market,
                 bank: self.bank_f.key,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::PropagateKaminoMarketEmergency {}.data(),
-        };
+            },
+        );
 
         let tx = Transaction::new_signed_with_payer(
             &[ix],
@@ -770,11 +804,19 @@ impl TestFixture {
         #[cfg(feature = "transfer-hook")]
         program.add_program("test_transfer_hook", TEST_HOOK_ID, None);
         program.add_program("mocks", mocks::ID, None);
+        if native_cpi_example::program_path().exists() {
+            program.add_program(
+                "native_cpi_example",
+                native_cpi_example::NATIVE_CPI_EXAMPLE_ID,
+                None,
+            );
+        }
 
         program.prefer_bpf(false);
         let requires_real_kamino_program = add_integration_programs;
         let mut original_sbf_out_dir = None;
 
+        // ProgramTest's processor! macro uses the unqualified standard Result type.
         if requires_real_kamino_program {
             original_sbf_out_dir = Some(std::env::var_os("SBF_OUT_DIR"));
             let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -797,22 +839,19 @@ impl TestFixture {
             program.add_program("token_metadata", TOKEN_METADATA_PROGRAM_ID, None);
             program.prefer_bpf(false);
         } else {
-            program.add_program(
-                "kamino_lending",
-                kamino_mocks::kamino_lending::ID,
-                processor!(mock_kamino_lending_processor),
-            );
-            program.add_program(
-                "kamino_farms",
-                kamino_mocks::kamino_farms::ID,
-                processor!(mock_kamino_lending_processor),
-            );
+            program.add_program("kamino_lending", kamino_mocks::kamino_lending::ID, {
+                use std::result::Result;
+                processor!(mock_kamino_lending_processor)
+            });
+            program.add_program("kamino_farms", kamino_mocks::kamino_farms::ID, {
+                use std::result::Result;
+                processor!(mock_kamino_lending_processor)
+            });
         }
-        program.add_program(
-            "fake_kamino_lending",
-            FAKE_KAMINO_PROGRAM_ID,
-            processor!(mock_kamino_lending_processor),
-        );
+        program.add_program("fake_kamino_lending", FAKE_KAMINO_PROGRAM_ID, {
+            use std::result::Result;
+            processor!(mock_kamino_lending_processor)
+        });
 
         let usdc_keypair = Keypair::new();
         let fixed_keypair = Keypair::new();
@@ -1307,7 +1346,7 @@ impl TestFixture {
             .unwrap()
     }
 
-    async fn process_ixs(
+    pub async fn process_ixs(
         ctx: Rc<RefCell<ProgramTestContext>>,
         ixs: &[Instruction],
     ) -> std::result::Result<(), BanksClientError> {
@@ -1465,45 +1504,48 @@ impl TestFixture {
             0,
         );
 
-        let add_bank_accounts = marginfi::accounts::LendingPoolAddBankKamino {
-            group: test_f.marginfi_group.key,
-            governance_admin: test_f.payer(),
-            fee_payer: test_f.payer(),
-            bank_mint: reserve_mint.key,
-            bank: bank_key,
-            integration_acc_1: reserve_key,
-            integration_acc_2: obligation,
-            liquidity_vault_authority,
-            liquidity_vault: derive_bank_vault(&bank_key, BankVaultType::Liquidity, &marginfi::ID)
+        let mut add_bank_ix = ix_builders::kamino::lending_pool_add_bank_kamino(
+            &ix_builders::kamino::LendingPoolAddBankKamino {
+                group: test_f.marginfi_group.key,
+                governance_admin: test_f.payer(),
+                fee_payer: test_f.payer(),
+                bank_mint: reserve_mint.key,
+                bank: bank_key,
+                integration_acc_1: reserve_key,
+                integration_acc_2: obligation,
+                liquidity_vault_authority,
+                liquidity_vault: derive_bank_vault(
+                    &bank_key,
+                    BankVaultType::Liquidity,
+                    &marginfi::ID,
+                )
                 .0,
-            insurance_vault_authority: derive_bank_vault_authority(
-                &bank_key,
-                BankVaultType::Insurance,
-                &marginfi::ID,
-            )
-            .0,
-            insurance_vault: derive_bank_vault(&bank_key, BankVaultType::Insurance, &marginfi::ID)
+                insurance_vault_authority: derive_bank_vault_authority(
+                    &bank_key,
+                    BankVaultType::Insurance,
+                    &marginfi::ID,
+                )
                 .0,
-            fee_vault_authority: derive_bank_vault_authority(
-                &bank_key,
-                BankVaultType::Fee,
-                &marginfi::ID,
-            )
-            .0,
-            fee_vault: derive_bank_vault(&bank_key, BankVaultType::Fee, &marginfi::ID).0,
-            token_program: reserve_mint.token_program,
-            system_program: system_program::ID,
-            instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-        };
-        let mut add_bank_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: add_bank_accounts.to_account_metas(Some(true)),
-            data: marginfi::instruction::LendingPoolAddBankKamino {
-                bank_config,
-                bank_seed: KAMINO_TEST_BANK_SEED,
-            }
-            .data(),
-        };
+                insurance_vault: derive_bank_vault(
+                    &bank_key,
+                    BankVaultType::Insurance,
+                    &marginfi::ID,
+                )
+                .0,
+                fee_vault_authority: derive_bank_vault_authority(
+                    &bank_key,
+                    BankVaultType::Fee,
+                    &marginfi::ID,
+                )
+                .0,
+                fee_vault: derive_bank_vault(&bank_key, BankVaultType::Fee, &marginfi::ID).0,
+                token_program: reserve_mint.token_program,
+                system_program: system_program::ID,
+                instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+            },
+            bank_config,
+            KAMINO_TEST_BANK_SEED,
+        );
         add_bank_ix
             .accounts
             .push(AccountMeta::new_readonly(PYTH_USDC_FEED, false));
@@ -1518,9 +1560,8 @@ impl TestFixture {
         let user_metadata = derive_kamino_user_metadata(&liquidity_vault_authority).0;
         create_system_account_if_missing(test_f.context.clone(), user_metadata).await;
 
-        let init_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::KaminoInitObligation {
+        let init_ix = ix_builders::kamino::kamino_init_obligation(
+            &ix_builders::kamino::KaminoInitObligation {
                 fee_payer: test_f.payer(),
                 bank: bank_key,
                 signer_token_account: init_source.key,
@@ -1549,13 +1590,9 @@ impl TestFixture {
                 instruction_sysvar_account: sysvar::instructions::ID,
                 rent: sysvar::rent::ID,
                 system_program: system_program::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::KaminoInitObligation {
-                amount: KAMINO_INIT_OBLIGATION_NOMINAL_AMOUNT,
-            }
-            .data(),
-        };
+            },
+            KAMINO_INIT_OBLIGATION_NOMINAL_AMOUNT,
+        );
         let cu_ix = ComputeBudgetInstruction::set_compute_unit_limit(2_000_000);
 
         Self::process_ixs(test_f.context.clone(), &[cu_ix, init_ix])
@@ -1701,46 +1738,49 @@ impl TestFixture {
             0,
         );
 
-        let add_bank_accounts = marginfi::accounts::LendingPoolAddBankDrift {
-            group: self.marginfi_group.key,
-            governance_admin: self.payer(),
-            fee_payer: self.payer(),
-            bank_mint: mint.key,
-            bank: bank_key,
-            integration_acc_1: spot_market,
-            integration_acc_2: drift_user,
-            integration_acc_3: drift_user_stats,
-            liquidity_vault_authority,
-            liquidity_vault: derive_bank_vault(&bank_key, BankVaultType::Liquidity, &marginfi::ID)
+        let mut add_bank_ix = ix_builders::drift::lending_pool_add_bank_drift(
+            &ix_builders::drift::LendingPoolAddBankDrift {
+                group: self.marginfi_group.key,
+                governance_admin: self.payer(),
+                fee_payer: self.payer(),
+                bank_mint: mint.key,
+                bank: bank_key,
+                integration_acc_1: spot_market,
+                integration_acc_2: drift_user,
+                integration_acc_3: drift_user_stats,
+                liquidity_vault_authority,
+                liquidity_vault: derive_bank_vault(
+                    &bank_key,
+                    BankVaultType::Liquidity,
+                    &marginfi::ID,
+                )
                 .0,
-            insurance_vault_authority: derive_bank_vault_authority(
-                &bank_key,
-                BankVaultType::Insurance,
-                &marginfi::ID,
-            )
-            .0,
-            insurance_vault: derive_bank_vault(&bank_key, BankVaultType::Insurance, &marginfi::ID)
+                insurance_vault_authority: derive_bank_vault_authority(
+                    &bank_key,
+                    BankVaultType::Insurance,
+                    &marginfi::ID,
+                )
                 .0,
-            fee_vault_authority: derive_bank_vault_authority(
-                &bank_key,
-                BankVaultType::Fee,
-                &marginfi::ID,
-            )
-            .0,
-            fee_vault: derive_bank_vault(&bank_key, BankVaultType::Fee, &marginfi::ID).0,
-            token_program: spl_token::ID,
-            system_program: system_program::ID,
-            instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-        };
-        let mut add_bank_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: add_bank_accounts.to_account_metas(Some(true)),
-            data: marginfi::instruction::LendingPoolAddBankDrift {
-                bank_config,
-                bank_seed,
-            }
-            .data(),
-        };
+                insurance_vault: derive_bank_vault(
+                    &bank_key,
+                    BankVaultType::Insurance,
+                    &marginfi::ID,
+                )
+                .0,
+                fee_vault_authority: derive_bank_vault_authority(
+                    &bank_key,
+                    BankVaultType::Fee,
+                    &marginfi::ID,
+                )
+                .0,
+                fee_vault: derive_bank_vault(&bank_key, BankVaultType::Fee, &marginfi::ID).0,
+                token_program: spl_token::ID,
+                system_program: system_program::ID,
+                instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+            },
+            bank_config,
+            bank_seed,
+        );
         add_bank_ix
             .accounts
             .push(AccountMeta::new_readonly(PYTH_USDC_FEED, false));
@@ -1752,9 +1792,8 @@ impl TestFixture {
             .unwrap();
 
         let init_source = mint.create_token_account_and_mint_to(1.0).await;
-        let init_user_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::DriftInitUser {
+        let init_user_ix = ix_builders::drift::drift_init_user(
+            &ix_builders::drift::DriftInitUser {
                 fee_payer: self.payer(),
                 signer_token_account: init_source.key,
                 bank: bank_key,
@@ -1776,13 +1815,9 @@ impl TestFixture {
                 token_program: mint.token_program,
                 rent: sysvar::rent::ID,
                 system_program: system_program::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::DriftInitUser {
-                amount: DRIFT_INIT_USER_NOMINAL_AMOUNT,
-            }
-            .data(),
-        };
+            },
+            DRIFT_INIT_USER_NOMINAL_AMOUNT,
+        );
         Self::process_ixs(self.context.clone(), &[cu_ix, init_user_ix])
             .await
             .unwrap();
@@ -2162,9 +2197,8 @@ impl TestFixture {
             0,
         );
 
-        let mut add_bank_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::LendingPoolAddBankJuplend {
+        let mut add_bank_ix = ix_builders::juplend::lending_pool_add_bank_juplend(
+            &ix_builders::juplend::LendingPoolAddBankJuplend {
                 group: test_f.marginfi_group.key,
                 governance_admin: test_f.payer(),
                 fee_payer: test_f.payer(),
@@ -2202,14 +2236,10 @@ impl TestFixture {
                 token_program,
                 system_program: system_program::ID,
                 instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::LendingPoolAddBankJuplend {
-                bank_config,
-                bank_seed,
-            }
-            .data(),
-        };
+            },
+            bank_config,
+            bank_seed,
+        );
         add_bank_ix
             .accounts
             .push(AccountMeta::new_readonly(PYTH_USDC_FEED, false));
@@ -2253,9 +2283,8 @@ impl TestFixture {
         .unwrap();
 
         let init_source = mint_f.create_token_account_and_mint_to(10.0).await;
-        let init_position_ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::JuplendInitPosition {
+        let init_position_ix = ix_builders::juplend::juplend_init_position(
+            &ix_builders::juplend::JuplendInitPosition {
                 fee_payer: test_f.payer(),
                 signer_token_account: init_source.key,
                 bank: bank_key,
@@ -2282,13 +2311,9 @@ impl TestFixture {
                 token_program,
                 associated_token_program: anchor_spl::associated_token::ID,
                 system_program: system_program::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::JuplendInitPosition {
-                amount: JUPLEND_INIT_POSITION_NOMINAL_AMOUNT,
-            }
-            .data(),
-        };
+            },
+            JUPLEND_INIT_POSITION_NOMINAL_AMOUNT,
+        );
         Self::process_ixs(test_f.context.clone(), &[cu_ix, init_position_ix])
             .await
             .unwrap();
@@ -2303,13 +2328,37 @@ impl TestFixture {
         signer_token_account: Pubkey,
         amount: u64,
     ) -> std::result::Result<(), BanksClientError> {
-        let refresh_reserve_ix = user.make_kamino_refresh_reserve_ix(bank_f).await;
-        let refresh_obligation_ix = user.make_kamino_refresh_obligation_ix(bank_f).await;
-        let deposit_ix = user
-            .make_kamino_deposit_ix(signer_token_account, bank_f, amount)
-            .await;
+        self.run_kamino_deposit_with_options(
+            bank_f,
+            user,
+            signer_token_account,
+            amount,
+            KaminoRefreshOptions::default(),
+            &[],
+        )
+        .await
+    }
 
-        let ixs = vec![refresh_reserve_ix, refresh_obligation_ix, deposit_ix];
+    pub async fn run_kamino_deposit_with_options(
+        &self,
+        bank_f: &BankFixture,
+        user: &MarginfiAccountFixture,
+        signer_token_account: Pubkey,
+        amount: u64,
+        refresh: KaminoRefreshOptions,
+        pre_instructions: &[Instruction],
+    ) -> std::result::Result<(), BanksClientError> {
+        let mut ixs = pre_instructions.to_vec();
+        ixs.extend(self.kamino_refresh_ixs(bank_f, user, refresh).await);
+        ixs.push(
+            user.make_kamino_deposit_ix_with_refresh(
+                signer_token_account,
+                bank_f,
+                amount,
+                Some(refresh.internal),
+            )
+            .await,
+        );
         Self::process_ixs(self.context.clone(), &ixs).await
     }
 
@@ -2321,14 +2370,69 @@ impl TestFixture {
         amount: u64,
         withdraw_all: Option<bool>,
     ) -> std::result::Result<(), BanksClientError> {
-        let refresh_reserve_ix = user.make_kamino_refresh_reserve_ix(bank_f).await;
-        let refresh_obligation_ix = user.make_kamino_refresh_obligation_ix(bank_f).await;
-        let withdraw_ix = user
-            .make_kamino_withdraw_ix(destination_token_account, bank_f, amount, withdraw_all)
-            .await;
+        self.run_kamino_withdraw_with_options(
+            bank_f,
+            user,
+            destination_token_account,
+            amount,
+            withdraw_all,
+            KaminoRefreshOptions::default(),
+            &[],
+        )
+        .await
+    }
 
-        let ixs = vec![refresh_reserve_ix, refresh_obligation_ix, withdraw_ix];
+    pub async fn run_kamino_withdraw_with_options(
+        &self,
+        bank_f: &BankFixture,
+        user: &MarginfiAccountFixture,
+        destination_token_account: Pubkey,
+        amount: u64,
+        withdraw_all: Option<bool>,
+        refresh: KaminoRefreshOptions,
+        pre_instructions: &[Instruction],
+    ) -> std::result::Result<(), BanksClientError> {
+        const WITHDRAW_ALL_FLAG: u8 = 1 << 0;
+        const REFRESH_RESERVE_FLAG: u8 = 1 << 1;
+
+        let mut ixs = pre_instructions.to_vec();
+        ixs.extend(self.kamino_refresh_ixs(bank_f, user, refresh).await);
+        let mut flags = 0;
+        if withdraw_all.unwrap_or(false) {
+            flags |= WITHDRAW_ALL_FLAG;
+        }
+        if refresh.internal {
+            flags |= REFRESH_RESERVE_FLAG;
+        }
+        ixs.push(
+            user.make_kamino_withdraw_ix_with_flags(
+                destination_token_account,
+                bank_f,
+                amount,
+                (flags != 0).then_some(flags),
+            )
+            .await,
+        );
         Self::process_ixs(self.context.clone(), &ixs).await
+    }
+
+    async fn kamino_refresh_ixs(
+        &self,
+        bank_f: &BankFixture,
+        user: &MarginfiAccountFixture,
+        refresh: KaminoRefreshOptions,
+    ) -> Vec<Instruction> {
+        let mut ixs = Vec::new();
+        if refresh.external {
+            let reserve_ix = if refresh.skip_external_price_updates {
+                user.make_kamino_refresh_reserves_batch_ix(bank_f).await
+            } else {
+                user.make_kamino_refresh_reserve_ix(bank_f).await
+            };
+            ixs.push(reserve_ix);
+            ixs.push(user.make_kamino_refresh_obligation_ix(bank_f).await);
+        }
+        ixs
     }
 
     pub async fn run_drift_deposit(
@@ -2412,6 +2516,37 @@ impl TestFixture {
             .await,
             obligation_collateral: obligation.deposits[0].deposited_amount,
         }
+    }
+
+    /// Put the reserve behind `bank` into emergency mode, in the state a later `refresh_reserve`
+    /// leaves it: current slot, not stale, price status cleared.
+    pub async fn set_kamino_reserve_emergency_mode(&self, bank: &BankFixture) {
+        let slot = self.get_clock().await.slot;
+        let reserve_key = bank.load().await.integration_acc_1;
+        let mut account = self.try_load(&reserve_key).await.unwrap().unwrap();
+        let reserve = bytemuck::from_bytes_mut::<MinimalReserve>(&mut account.data[8..]);
+        reserve.config.emergency_mode = 1;
+        reserve.slot = slot;
+        reserve.stale = 0;
+        reserve.price_status = 0;
+        self.context
+            .borrow_mut()
+            .set_account(&reserve_key, &AccountSharedData::from(account));
+    }
+
+    /// Flip `LendingMarket.emergency_mode` on the market behind `bank`, as Kamino's
+    /// `update_lending_market` would. Writes the one byte: the rest is real klend state.
+    pub async fn set_kamino_market_emergency_mode(&self, bank: &BankFixture, on: bool) {
+        let reserve: MinimalReserve = self
+            .load_and_deserialize(&bank.load().await.integration_acc_1)
+            .await;
+        let market_key = reserve.lending_market;
+        let mut account = self.try_load(&market_key).await.unwrap().unwrap();
+        let offset = 8 + std::mem::offset_of!(MinimalLendingMarket, emergency_mode);
+        account.data[offset] = u8::from(on);
+        self.context
+            .borrow_mut()
+            .set_account(&market_key, &AccountSharedData::from(account));
     }
 
     pub async fn load_drift_state(

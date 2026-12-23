@@ -1,18 +1,18 @@
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::instruction::Instruction;
+use anchor_lang::solana_program::{program_option::COption, program_pack::Pack};
 use anchor_lang::system_program;
 use anchor_lang::Discriminator;
 use anchor_spl::token::spl_token;
 use anchor_spl::token_2022::spl_token_2022::extension::transfer_fee::MAX_FEE_BASIS_POINTS;
 use marginfi::constants::SWITCHBOARD_PULL_ID;
 use marginfi_type_crate::constants::{EXECUTE_ORDER_SEED, ORDER_SEED};
-use marginfi_type_crate::types::BankConfigOpt;
+use marginfi_type_crate::pdas::bank_observation_keys;
+use marginfi_type_crate::types::{Bank, BankConfigOpt};
 use pyth_solana_receiver_sdk::{
     price_update::{FeedId, PriceFeedMessage, PriceUpdateV2, VerificationLevel},
     PYTH_PUSH_ORACLE_ID,
 };
 use solana_cli_output::CliAccount;
-use solana_program::{hash::hashv, program_option::COption, program_pack::Pack};
 use solana_program_test::*;
 use solana_sdk::account::ReadableAccount;
 use solana_sdk::account::WritableAccount;
@@ -20,6 +20,7 @@ use solana_sdk::{
     account::Account, account::AccountSharedData, hash::Hash, pubkey::Pubkey, rent::Rent,
     signature::Keypair,
 };
+use solana_sha256_hasher::hashv;
 use spl_token::state::{Account as SplAccount, AccountState, Mint as SplMint};
 use std::fs::File;
 use std::io::Read;
@@ -46,20 +47,17 @@ pub async fn load_and_deserialize<T: AccountDeserialize>(
     T::try_deserialize(&mut ai.data.as_slice()).unwrap()
 }
 
+/// The bank's keys from `pdas::bank_observation_keys`, as read-only metas.
+pub fn bank_observation_metas(bank: &Bank) -> Vec<AccountMeta> {
+    bank_observation_keys(bank)
+        .into_iter()
+        .map(|key| AccountMeta::new_readonly(key, false))
+        .collect()
+}
+
 pub async fn latest_blockhash(ctx: &Rc<RefCell<ProgramTestContext>>) -> Hash {
     let banks_client = ctx.borrow().banks_client.clone();
     banks_client.get_latest_blockhash().await.unwrap()
-}
-
-pub fn make_ix<T>(accounts: T, ix_data: Vec<u8>) -> Instruction
-where
-    T: ToAccountMetas,
-{
-    Instruction {
-        program_id: marginfi::ID,
-        accounts: accounts.to_account_metas(Some(true)),
-        data: ix_data,
-    }
 }
 
 pub fn create_pyth_push_oracle_account_from_bytes(data: Vec<u8>) -> Account {
@@ -477,7 +475,15 @@ pub fn load_account_from_file(relative_path: &str) -> (Pubkey, AccountSharedData
 
     let cli: CliAccount = serde_json::from_str(&raw).expect("invalid account format");
     let address = Pubkey::from_str(&cli.keyed_account.pubkey).unwrap();
-    let mut acc: AccountSharedData = cli.keyed_account.account.decode().unwrap();
+    // CliAccount uses Solana 3 account types, while ProgramTest uses Solana 4.
+    let decoded: solana_account_v3::Account = cli.keyed_account.account.decode().unwrap();
+    let mut acc = AccountSharedData::from(Account {
+        lamports: decoded.lamports,
+        data: decoded.data,
+        owner: decoded.owner,
+        executable: decoded.executable,
+        rent_epoch: decoded.rent_epoch,
+    });
 
     let need = Rent::default().minimum_balance(acc.data().len());
     if acc.lamports() < need {

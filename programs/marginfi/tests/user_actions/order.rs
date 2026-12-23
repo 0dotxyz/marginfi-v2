@@ -13,8 +13,8 @@ use marginfi::prelude::MarginfiError;
 use marginfi::state::{bank::BankImpl, marginfi_account::calc_value};
 use marginfi_type_crate::types::{
     centi_to_u32, u32_to_centi, BalanceSide, BankConfig, ExecuteOrderRecord, OrderTrigger,
-    OrderTriggerType, WrappedI80F48, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-    ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP, ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+    OrderTriggerType, RequirementType, WrappedI80F48, ACCOUNT_IN_DELEVERAGE, ACCOUNT_IN_FLASHLOAN,
+    ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
 };
 use solana_program_test::{tokio, BanksClientError};
 use solana_sdk::{
@@ -1163,6 +1163,11 @@ async fn execute_order_success(
     assert_eq!(mfi_after.health_cache.timestamp, clock.unix_timestamp);
     assert_eq!(mfi_after.health_cache.program_version, PROGRAM_VERSION);
     assert!(mfi_after.health_cache.is_engine_ok());
+    assert!(mfi_after.health_cache.is_oracle_ok());
+    assert!(mfi_after
+        .health_cache
+        .is_computed(RequirementType::Maintenance));
+    assert!(!mfi_after.health_cache.is_computed(RequirementType::Initial));
     let asset_tag = order_before.tags[0];
     let liab_tag = order_before.tags[1];
 
@@ -1659,7 +1664,7 @@ async fn order_close_rejects_transient_state() -> anyhow::Result<()> {
             MarginfiError::UnexpectedLiquidationState,
         ),
         (
-            ACCOUNT_IN_RISK_ADMIN_LIQUIDATION,
+            ACCOUNT_IN_DELEVERAGE,
             MarginfiError::UnexpectedLiquidationState,
         ),
         (ACCOUNT_IN_FLASHLOAN, MarginfiError::AccountInFlashloan),
@@ -2539,19 +2544,19 @@ async fn start_execute_order_gates_breaching_tagged_liability() -> anyhow::Resul
     let asset_bank_f = test_f.get_bank(&asset_mint); // SOL collateral
     let liability_bank_f = test_f.get_bank(&liability_mint); // USDC debt (the CB bank)
 
-    // Enable the circuit breaker on the liability bank and seed its reference at $1.
+    // Enable the circuit breaker on the liability bank, then pulse to seed its reference at $1.
     let warm_time: i64 = 100;
     let warm_slot: u64 = 1_000;
     test_f
         .set_pyth_oracle_price_native(PYTH_USDC_FEED, 1_000_000, 0, warm_time)
         .await;
     test_f.set_clock(warm_slot, warm_time).await;
+    liability_bank_f
+        .update_config(standard_cb_config(), None)
+        .await?;
     test_f
         .marginfi_group
         .try_pulse_bank_price_cache(liability_bank_f)
-        .await?;
-    liability_bank_f
-        .update_config(standard_cb_config(), None)
         .await?;
 
     // Move the liability's live oracle 10% past the reference (tier-0 is 5%). No pulse, so the bank

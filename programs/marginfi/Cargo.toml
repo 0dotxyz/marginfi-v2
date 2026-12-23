@@ -1,6 +1,6 @@
 [package]
 name = "marginfi"
-version = "0.1.12" #0.1.12b
+version = "0.1.13"
 description = "Borrow Lending Prime Broker"
 edition = "2021"
 
@@ -17,8 +17,9 @@ custom-heap = []
 default = ["mainnet-beta", "custom-heap"]
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build", "pyth-solana-receiver-sdk/idl-build"]
 test-bpf = ["test", "debug"]
+sdk-test = ["marginfi-type-crate/ix_builders"]
 test = []
-client = ["solana-program"]
+client = []
 debug = []
 transfer-hook = []
 mainnet-beta = ["id-crate/mainnet-beta", "marginfi-type-crate/mainnet-beta"]
@@ -33,7 +34,6 @@ id-crate = { workspace = true }
 marginfi-type-crate = { workspace = true, features = ["anchor"] }
 spl-transfer-hook-interface = { workspace = true }
 spl-token-2022 = { workspace = true }
-solana-program = { workspace = true, optional = true }
 solana-stake-interface = { workspace = true, features = ["borsh"] }
 solana-vote-interface = { workspace = true }
 solana-sha256-hasher = { workspace = true }
@@ -45,7 +45,6 @@ anchor-lang = { workspace = true }
 anchor-spl = { workspace = true }
 
 pyth-solana-receiver-sdk = { workspace = true }
-switchboard-on-demand = { workspace = true }
 
 borsh = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
@@ -66,14 +65,13 @@ marinade-mocks = { path = "../marinade-mocks" , features = ["no-entrypoint"]}
 exponent-mocks = { path = "../exponent-mocks" , features = ["no-entrypoint"]}
 
 [dev-dependencies]
-solana-program = { workspace = true }
 solana-account-decoder = { workspace = true }
 solana-cli-output = { workspace = true }
 solana-program-test = { workspace = true }
-solana-sdk = { workspace = true }
+solana-sdk = "4.0.1"
 solana-compute-budget-interface = { workspace = true }
 solana-system-interface = { workspace = true }
-solana-system-transaction = { workspace = true }
+solana-system-transaction = "4.0.0"
 fixtures = { workspace = true }
 mocks = { workspace = true }
 
@@ -91,3 +89,15 @@ tokio = { version = "1", features = ["macros"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[[test]]
+name = "ix_parity"
+required-features = ["sdk-test"]
+
+[[test]]
+name = "sdk_arg_encoding"
+required-features = ["sdk-test"]
+
+[[test]]
+name = "native_sdk_cpi"
+required-features = ["sdk-test"]

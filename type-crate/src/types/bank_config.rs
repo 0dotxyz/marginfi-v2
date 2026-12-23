@@ -40,7 +40,9 @@ pub struct BankConfig {
     /// Used for liquidation eligibility. Generally <= liability_weight_init.
     pub liability_weight_maint: WrappedI80F48,
 
-    /// Maximum total deposits allowed in this bank, in native token units (0 = no limit)
+    /// Deposit ceiling for most normal deposits. `u64::MAX` disables the limit; 0 blocks deposits.
+    /// NOT a hard limit, some instructions (e.g., liquidation) can bypass this limit.
+    /// * native token units, e.g., 10 USDC = 10 * 10 ^6
     pub deposit_limit: u64,
 
     /// Interest rate model configuration
@@ -60,7 +62,10 @@ pub struct BankConfig {
     pub cb_window_max_down_bps: u16,
     pub _pad0: [u8; 2], // Bank state (1) + Oracle Setup (1) + 2x u16 (4) + 2 = 8
 
-    /// Maximum total borrows allowed in this bank, in native token units (0 = no limit)
+    /// Maximum total borrows allowed in this bank. `u64::MAX` disables the limit; 0 blocks
+    /// borrowing. All integration banks (Kamino, Juplend, etc) do not support borrowing and have
+    /// this set to 0.
+    /// * native token units, e.g., 10 USDC = 10 * 10 ^6
     pub borrow_limit: u64,
 
     /// Risk tier for this bank (Collateral or Isolated)
@@ -113,10 +118,12 @@ pub struct BankConfig {
     /// Oracle confidence configuration. Semantics depend on the oracle type:
     /// * Pyth: Maximum allowed confidence interval. Prices exceeding this threshold are rejected.
     ///   - 0 defaults to 10%.
-    /// * Switchboard: Confidence spread used for price biasing.
+    /// * Switchboard and Scope (incl. ScopeKamino/ScopeJuplend): Static confidence spread used for
+    ///   price biasing.
     ///   - 0 disables confidence adjustment.
     ///   - Non-zero: confidence = price * oracle_max_confidence / U32_MAX.
     ///   - Clamped to MAX_CONF_INTERVAL (5% of price).
+    ///   - Pricing only: the circuit breaker ignores this band when measuring price moves.
     pub oracle_max_confidence: u32,
 
     /// Stored oracle price for `OracleSetup::Fixed`, otherwise does nothing
@@ -191,6 +198,10 @@ impl BankConfig {
 }
 
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct BankConfigOpt {
     pub asset_weight_init: Option<WrappedI80F48>,
@@ -242,6 +253,10 @@ pub struct BankConfigOpt {
 /// any administratively configurable state. Restoring a bank to `Operational` is governed by
 /// [`BankConfigGov`].
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct BankConfigFast {
     pub deposit_limit: Option<u64>,
@@ -266,6 +281,10 @@ pub struct BankConfigFast {
 ///
 /// `operational_state`, when present, may only restore a bank to `Operational`.
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct BankConfigGov {
     pub asset_weight_init: Option<WrappedI80F48>,
@@ -410,6 +429,10 @@ impl BankConfigOpt {
 
 #[repr(C)]
 #[cfg_attr(feature = "anchor", derive(AnchorDeserialize, AnchorSerialize))]
+#[cfg_attr(
+    all(not(feature = "anchor"), feature = "ix_builders"),
+    derive(borsh::BorshDeserialize, borsh::BorshSerialize)
+)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct BankConfigCompact {
     pub asset_weight_init: WrappedI80F48,
@@ -464,10 +487,12 @@ pub struct BankConfigCompact {
     /// Oracle confidence configuration. Semantics depend on the oracle type.
     /// * Pyth: Maximum allowed confidence interval. Prices exceeding this threshold are rejected.
     ///   - 0 defaults to 10%.
-    /// * Switchboard: Confidence spread used for price biasing.
+    /// * Switchboard and Scope (incl. ScopeKamino/ScopeJuplend): Static confidence spread used for
+    ///   price biasing.
     ///   - 0 disables confidence adjustment.
     ///   - Non-zero: confidence = price * oracle_max_confidence / U32_MAX.
     ///   - Clamped to MAX_CONF_INTERVAL (5% of price).
+    ///   - Pricing only: the circuit breaker ignores this band when measuring price moves.
     pub oracle_max_confidence: u32,
 }
 
