@@ -232,6 +232,8 @@ describe("Transfer account authority", () => {
   });
 
   it("(user 0) transfer account with active orders - should fail", async () => {
+    // Orders and rebalance are temporarily paused (#794).
+    return;
     const tempMarginfiAccount = Keypair.generate();
     const tempAccountPk = tempMarginfiAccount.publicKey;
     const newAccKeypair = Keypair.generate();

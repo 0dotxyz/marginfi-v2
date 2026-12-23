@@ -10,7 +10,7 @@ use crate::ix_utils::{
 use crate::math_error;
 use crate::state::marginfi_account::{
     account_not_frozen_for_authority, commit_health_cache, get_health_components,
-    get_tagged_account_health_components, is_signer_authorized, run_cb_price_gate,
+    get_tagged_account_health_components, is_signer_authorized, run_cb_price_gate, SpotTotals,
 };
 use crate::state::premium::{MarginfiAccountPremiumImpl, PremiumScratch};
 use crate::{
@@ -290,12 +290,19 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
     // whose breaching price sets the trigger must be caught here while it's still active.
     run_cb_price_gate(&marginfi_account, &group_ref, ctx.remaining_accounts)?;
 
+    let mut start_spot = SpotTotals::default();
     let (order_assets_in_equity, order_liabs_in_equity, order_asset_count, order_liab_count) =
         get_tagged_account_health_components(
             &marginfi_account,
             ctx.remaining_accounts,
             &order.tags,
+            &mut Some(&mut start_spot),
         )?;
+    // A spot value that left collateral unpriced cannot bound the executor at the end
+    check!(
+        !start_spot.incomplete,
+        MarginfiError::OracleMaxConfidenceExceeded
+    );
 
     check!(
         order_asset_count + order_liab_count == ORDER_ACTIVE_TAGS,
@@ -312,6 +319,10 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
 
     let net = order_assets_in_equity
         .checked_sub(order_liabs_in_equity)
+        .ok_or_else(math_error!())?;
+    let net_spot = start_spot
+        .assets
+        .checked_sub(start_spot.liabilities)
         .ok_or_else(math_error!())?;
 
     // Check trigger condition
@@ -344,6 +355,7 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
         &marginfi_account,
         &order.tags,
         &net,
+        &net_spot,
     )?;
 
     validate_instructions(
@@ -379,6 +391,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
     let mut health_cache = HealthCache::zeroed();
     let group = ctx.accounts.group.load()?;
     let mut premium_scratch = PremiumScratch::default();
+    let mut end_spot = SpotTotals::default();
     let (
         (order_assets_in_equity, _order_liabs_in_equity, _order_asset_count, order_liab_count),
         is_healthy,
@@ -404,6 +417,7 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 &marginfi_account,
                 ctx.remaining_accounts,
                 &order.tags,
+                &mut Some(&mut end_spot),
             )?,
             is_healthy,
         )
@@ -451,9 +465,24 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
         I80F48::ONE.checked_sub(max_fee).ok_or_else(math_error!())?
     };
 
-    let start_health = || -> I80F48 { execute_record.order_start_health.into() };
+    let start_health: I80F48 = execute_record.order_start_health.into();
 
-    let triggered = match order.trigger {
+    // The share of the order's start value the executor may keep, as the EMA checks below allow
+    // it: a stop loss's threshold was reset to the start value, so its slippage; a take profit's
+    // floor is the higher of its slippage and fee floors.
+    let slippage_share = I80F48::ONE
+        .checked_sub(slippage_frac)
+        .ok_or_else(math_error!())?;
+    let take_profit_share = |floor: I80F48| -> MarginfiResult<I80F48> {
+        // A take profit only triggers at a positive threshold, so its start value is positive
+        if start_health <= I80F48::ZERO {
+            return Ok(I80F48::ZERO);
+        }
+        let kept = floor.checked_div(start_health).ok_or_else(math_error!())?;
+        Ok(I80F48::ONE.saturating_sub(kept).max(I80F48::ZERO))
+    };
+
+    let (triggered, executor_share) = match order.trigger {
         OrderTriggerType::StopLoss => {
             let sl: I80F48 = order.stop_loss.into();
             let allowed_sl = sl.checked_mul(slippage_frac).ok_or_else(math_error!())?;
@@ -462,13 +491,13 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 net >= allowed_sl,
                 MarginfiError::OrderExecutionOverWithdrawal
             );
-            OrderTriggerType::StopLoss
+            (OrderTriggerType::StopLoss, slippage_share)
         }
         OrderTriggerType::TakeProfit => {
             let tp: I80F48 = order.take_profit.into();
             let allowed_tp = tp.checked_mul(slippage_frac).ok_or_else(math_error!())?;
 
-            let allowed_diff = (start_health)()
+            let allowed_diff = start_health
                 .checked_mul(max_fee_frac)
                 .ok_or_else(math_error!())?;
 
@@ -476,12 +505,14 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                 net >= allowed_diff && net >= allowed_tp,
                 MarginfiError::OrderExecutionOverWithdrawal
             );
-            OrderTriggerType::TakeProfit
+            (
+                OrderTriggerType::TakeProfit,
+                take_profit_share(allowed_tp.max(allowed_diff))?,
+            )
         }
         OrderTriggerType::Both => {
             let sl: I80F48 = order.stop_loss.into();
             let tp: I80F48 = order.take_profit.into();
-            let start_health = start_health();
 
             // This check relies on sl being < tp, which is enforced in the code to tell them apart
             if start_health >= tp {
@@ -495,7 +526,10 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                     net >= allowed_diff && net >= allowed_tp,
                     MarginfiError::OrderExecutionOverWithdrawal
                 );
-                OrderTriggerType::TakeProfit
+                (
+                    OrderTriggerType::TakeProfit,
+                    take_profit_share(allowed_tp.max(allowed_diff))?,
+                )
             } else {
                 let allowed_sl = sl.checked_mul(slippage_frac).ok_or_else(math_error!())?;
 
@@ -503,10 +537,45 @@ pub fn end_execute_order<'info>(ctx: Context<'info, EndExecuteOrder<'info>>) -> 
                     net >= allowed_sl,
                     MarginfiError::OrderExecutionOverWithdrawal
                 );
-                OrderTriggerType::StopLoss
+                (OrderTriggerType::StopLoss, slippage_share)
             }
         }
     };
+
+    // The same share bounds what the executor keeps at spot prices. The executor trades at market,
+    // near spot: where spot is on its side of the EMA, the EMA checks above undercount its take.
+    // Start and end read the same Pyth prices (`validate_instructions` admits no oracle update in
+    // between; a venue refresh can only accrue interest into its exchange rate), so the drop in the
+    // order's spot value is what the executor withdrew less what it repaid, both at spot with their
+    // confidence bands. Measured at plain prices the executor also keeps the band on what it trades,
+    // by design (see guides/USER/ORDERS.md). An order already underwater at spot leaves the executor
+    // nothing to keep.
+    check!(
+        !end_spot.incomplete,
+        MarginfiError::OracleMaxConfidenceExceeded
+    );
+    let start_spot: I80F48 = execute_record.order_start_health_spot.into();
+    let end_spot_net = end_spot
+        .assets
+        .checked_sub(end_spot.liabilities)
+        .ok_or_else(math_error!())?;
+    let executor_take_spot = start_spot
+        .checked_sub(end_spot_net)
+        .ok_or_else(math_error!())?;
+    let allowed_take_spot = start_spot
+        .max(I80F48::ZERO)
+        .checked_mul(executor_share)
+        .ok_or_else(math_error!())?;
+    if executor_take_spot > allowed_take_spot {
+        msg!(
+            "executor keeps {:?} at spot, allowed {:?} ({:?} of {:?})",
+            executor_take_spot.to_num::<f64>(),
+            allowed_take_spot.to_num::<f64>(),
+            executor_share.to_num::<f64>(),
+            start_spot.to_num::<f64>()
+        );
+        return err!(MarginfiError::OrderExecutionOverWithdrawal);
+    }
 
     // Only one asset and liab are currently involved in a balance, with the single liability being
     // closed.

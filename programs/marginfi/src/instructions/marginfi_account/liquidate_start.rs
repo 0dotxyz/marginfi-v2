@@ -162,6 +162,11 @@ pub fn start_receivership<'info>(
     liq_record.cache.liability_value_maint = liabs.into();
     liq_record.cache.asset_value_equity = assets_equity.into();
     liq_record.cache.liability_value_equity = liabs_equity.into();
+    let collateral_equity = liq_price_cache.collateral_equity();
+    liq_record.cache.collateral_value_equity = collateral_equity.collateral_value_equity.into();
+    liq_record.cache.collateral_value_equity_rt =
+        collateral_equity.collateral_value_equity_rt.into();
+    liq_record.cache.liability_value_equity_rt = collateral_equity.liability_value_equity_rt.into();
 
     Ok(())
 }

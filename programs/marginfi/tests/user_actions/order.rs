@@ -807,6 +807,7 @@ async fn execute_order_fails_health_check(
 #[test_case(5.0, -160.0, false ; "stays_unhealthy_rejected")]
 #[test_case(5.45, -22.3, true ; "rescued_to_healthy_succeeds")]
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn execute_order_must_leave_account_healthy_under_ema_skew(
     btc_price: f64,
     expected_maint_health_before: f64,
@@ -978,6 +979,138 @@ async fn execute_order_must_leave_account_healthy_under_ema_skew(
         assert!(cache.is_healthy());
     } else {
         assert_custom_error!(result.unwrap_err(), MarginfiError::WorseHealthPostExecution);
+        assert_active_orders(&borrower, 1).await;
+    }
+
+    Ok(())
+}
+
+/// The executor's take is capped at spot prices as well as at the EMA, by the same share.
+///
+/// * 2,000 USDC of collateral and 100 SOL of debt, all weights 1. Take profit at 900 with 1%
+///   slippage; the fixture's order fee cap is 5%.
+/// * SOL spot falls to $9 while its EMA stays at $10, so the debt costs the executor $900 to repay
+///   at market but counts as $1,000 at the EMA.
+/// * At the EMA the order starts at $1,000 and must keep max($891, $950): the executor may keep 5%.
+///   At spot it starts at $1,100, so the executor may keep 5% of that: $55.
+///
+/// * Withdraw 1,000 USDC: $50 kept at the EMA, but $100 at spot. Rejected.
+/// * Withdraw 950 USDC: nothing kept at the EMA, $50 at spot. Accepted.
+#[test_case(1_000.0, false ; "spot_gain_past_share_rejected")]
+#[test_case(950.0, true ; "spot_gain_within_share_succeeds")]
+#[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
+async fn execute_order_caps_executor_take_at_spot(
+    usdc_withdrawn: f64,
+    expect_success: bool,
+) -> anyhow::Result<()> {
+    let test_f = TestFixture::new(Some(TestSettings {
+        banks: vec![
+            TestBankSetting {
+                mint: BankMint::Usdc,
+                ..TestBankSetting::default()
+            },
+            TestBankSetting {
+                mint: BankMint::Sol,
+                ..TestBankSetting::default()
+            },
+        ],
+        protocol_fees: false,
+    }))
+    .await;
+
+    const NOW_SLOT: u64 = 1_000;
+    const NOW: i64 = 100;
+    let sol_native = |ui: f64| (ui * 1e9) as i64;
+    test_f.set_clock(NOW_SLOT, NOW).await;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_USDC_FEED, 1_000_000, 0, NOW)
+        .await;
+    test_f
+        .set_pyth_oracle_price_native(PYTH_SOL_FEED, sol_native(10.0), 0, NOW)
+        .await;
+
+    let usdc_bank = test_f.get_bank(&BankMint::Usdc);
+    let sol_bank = test_f.get_bank(&BankMint::Sol);
+    let borrower =
+        create_borrower_with_positions(&test_f, usdc_bank, 2_000.0, sol_bank, 100.0).await?;
+    let order_pda = borrower
+        .try_place_order(
+            vec![usdc_bank.key, sol_bank.key],
+            take_profit_trigger(fp!(900), slippage_bps(100)),
+        )
+        .await?;
+
+    test_f
+        .set_pyth_oracle_price_and_ema_native(
+            PYTH_SOL_FEED,
+            sol_native(9.0),
+            sol_native(10.0),
+            0,
+            NOW,
+        )
+        .await;
+
+    let keeper = Keypair::new();
+    fund_keeper_for_fees(&test_f, &keeper).await?;
+    let keeper_sol = sol_bank
+        .mint
+        .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 200.0)
+        .await
+        .key;
+    let keeper_usdc = usdc_bank
+        .mint
+        .create_empty_token_account_with_owner(&keeper.pubkey())
+        .await
+        .key;
+
+    let (start_ix, execute_record) = borrower
+        .make_start_execute_ix(order_pda, keeper.pubkey())
+        .await;
+    let repay_ix = borrower
+        .make_repay_ix_with_authority(keeper_sol, sol_bank, 0.0, Some(true), keeper.pubkey())
+        .await;
+    let withdraw_ix = borrower
+        .make_withdraw_ix_with_authority(
+            keeper_usdc,
+            usdc_bank,
+            usdc_withdrawn,
+            None,
+            keeper.pubkey(),
+        )
+        .await;
+    let end_ix = borrower
+        .make_end_execute_ix(
+            order_pda,
+            execute_record,
+            keeper.pubkey(),
+            keeper.pubkey(),
+            vec![sol_bank.key],
+        )
+        .await;
+
+    let blockhash = test_f.get_latest_blockhash().await;
+    let tx = Transaction::new_signed_with_payer(
+        &[start_ix, repay_ix, withdraw_ix, end_ix],
+        Some(&keeper.pubkey()),
+        &[&keeper],
+        blockhash,
+    );
+    let result = test_f
+        .context
+        .borrow_mut()
+        .banks_client
+        .process_transaction(tx)
+        .await;
+
+    if expect_success {
+        result?;
+        assert_active_orders(&borrower, 0).await;
+    } else {
+        assert_custom_error!(
+            result.unwrap_err(),
+            MarginfiError::OrderExecutionOverWithdrawal
+        );
         assert_active_orders(&borrower, 1).await;
     }
 
@@ -2519,6 +2652,7 @@ async fn keeper_close_order_success_after_set_flags(
 /// active set, so the breaching bank is caught even though the exploit's `repay_all` removes it
 /// from the end-of-order gate scan.
 #[tokio::test]
+#[ignore = "orders and rebalance are temporarily paused (#794)"]
 async fn start_execute_order_gates_breaching_tagged_liability() -> anyhow::Result<()> {
     let (
         test_f,

@@ -26,12 +26,13 @@ use marginfi_type_crate::{
     },
     types::{
         compute_same_asset_emode_weight, premium_liability_value, reconcile_emode_configs,
-        u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, EmodeConfig, HealthCache,
-        HealthPriceMode, LendingAccount, LiquidationPriceCache, MarginfiAccount, MarginfiGroup,
-        OracleFeedFamily, OraclePriceType, OraclePriceWithConfidence, OracleSetup, PriceBias,
-        ReceivershipCacheOrigin, ReconciledEmodeConfig, RequirementType, RiskTier,
-        ACCOUNT_DISABLED, ACCOUNT_FROZEN, ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION,
-        ACCOUNT_IN_REBALANCE, ACCOUNT_IN_RECEIVERSHIP,
+        u32_to_basis, Balance, BalanceSide, Bank, BankOperationalState, CollateralEquity,
+        EmodeConfig, HealthCache, HealthPriceMode, LendingAccount, LiquidationPriceCache,
+        MarginfiAccount, MarginfiGroup, OracleFeedFamily, OraclePriceType,
+        OraclePriceWithConfidence, OracleSetup, PriceBias, ReceivershipCacheOrigin,
+        ReconciledEmodeConfig, RequirementType, RiskTier, ACCOUNT_DISABLED, ACCOUNT_FROZEN,
+        ACCOUNT_IN_FLASHLOAN, ACCOUNT_IN_ORDER_EXECUTION, ACCOUNT_IN_REBALANCE,
+        ACCOUNT_IN_RECEIVERSHIP,
     },
 };
 use std::{
@@ -695,6 +696,7 @@ fn calc_weighted_asset_value_cached_standalone(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
     reconciled_emode_config: &ReconciledEmodeConfig,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48)> {
     match bank.config.risk_tier {
@@ -712,7 +714,6 @@ fn calc_weighted_asset_value_cached_standalone(
 
             let mut asset_weight = bank.get_asset_weight(requirement_type, reconciled_emode_config);
 
-            let price_with_confidence = get_cached_price_with_confidence(bank, requirement_type);
             let lower_price = apply_price_bias(price_with_confidence, PriceBias::Low)?;
 
             let premium_price = price_with_confidence.price;
@@ -754,12 +755,12 @@ fn calc_weighted_liab_value_cached_standalone(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
 ) -> MarginfiResult<(I80F48, I80F48)> {
     let liability_weight = bank
         .config
         .get_weight(requirement_type, BalanceSide::Liabilities);
 
-    let price_with_confidence = get_cached_price_with_confidence(bank, requirement_type);
     let higher_price = apply_price_bias(price_with_confidence, PriceBias::High)?;
 
     let value = calc_value(
@@ -852,6 +853,7 @@ fn calc_weighted_value_cached_for_balance(
     balance: &Balance,
     bank: &Bank,
     requirement_type: RequirementType,
+    price_with_confidence: OraclePriceWithConfidence,
     reconciled_emode_config: &ReconciledEmodeConfig,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, I80F48)> {
     match balance.get_side() {
@@ -861,19 +863,63 @@ fn calc_weighted_value_cached_for_balance(
                     balance,
                     bank,
                     requirement_type,
+                    price_with_confidence,
                     reconciled_emode_config,
                 )?;
                 Ok((value, I80F48::ZERO, price, premium_price))
             }
             BalanceSide::Liabilities => {
-                let (value, price) =
-                    calc_weighted_liab_value_cached_standalone(balance, bank, requirement_type)?;
+                let (value, price) = calc_weighted_liab_value_cached_standalone(
+                    balance,
+                    bank,
+                    requirement_type,
+                    price_with_confidence,
+                )?;
                 Ok((I80F48::ZERO, value, price, I80F48::ZERO))
             }
         },
         None => Ok((I80F48::ZERO, I80F48::ZERO, I80F48::ZERO, I80F48::ZERO)),
     }
 }
+
+/// Adds a balance to the collateral equity `totals`: `asset_val`, its Equity asset value, and its
+/// value at `price_rt`, the real-time price the maintenance pass recorded for it at start.
+#[inline(always)]
+fn collect_collateral_equity_value(
+    totals: &mut CollateralEquity,
+    balance: &Balance,
+    bank: &Bank,
+    reconciled_emode_config: &ReconciledEmodeConfig,
+    price_rt: OraclePriceWithConfidence,
+    asset_val: I80F48,
+    now: u64,
+) -> MarginfiResult {
+    let (asset_val_rt, liab_val_rt, price, _) = calc_weighted_value_cached_for_balance(
+        balance,
+        bank,
+        RequirementType::Equity,
+        price_rt,
+        reconciled_emode_config,
+    )?;
+    let liab_premium_val_rt =
+        calc_premium_liab_value(balance, bank, RequirementType::Equity, price, now)?;
+    totals.collateral_value_equity = totals
+        .collateral_value_equity
+        .checked_add(asset_val)
+        .ok_or_else(math_error!())?;
+    totals.collateral_value_equity_rt = totals
+        .collateral_value_equity_rt
+        .checked_add(asset_val_rt)
+        .ok_or_else(math_error!())?;
+    totals.liability_value_equity_rt = totals
+        .liability_value_equity_rt
+        .checked_add(liab_val_rt)
+        .ok_or_else(math_error!())?
+        .checked_add(liab_premium_val_rt)
+        .ok_or_else(math_error!())?;
+    Ok(())
+}
+
 /// Calculate the value of an asset, given its quantity with a decimal exponent, and a price with a decimal exponent, and an optional weight.
 #[inline]
 pub fn calc_value(
@@ -1241,18 +1287,183 @@ pub fn get_health_components<'info>(
     price_mode: HealthPriceMode<'_>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
 ) -> MarginfiResult<(I80F48, I80F48)> {
+    get_health_components_with_spot(
+        marginfi_account,
+        group,
+        remaining_ais,
+        requirement_type,
+        health_cache,
+        price_mode,
+        premium_scratch,
+        &mut None,
+    )
+}
+
+/// An account's value at spot prices, collected in the same pass as a valuation at the EMA (an
+/// Initial health pass, or the Equity value of an order's balances). Each balance keeps that
+/// pass's weights, e-mode and zero-value rules (Paused/ReduceOnly banks, collateral without
+/// borrow power, unusable oracles), but is priced at the Pyth spot price instead of its EMA.
+///
+/// * The spot price is read exactly as a Maintenance read reads it: moved by its confidence band,
+///   capped at 5% of the price, and rejected past the bank's `oracle_max_confidence`. Collateral
+///   whose spot price is rejected counts zero (and leaves the totals incomplete): it could not be
+///   liquidated against either. A debt whose spot price is rejected fails the pass.
+/// * The `total_asset_value_init_limit` discount is left out. Maintenance health never applies it,
+///   so Initial spot totals stay a lower bound on Maintenance health at spot.
+/// * Feeds with a single price (Switchboard, Scope, fixed) use it for both.
+#[derive(Default)]
+pub struct SpotTotals {
+    pub assets: I80F48,
+    pub liabilities: I80F48,
+    /// Some collateral counted zero because its oracle could not be read: the totals are a lower
+    /// bound rather than a full valuation.
+    pub incomplete: bool,
+    /// The pass reached its end, so the totals cover every balance.
+    pub computed: bool,
+}
+
+impl SpotTotals {
+    /// Adds one balance's [`SpotLeg`]. `premium_val` is the liability's projected premium in the
+    /// EMA valuation, scaled to spot the same way as the liability.
+    #[inline(always)]
+    fn add_leg(
+        &mut self,
+        leg: &SpotLeg,
+        balance: &Balance,
+        bank: &Bank,
+        requirement_type: RequirementType,
+        premium_val: I80F48,
+        now: u64,
+    ) -> MarginfiResult {
+        let spot_premium_val = match leg.liability_scale {
+            SpotScale::Same => premium_val,
+            SpotScale::Ratio(spot, ema) => {
+                scale_to_spot(premium_val, spot, ema).ok_or_else(math_error!())?
+            }
+            SpotScale::Price(price) => {
+                calc_premium_liab_value(balance, bank, requirement_type, price, now)?
+            }
+        };
+        self.incomplete |= leg.unpriced;
+        self.assets = self
+            .assets
+            .checked_add(leg.asset_value)
+            .ok_or_else(math_error!())?;
+        self.liabilities = self
+            .liabilities
+            .checked_add(leg.liability_value)
+            .ok_or_else(math_error!())?
+            .checked_add(spot_premium_val)
+            .ok_or_else(math_error!())?;
+        Ok(())
+    }
+}
+
+/// How a balance's value at spot follows from its value at the EMA.
+#[derive(Default, Clone, Copy)]
+enum SpotScale {
+    /// A feed with a single price: the values are the same
+    #[default]
+    Same,
+    /// Scale by `spot / ema`, both biased raw prices sharing the feed's exponent (see
+    /// `PythPushOraclePriceFeed::biased_spot_and_ema_x100`)
+    Ratio(u128, u128),
+    /// Value again at this biased spot price, when the ratio would overflow
+    Price(I80F48),
+}
+
+/// One balance's contribution to [`SpotTotals`].
+#[derive(Default)]
+struct SpotLeg {
+    asset_value: I80F48,
+    liability_value: I80F48,
+    /// How the liability, and so its premium, was scaled to spot
+    liability_scale: SpotScale,
+    /// Collateral whose spot price could not be read, counted at zero
+    unpriced: bool,
+}
+
+/// How to value a balance at spot, with both prices moved toward `bias` by their confidence
+/// bands. `None` if the spot price is rejected (see
+/// `PythPushOraclePriceFeed::biased_spot_and_ema_x100`).
+#[inline(always)]
+fn spot_scale(
+    price_feed: &OraclePriceFeedAdapter,
+    bias: PriceBias,
+    oracle_max_confidence: u32,
+) -> Option<SpotScale> {
+    match price_feed {
+        OraclePriceFeedAdapter::PythPushOracle(feed) => feed
+            .biased_spot_and_ema_x100(bias, oracle_max_confidence)
+            .map(|(spot, ema)| {
+                if spot == ema {
+                    SpotScale::Same
+                } else {
+                    SpotScale::Ratio(spot, ema)
+                }
+            }),
+        _ => Some(SpotScale::Same),
+    }
+}
+
+/// `value * spot / ema` (rounded down) in integer math on the value's fixed-point bits: a fixed-
+/// point division costs far more. Split as `(v / ema) * spot + (v % ema) * spot / ema`, so no
+/// intermediate exceeds the result or `ema * spot`. `None` for a negative value or on overflow.
+#[inline(always)]
+fn scale_to_spot(value: I80F48, spot: u128, ema: u128) -> Option<I80F48> {
+    if spot == ema {
+        return Some(value);
+    }
+    let bits = u128::try_from(value.to_bits()).ok()?;
+    let scaled = (bits / ema)
+        .checked_mul(spot)?
+        .checked_add(((bits % ema).checked_mul(spot)?) / ema)?;
+    Some(I80F48::from_bits(i128::try_from(scaled).ok()?))
+}
+
+/// The biased spot price in fixed point, for a ratio that would overflow [`scale_to_spot`]. Reads
+/// exactly as a Maintenance read does.
+#[cold]
+fn read_spot_price(
+    price_feed: &OraclePriceFeedAdapter,
+    bias: PriceBias,
+    oracle_max_confidence: u32,
+) -> MarginfiResult<I80F48> {
+    price_feed
+        .get_price_and_confidence_of_type(OraclePriceType::RealTime, oracle_max_confidence)
+        .and_then(|price| apply_price_bias(price, bias))
+}
+
+#[inline(never)]
+fn get_health_components_with_spot<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+    requirement_type: RequirementType,
+    health_cache: &mut Option<&mut HealthCache>,
+    price_mode: HealthPriceMode<'_>,
+    premium_scratch: &mut Option<&mut PremiumScratch>,
+    spot_totals: &mut Option<&mut SpotTotals>,
+) -> MarginfiResult<(I80F48, I80F48)> {
     check!(
         !marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN),
         MarginfiError::AccountInFlashloan
     );
 
-    let (is_cached, mut liq_cache, clock) = match price_mode {
-        HealthPriceMode::Live { liq_cache } => (false, liq_cache, Clock::get()?),
+    let (is_cached, mut liq_cache, mut collateral_equity_left, clock) = match price_mode {
+        HealthPriceMode::Live { liq_cache } => (false, liq_cache, None, Clock::get()?),
         // Cached mode is only used on-chain (receivership close), where Clock is available;
         // the timestamp is needed to project pending premium.
-        HealthPriceMode::Cached => (true, None, Clock::get()?),
-        HealthPriceMode::Client(clock) => (false, None, clock),
+        HealthPriceMode::Cached { collateral_equity } => {
+            (true, None, collateral_equity, Clock::get()?)
+        }
+        HealthPriceMode::Client(clock) => (false, None, None, clock),
     };
+    check!(
+        spot_totals.is_none()
+            || (!is_cached && matches!(requirement_type, RequirementType::Initial)),
+        MarginfiError::InternalLogicError
+    );
 
     let lending_account = &marginfi_account.lending_account;
 
@@ -1330,6 +1541,7 @@ pub fn get_health_components<'info>(
             get_remaining_accounts_per_bank(&bank)?
         };
 
+        let mut spot_leg = SpotLeg::default();
         let (asset_val, liab_val, price, err_code, premium_price, premium_leg_unpriceable) =
             if is_cached {
                 let (asset_val, liab_val, price, premium_price) =
@@ -1337,6 +1549,7 @@ pub fn get_health_components<'info>(
                         balance,
                         &bank,
                         requirement_type,
+                        get_cached_price_with_confidence(&bank, requirement_type),
                         &reconciled_emode_config,
                     )?;
                 (asset_val, liab_val, price, 0, premium_price, false)
@@ -1386,6 +1599,7 @@ pub fn get_health_components<'info>(
                         &mut liq_cache,
                         position_index,
                         need_premium_price,
+                        spot_totals.is_some().then_some(&mut spot_leg),
                     )?;
 
                 let premium_leg_unpriceable = need_premium_price
@@ -1462,6 +1676,59 @@ pub fn get_health_components<'info>(
             )?;
         }
 
+        if let Some(totals) = spot_totals.as_mut() {
+            // Collateral Initial health skipped for an unusable oracle counts zero at spot too
+            totals.incomplete |= err_code != 0;
+            totals.add_leg(
+                &spot_leg,
+                balance,
+                &bank,
+                requirement_type,
+                liab_premium_val,
+                now,
+            )?;
+        }
+
+        // Receivership start: the Equity pass also totals the equity that caps the premium. It
+        // counts every liability, and the collateral the maintenance pass marked.
+        if let Some(cache) = liq_cache.as_mut() {
+            if matches!(requirement_type, RequirementType::Equity)
+                && (balance.is_empty(BalanceSide::Assets)
+                    || cache.is_receivership_collateral(balance_index))
+            {
+                if let Some(price_rt) = cache.get_price(OraclePriceType::RealTime, position_index) {
+                    collect_collateral_equity_value(
+                        cache.collateral_equity_mut(),
+                        balance,
+                        &bank,
+                        &reconciled_emode_config,
+                        price_rt,
+                        asset_val,
+                        now,
+                    )?;
+                }
+            }
+        }
+        // Receivership end: the same totals over what the account holds now. A price the start
+        // did not record is cached as zero.
+        if let Some(totals) = collateral_equity_left.as_mut() {
+            let price_rt = get_cached_price_with_confidence(&bank, RequirementType::Maintenance);
+            if matches!(requirement_type, RequirementType::Equity)
+                && (balance.is_empty(BalanceSide::Assets) || balance.is_receivership_collateral())
+                && price_rt.price > I80F48::ZERO
+            {
+                collect_collateral_equity_value(
+                    totals,
+                    balance,
+                    &bank,
+                    &reconciled_emode_config,
+                    price_rt,
+                    asset_val,
+                    now,
+                )?;
+            }
+        }
+
         debug!(
             "Balance {}, assets: {}, liabilities: {} (premium: {})",
             balance.bank_pk, asset_val, liab_val, liab_premium_val
@@ -1510,6 +1777,9 @@ pub fn get_health_components<'info>(
         }
         cache.set_computed(requirement_type);
     }
+    if let Some(totals) = spot_totals.as_mut() {
+        totals.computed = true;
+    }
 
     Ok((total_assets, total_liabilities))
 }
@@ -1545,12 +1815,17 @@ pub fn receivership_withdraw_allowed(
 /// Returns the total assets and liabilities restricted to the provided set of balance tags.
 /// Equivalent to computing the equity health of just the balances with matching tags.
 /// * If tags are empty or not found, returns (0, 0, 0, 0)
+/// * With `spot`, also totals the same balances at spot prices (see [`SpotTotals`])
 pub fn get_tagged_account_health_components<'info>(
     marginfi_account: &MarginfiAccount,
     remaining_ais: &'info [AccountInfo<'info>],
     balance_tags: &[u16],
+    spot: &mut Option<&mut SpotTotals>,
 ) -> MarginfiResult<(I80F48, I80F48, usize, usize)> {
     if balance_tags.is_empty() {
+        if let Some(spot) = spot.as_mut() {
+            spot.computed = true;
+        }
         return Ok((I80F48::ZERO, I80F48::ZERO, 0, 0));
     }
 
@@ -1617,6 +1892,7 @@ pub fn get_tagged_account_health_components<'info>(
             let price_adapter_result =
                 OraclePriceFeedAdapter::try_from_bank(&bank, oracle_ais, &clock);
 
+            let mut spot_leg = SpotLeg::default();
             let (asset_val, liab_val, price, _err_code, _premium_price) =
                 calc_weighted_value_for_balance(
                     balance,
@@ -1627,14 +1903,21 @@ pub fn get_tagged_account_health_components<'info>(
                     &mut None,
                     position_index,
                     false,
+                    spot.is_some().then_some(&mut spot_leg),
                 )?;
-            let liab_premium_val = calc_premium_liab_value(
-                balance,
-                &bank,
-                requirement_type,
-                price,
-                clock.unix_timestamp as u64,
-            )?;
+            let now = clock.unix_timestamp as u64;
+            let liab_premium_val =
+                calc_premium_liab_value(balance, &bank, requirement_type, price, now)?;
+            if let Some(spot) = spot.as_mut() {
+                spot.add_leg(
+                    &spot_leg,
+                    balance,
+                    &bank,
+                    requirement_type,
+                    liab_premium_val,
+                    now,
+                )?;
+            }
             (
                 asset_val,
                 liab_val
@@ -1658,6 +1941,9 @@ pub fn get_tagged_account_health_components<'info>(
 
         account_index += num_accounts;
         heap_restore(heap_checkpoint);
+    }
+    if let Some(spot) = spot.as_mut() {
+        spot.computed = true;
     }
 
     Ok((total_assets, total_liabilities, asset_count, liab_count))
@@ -1887,13 +2173,14 @@ fn check_account_health<'info>(
     reject_error: MarginfiError,
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
-) -> MarginfiResult {
+    spot_totals: &mut Option<&mut SpotTotals>,
+) -> MarginfiResult<(I80F48, I80F48)> {
     if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
         // Risk checks are skipped during flashloans
-        return Ok(());
+        return Ok((I80F48::ZERO, I80F48::ZERO));
     }
 
-    let (assets, liabs) = get_health_components(
+    let (assets, liabs) = get_health_components_with_spot(
         marginfi_account,
         group,
         remaining_ais,
@@ -1901,6 +2188,7 @@ fn check_account_health<'info>(
         health_cache,
         HealthPriceMode::Live { liq_cache: None },
         premium_scratch,
+        spot_totals,
     )?;
 
     let healthy = assets >= liabs;
@@ -1912,30 +2200,69 @@ fn check_account_health<'info>(
         return Err(error!(reject_error));
     }
 
-    check_account_risk_tiers(marginfi_account, remaining_ais)
+    check_account_risk_tiers(marginfi_account, remaining_ais)?;
+    Ok((assets, liabs))
 }
 
-/// Runs `check_account_init_health`, then clears the account's premium-growth tag if the account
-/// is also healthy at maintenance weights and real-time prices (the init pass uses EMA prices).
-/// If the maintenance pass errors, the tag stays and no error is returned. Inside a flashloan,
-/// where risk checks are skipped, the tag is left alone.
+/// Checks Initial health at the EMA. For risk-increasing owner actions that leave the account
+/// with debt (`enforce_spot_health`), it also checks Initial health at spot (see [`SpotTotals`]),
+/// computed in the same pass, and fails with `OracleMaxSpotEmaSpreadExceeded` if that is
+/// negative. Liquidators opt out of the spot check.
+///
+/// No balance counts for more in the spot totals than in Maintenance health at spot:
+/// * bank and e-mode configs keep asset weights `init <= maint` and liability weights
+///   `init >= maint`, and same-asset e-mode caps its Initial weight at its Maintenance weight
+/// * the Initial-only rules (Paused/ReduceOnly banks, no borrow power, unusable oracles) only
+///   count collateral at zero
+/// * both price at spot with the same confidence band, capped at 5%
+///
+/// So an account that passes keeps at least the full gap between its Initial and Maintenance
+/// weights before it can be liquidated at spot. The same reasoning clears a liquidation tag: when
+/// the spot totals are positive and no collateral went unpriced, Maintenance health at spot is
+/// positive too. Only otherwise does a tagged account run a separate Maintenance pass; if that
+/// fails, the tag stays and no error is returned. Inside a flashloan, where risk checks are
+/// skipped, nothing is checked and the tag is left alone.
 pub fn check_account_init_health_and_clear_tag<'info>(
     marginfi_account: &mut MarginfiAccount,
     group: &MarginfiGroup,
     remaining_ais: &'info [AccountInfo<'info>],
     health_cache: &mut Option<&mut HealthCache>,
     premium_scratch: &mut Option<&mut PremiumScratch>,
+    enforce_spot_health: bool,
 ) -> MarginfiResult {
-    check_account_init_health(
+    if marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN) {
+        // Risk checks are skipped during flashloans
+        return Ok(());
+    }
+    let enforce = enforce_spot_health && marginfi_account.lending_account.has_liabilities();
+    let tagged = marginfi_account.liquidation_tagged_at != 0;
+
+    let mut spot = SpotTotals::default();
+    check_account_health(
         marginfi_account,
         group,
         remaining_ais,
+        RequirementType::Initial,
+        MarginfiError::RiskEngineInitRejected,
         health_cache,
         premium_scratch,
+        &mut (enforce || tagged).then_some(&mut spot),
     )?;
-    if marginfi_account.liquidation_tagged_at == 0
-        || marginfi_account.get_flag(ACCOUNT_IN_FLASHLOAN)
-    {
+
+    if enforce && spot.assets < spot.liabilities {
+        msg!(
+            "initial health at spot: assets {:?} < liabilities {:?}",
+            spot.assets.to_num::<f64>(),
+            spot.liabilities.to_num::<f64>()
+        );
+        return err!(MarginfiError::OracleMaxSpotEmaSpreadExceeded);
+    }
+
+    if !tagged {
+        return Ok(());
+    }
+    if !spot.incomplete && spot.assets > spot.liabilities {
+        marginfi_account.liquidation_tagged_at = 0;
         return Ok(());
     }
     if let Ok((assets, liabs)) = get_health_components(
@@ -1970,7 +2297,42 @@ pub fn check_account_init_health<'info>(
         MarginfiError::RiskEngineInitRejected,
         health_cache,
         premium_scratch,
+        &mut None,
     )
+    .map(|_| ())
+}
+
+/// [`check_account_init_health`] that also reports Initial health at spot (see [`SpotTotals`]):
+/// sets `SPOT_INIT_UNHEALTHY` in `health_cache` when the account has debt and passes at the EMA
+/// but not at spot, the state in which only the spot check blocks it. Never fails on the spot
+/// totals.
+pub fn check_account_init_health_and_report_spot<'info>(
+    marginfi_account: &MarginfiAccount,
+    group: &MarginfiGroup,
+    remaining_ais: &'info [AccountInfo<'info>],
+    health_cache: &mut Option<&mut HealthCache>,
+    premium_scratch: &mut Option<&mut PremiumScratch>,
+) -> MarginfiResult {
+    let mut spot = SpotTotals::default();
+    let result = check_account_health(
+        marginfi_account,
+        group,
+        remaining_ais,
+        RequirementType::Initial,
+        MarginfiError::RiskEngineInitRejected,
+        health_cache,
+        premium_scratch,
+        &mut marginfi_account
+            .lending_account
+            .has_liabilities()
+            .then_some(&mut spot),
+    );
+    if let Some(cache) = health_cache.as_mut() {
+        cache.set_spot_init_unhealthy(
+            result.is_ok() && spot.computed && spot.assets < spot.liabilities,
+        );
+    }
+    result.map(|_| ())
 }
 
 /// Maintenance health check: like [`check_account_init_health`] but against the MAINTENANCE
@@ -1992,7 +2354,9 @@ pub fn check_account_maint_health<'info>(
         MarginfiError::WorseHealthPostExecution,
         health_cache,
         premium_scratch,
+        &mut None,
     )
+    .map(|_| ())
 }
 
 /// Post-liquidation invariant using the heap-reuse health calculator.
@@ -2067,6 +2431,9 @@ pub fn check_post_liquidation_condition_and_get_account_health<'info>(
 /// `need_premium_price` is set (asset legs of premium-relevant accounts only), the returned
 /// 5th element is the requirement-typed price for the premium scratch — derived from the same
 /// normalization pass as the health price, so it costs ~nothing extra.
+///
+/// With `spot`, also values the balance for [`SpotTotals`] from the same oracle read and amount.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn calc_weighted_value_for_balance(
     balance: &Balance,
@@ -2077,6 +2444,7 @@ fn calc_weighted_value_for_balance(
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
     need_premium_price: bool,
+    spot: Option<&mut SpotLeg>,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, u32, I80F48)> {
     match balance.get_side() {
         Some(side) => match side {
@@ -2090,6 +2458,7 @@ fn calc_weighted_value_for_balance(
                     liq_cache,
                     position_index,
                     need_premium_price,
+                    spot,
                 )?;
                 Ok((value, I80F48::ZERO, price, err_code, premium_price))
             }
@@ -2101,6 +2470,7 @@ fn calc_weighted_value_for_balance(
                     requirement_type,
                     liq_cache,
                     position_index,
+                    spot,
                 )?;
                 Ok((I80F48::ZERO, value, price, 0, I80F48::ZERO))
             }
@@ -2138,7 +2508,9 @@ fn read_premium_price_zero_if_unavailable(
 }
 
 /// Calculate weighted asset value (standalone version for heap reuse). Returns
-/// `(value, health_price, premium_price, oracle_err_code)`.
+/// `(value, health_price, premium_price, oracle_err_code)`. With `spot`, also records the value
+/// [`SpotTotals`] counts: zero wherever this valuation is zero.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn calc_weighted_asset_value_standalone(
     balance: &Balance,
@@ -2149,6 +2521,7 @@ fn calc_weighted_asset_value_standalone(
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
     need_premium_price: bool,
+    spot: Option<&mut SpotLeg>,
 ) -> MarginfiResult<(I80F48, I80F48, I80F48, u32)> {
     match bank.config.risk_tier {
         RiskTier::Collateral => {
@@ -2248,6 +2621,9 @@ fn calc_weighted_asset_value_standalone(
                 I80F48::ZERO
             };
 
+            // Spot totals leave the discount out (see `SpotTotals`)
+            let undiscounted_weight = asset_weight;
+
             // Apply initial discount if applicable
             if matches!(requirement_type, RequirementType::Initial) {
                 if let Some(discount) = bank.maybe_get_asset_weight_init_discount(lower_price)? {
@@ -2257,12 +2633,38 @@ fn calc_weighted_asset_value_standalone(
                 }
             }
 
-            let value = calc_value(
-                bank.get_asset_amount(balance.asset_shares.into())?,
-                lower_price,
-                bank.get_balance_decimals(),
-                Some(asset_weight),
-            )?;
+            let amount = bank.get_asset_amount(balance.asset_shares.into())?;
+            let decimals = bank.get_balance_decimals();
+            let value = calc_value(amount, lower_price, decimals, Some(asset_weight))?;
+
+            if let Some(spot) = spot {
+                let undiscounted_value = if undiscounted_weight == asset_weight {
+                    value
+                } else {
+                    calc_value(amount, lower_price, decimals, Some(undiscounted_weight))?
+                };
+                let value_at =
+                    |price: I80F48| calc_value(amount, price, decimals, Some(undiscounted_weight));
+                let max_confidence = bank.config.oracle_max_confidence;
+                spot.asset_value = match spot_scale(price_feed, PriceBias::Low, max_confidence) {
+                    Some(SpotScale::Same) => undiscounted_value,
+                    Some(SpotScale::Ratio(spot_price, ema_price)) => {
+                        match scale_to_spot(undiscounted_value, spot_price, ema_price) {
+                            Some(spot_value) => spot_value,
+                            None => value_at(read_spot_price(
+                                price_feed,
+                                PriceBias::Low,
+                                max_confidence,
+                            )?)?,
+                        }
+                    }
+                    Some(SpotScale::Price(spot_price)) => value_at(spot_price)?,
+                    None => {
+                        spot.unpriced = true;
+                        I80F48::ZERO
+                    }
+                };
+            }
 
             Ok((value, lower_price, premium_price, 0))
         }
@@ -2272,6 +2674,8 @@ fn calc_weighted_asset_value_standalone(
 
 /// Calculate weighted liability value (standalone version for heap reuse).
 #[inline(always)]
+/// With `spot`, also records the value [`SpotTotals`] counts, and fails if the spot price cannot
+/// be read.
 fn calc_weighted_liab_value_standalone(
     balance: &Balance,
     bank: &Bank,
@@ -2279,6 +2683,7 @@ fn calc_weighted_liab_value_standalone(
     requirement_type: RequirementType,
     liq_cache: &mut Option<&mut LiquidationPriceCache>,
     position_index: usize,
+    spot: Option<&mut SpotLeg>,
 ) -> MarginfiResult<(I80F48, I80F48)> {
     // Propagate the original oracle error (e.g., PythPushStalePrice, SwitchboardStalePrice)
     let price_feed = match price_adapter_result {
@@ -2317,12 +2722,30 @@ fn calc_weighted_liab_value_standalone(
         )?
     };
 
-    let value = calc_value(
-        bank.get_liability_amount(balance.liability_shares.into())?,
-        higher_price,
-        bank.get_balance_decimals(),
-        Some(liability_weight),
-    )?;
+    let amount = bank.get_liability_amount(balance.liability_shares.into())?;
+    let decimals = bank.get_balance_decimals();
+    let value = calc_value(amount, higher_price, decimals, Some(liability_weight))?;
+
+    if let Some(spot) = spot {
+        let max_confidence = bank.config.oracle_max_confidence;
+        let scale = spot_scale(price_feed, PriceBias::High, max_confidence)
+            .ok_or_else(|| error!(MarginfiError::OracleMaxConfidenceExceeded))?;
+        let value_at = |price: I80F48| calc_value(amount, price, decimals, Some(liability_weight));
+        (spot.liability_value, spot.liability_scale) = match scale {
+            SpotScale::Same => (value, scale),
+            SpotScale::Ratio(spot_price, ema_price) => {
+                match scale_to_spot(value, spot_price, ema_price) {
+                    Some(spot_value) => (spot_value, scale),
+                    None => {
+                        let spot_price =
+                            read_spot_price(price_feed, PriceBias::High, max_confidence)?;
+                        (value_at(spot_price)?, SpotScale::Price(spot_price))
+                    }
+                }
+            }
+            SpotScale::Price(spot_price) => (value_at(spot_price)?, scale),
+        };
+    }
 
     Ok((value, higher_price))
 }
@@ -3418,6 +3841,7 @@ mod test {
                 &mut cache_ref,
                 0,
                 needs_premium_price,
+                None,
             )
         };
         (result, cache)
@@ -3732,6 +4156,7 @@ mod test {
                         &balance,
                         &bank,
                         requirement,
+                        get_cached_price_with_confidence(&bank, requirement),
                         &emode
                     )
                     .unwrap(),
@@ -4142,6 +4567,404 @@ mod test {
         );
     }
 
+    /// Collateral bank of one token at $100 with a 1% static confidence band.
+    fn banded_collateral(
+        operational_state: BankOperationalState,
+    ) -> (Bank, Balance, MarginfiResult<OraclePriceFeedAdapter>) {
+        let mut bank = Bank::zeroed();
+        bank.config.risk_tier = RiskTier::Collateral;
+        bank.config.operational_state = operational_state;
+        bank.config.oracle_setup = OracleSetup::Scope;
+        bank.config.oracle_max_confidence = u32::MAX / 100;
+        bank.config.asset_weight_init = I80F48!(1).into();
+        bank.config.asset_weight_maint = I80F48!(1).into();
+        bank.asset_share_value = I80F48!(1).into();
+        bank.cache.liquidation_price_rt = I80F48!(100).into();
+        bank.cache.liquidation_price_rt_confidence = I80F48!(1).into();
+
+        let mut balance = Balance::empty_deactivated();
+        balance.set_active(true);
+        balance.asset_shares = I80F48!(1).into();
+
+        let feed = crate::state::price::ScopePriceFeed::new_for_tests(I80F48!(100), true);
+        (bank, balance, Ok(OraclePriceFeedAdapter::Scope(feed)))
+    }
+
+    /// A Pyth push feed with the given raw spot and EMA prices and confidences (exponent 0).
+    fn spot_test_pyth_feed(
+        spot: i64,
+        spot_conf: u64,
+        ema: i64,
+        ema_conf: u64,
+    ) -> MarginfiResult<OraclePriceFeedAdapter> {
+        use crate::state::price::PythPushOraclePriceFeed;
+        use pyth_solana_receiver_sdk::price_update::{
+            PriceFeedMessage, PriceUpdateV2, VerificationLevel,
+        };
+
+        let update = PriceUpdateV2 {
+            write_authority: Pubkey::new_unique(),
+            verification_level: VerificationLevel::Full,
+            price_message: PriceFeedMessage {
+                feed_id: [0; 32],
+                price: spot,
+                conf: spot_conf,
+                exponent: 0,
+                publish_time: 0,
+                prev_publish_time: 0,
+                ema_price: ema,
+                ema_conf,
+            },
+            posted_slot: 0,
+        };
+        let mut data = Vec::new();
+        update.try_serialize(&mut data).unwrap();
+        let key = Pubkey::new_unique();
+        let owner = pyth_solana_receiver_sdk::id();
+        let mut lamports = 1;
+        let ai = AccountInfo::new(&key, false, false, &mut lamports, &mut data, &owner, false);
+        let feed = PythPushOraclePriceFeed::load_checked(&ai, &Clock::default(), 100).unwrap();
+        Ok(OraclePriceFeedAdapter::PythPushOracle(feed))
+    }
+
+    /// One token of collateral (weights 0.8/0.9) or debt (weights 1.25/1.1), 0 decimals.
+    fn spot_test_bank_and_balance(side: BalanceSide) -> (Bank, Balance) {
+        let mut bank = Bank::zeroed();
+        bank.config.risk_tier = RiskTier::Collateral;
+        bank.config.operational_state = BankOperationalState::Operational;
+        bank.config.oracle_setup = OracleSetup::PythPushOracle;
+        bank.config.oracle_max_confidence = u32::MAX / 100;
+        bank.config.asset_weight_init = I80F48!(0.8).into();
+        bank.config.asset_weight_maint = I80F48!(0.9).into();
+        bank.config.liability_weight_init = I80F48!(1.25).into();
+        bank.config.liability_weight_maint = I80F48!(1.1).into();
+        bank.asset_share_value = I80F48!(1).into();
+        bank.liability_share_value = I80F48!(1).into();
+        bank.total_asset_shares = I80F48!(1).into();
+
+        let mut balance = Balance::empty_deactivated();
+        balance.set_active(true);
+        match side {
+            BalanceSide::Assets => balance.asset_shares = I80F48!(1).into(),
+            BalanceSide::Liabilities => balance.liability_shares = I80F48!(1).into(),
+        }
+        (bank, balance)
+    }
+
+    fn assert_close(actual: I80F48, expected: I80F48) {
+        assert!(
+            (actual - expected).abs() < I80F48!(0.000001),
+            "{actual} != {expected}"
+        );
+    }
+
+    /// `(value, spot leg)` of a balance under `requirement`
+    fn eval_with_spot(
+        bank: &Bank,
+        balance: &Balance,
+        feed: &MarginfiResult<OraclePriceFeedAdapter>,
+        requirement: RequirementType,
+    ) -> MarginfiResult<(I80F48, SpotLeg)> {
+        let mut leg = SpotLeg::default();
+        let (assets, liabilities, _, _, _) = calc_weighted_value_for_balance(
+            balance,
+            bank,
+            feed,
+            requirement,
+            &ReconciledEmodeConfig::default(),
+            &mut None,
+            0,
+            false,
+            Some(&mut leg),
+        )?;
+        Ok((assets + liabilities, leg))
+    }
+
+    #[test]
+    fn spot_totals_value_collateral_at_spot_with_initial_weight() {
+        let (bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        // Spot $85, EMA $100: Initial counts 0.8 * $100 at the EMA and 0.8 * $85 at spot
+        let feed = spot_test_pyth_feed(85, 0, 100, 0);
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(80));
+        assert_close(leg.asset_value, I80F48!(68));
+        assert_eq!(leg.liability_value, I80F48::ZERO);
+        assert!(!leg.unpriced);
+        // Never above Maintenance at spot: 0.9 * $85
+        let (maint, _) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Maintenance).unwrap();
+        assert_close(maint, I80F48!(76.5));
+        assert!(leg.asset_value <= maint);
+    }
+
+    #[test]
+    fn spot_totals_value_debt_at_spot_with_initial_weight() {
+        let (bank, balance) = spot_test_bank_and_balance(BalanceSide::Liabilities);
+        // Spot $110, EMA $100: Initial counts 1.25 * $100 at the EMA and 1.25 * $110 at spot
+        let feed = spot_test_pyth_feed(110, 0, 100, 0);
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(125));
+        assert_close(leg.liability_value, I80F48!(137.5));
+        assert_eq!(leg.asset_value, I80F48::ZERO);
+    }
+
+    #[test]
+    fn spot_totals_reject_a_spot_confidence_past_the_bank_maximum() {
+        // A $10 spot confidence is a $21.20 band after the 2.12 multiple, past the bank's 1%
+        // maximum. The EMA's confidence is zero, so Initial health at the EMA still counts $80.
+        let feed = spot_test_pyth_feed(100, 10, 100, 0);
+        let (bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        assert!(
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Maintenance).is_err(),
+            "a maintenance read rejects the confidence"
+        );
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(80));
+        // Collateral that could not be liquidated against backs nothing at spot
+        assert_eq!(leg.asset_value, I80F48::ZERO);
+        assert!(leg.unpriced);
+
+        let (bank, balance) = spot_test_bank_and_balance(BalanceSide::Liabilities);
+        assert!(eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).is_err());
+    }
+
+    #[test]
+    fn spot_totals_cap_an_accepted_spot_band_at_five_percent() {
+        // With a 25% maximum the $21.20 band is accepted, and capped at 5% as in any read: $95
+        let feed = spot_test_pyth_feed(100, 10, 100, 0);
+        let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        bank.config.oracle_max_confidence = u32::MAX / 4;
+        let (maint, _) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Maintenance).unwrap();
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(80));
+        assert_close(leg.asset_value, I80F48!(76));
+        assert!(!leg.unpriced);
+        assert!(leg.asset_value <= maint);
+
+        let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Liabilities);
+        bank.config.oracle_max_confidence = u32::MAX / 4;
+        let (_, leg) = eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(leg.liability_value, I80F48!(131.25));
+    }
+
+    #[test]
+    fn spot_totals_accept_exactly_the_spot_reads_maintenance_accepts() {
+        // Around each limit (1%, the 10% default and 25%), the integer check must agree with the
+        // fixed-point Maintenance read on every confidence
+        for (max_confidence, confidences) in [
+            (u32::MAX / 100, 40..60u64),
+            (0, 460..480u64),
+            (u32::MAX / 4, 1170..1190u64),
+        ] {
+            for conf in confidences {
+                let feed = spot_test_pyth_feed(10_000, conf, 10_000, 0);
+                let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+                bank.config.oracle_max_confidence = max_confidence;
+                let maint_ok =
+                    eval_with_spot(&bank, &balance, &feed, RequirementType::Maintenance).is_ok();
+                let (_, leg) =
+                    eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+                assert_eq!(
+                    !leg.unpriced, maint_ok,
+                    "max {max_confidence}, conf {conf}: spot totals and maintenance disagree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spot_totals_leave_out_the_init_limit_discount() {
+        let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        // $100 of deposits against a $50 limit halves the Initial weight at the EMA
+        bank.config.total_asset_value_init_limit = 50;
+        let feed = spot_test_pyth_feed(100, 0, 100, 0);
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(40));
+        assert_close(leg.asset_value, I80F48!(80));
+    }
+
+    #[test]
+    fn spot_totals_follow_initial_zero_value_rules() {
+        let feed = spot_test_pyth_feed(85, 0, 100, 0);
+        for state in [
+            BankOperationalState::Paused,
+            BankOperationalState::ReduceOnly,
+        ] {
+            let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+            bank.config.operational_state = state;
+            let (value, leg) =
+                eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+            assert_eq!((value, leg.asset_value), (I80F48::ZERO, I80F48::ZERO));
+            assert!(!leg.unpriced);
+        }
+
+        let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        bank.config.risk_tier = RiskTier::Isolated;
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_eq!((value, leg.asset_value), (I80F48::ZERO, I80F48::ZERO));
+    }
+
+    #[test]
+    fn spot_confidence_constants_match_the_risk_engine() {
+        use crate::state::price::PythPushOraclePriceFeed;
+        use marginfi_type_crate::constants::{CONF_INTERVAL_MULTIPLE, MAX_CONF_INTERVAL};
+        // 2.12 and 5% as integers times 100; checked through the feed so the private constants
+        // stay in step: a $1 confidence at $100 is a 2.12 band, a $10 one is capped at 5
+        let feed = |conf| match spot_test_pyth_feed(100, conf, 100, 0).unwrap() {
+            OraclePriceFeedAdapter::PythPushOracle(feed) => feed,
+            _ => unreachable!(),
+        };
+        let read =
+            |feed: PythPushOraclePriceFeed| feed.biased_spot_and_ema_x100(PriceBias::Low, u32::MAX);
+        assert_eq!(
+            read(feed(1)),
+            Some((10_000 - 212, 10_000)),
+            "CONF_INTERVAL_MULTIPLE"
+        );
+        assert_eq!(
+            read(feed(10)),
+            Some((10_000 - 500, 10_000)),
+            "MAX_CONF_INTERVAL"
+        );
+        assert_eq!(
+            (CONF_INTERVAL_MULTIPLE * I80F48!(100)).round(),
+            I80F48!(212)
+        );
+        assert_eq!((MAX_CONF_INTERVAL * I80F48!(100)).round(), I80F48!(5));
+    }
+
+    #[test]
+    fn scale_to_spot_matches_the_ratio_and_refuses_overflow() {
+        assert_eq!(scale_to_spot(I80F48!(80), 8_500, 10_000), Some(I80F48!(68)));
+        assert_eq!(scale_to_spot(I80F48!(80), 7, 7), Some(I80F48!(80)));
+        // Rounds down, like the fixed-point product
+        let third = scale_to_spot(I80F48::ONE, 1, 3).unwrap();
+        assert!(third <= I80F48::ONE / I80F48!(3));
+        assert!(I80F48::ONE / I80F48!(3) - third <= I80F48::DELTA);
+        // `ema * spot` past u128 and negative values fall back to the fixed-point path
+        assert_eq!(
+            scale_to_spot(I80F48!(80), u128::MAX / 2, u128::MAX / 3),
+            None
+        );
+        assert_eq!(scale_to_spot(I80F48!(-1), 2, 1), None);
+    }
+
+    #[test]
+    fn spot_totals_scale_projected_premium_with_the_debt() {
+        use marginfi_type_crate::constants::PREMIUM_ACTIVE;
+        let (mut bank, mut balance) = spot_test_bank_and_balance(BalanceSide::Liabilities);
+        bank.flags |= PREMIUM_ACTIVE;
+        // One token of premium already outstanding, no further accrual
+        balance.premium_outstanding = I80F48!(1).into();
+        let feed = spot_test_pyth_feed(110, 0, 100, 0);
+        let mut leg = SpotLeg::default();
+        let (_, value, price, _, _) = calc_weighted_value_for_balance(
+            &balance,
+            &bank,
+            &feed,
+            RequirementType::Initial,
+            &ReconciledEmodeConfig::default(),
+            &mut None,
+            0,
+            false,
+            Some(&mut leg),
+        )
+        .unwrap();
+        let premium =
+            calc_premium_liab_value(&balance, &bank, RequirementType::Initial, price, 0).unwrap();
+        assert_close(premium, I80F48!(125));
+        let mut totals = SpotTotals::default();
+        totals
+            .add_leg(&leg, &balance, &bank, RequirementType::Initial, premium, 0)
+            .unwrap();
+        // Principal and premium both at 1.25 * $110
+        assert_close(value, I80F48!(125));
+        assert_close(totals.liabilities, I80F48!(275));
+        let at_spot =
+            calc_premium_liab_value(&balance, &bank, RequirementType::Initial, I80F48!(110), 0)
+                .unwrap();
+        assert_close(totals.liabilities - leg.liability_value, at_spot);
+    }
+
+    #[test]
+    fn spot_totals_reuse_a_single_price_feed() {
+        let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+        bank.config.oracle_setup = OracleSetup::Scope;
+        let feed = Ok(OraclePriceFeedAdapter::Scope(
+            crate::state::price::ScopePriceFeed::new_for_tests(I80F48!(100), true),
+        ));
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        // The test feed carries a 1% band
+        assert_close(value, I80F48!(79.2));
+        assert_eq!(leg.asset_value, value);
+    }
+
+    #[test]
+    fn banded_scope_premium_price_is_unbiased_while_health_keeps_the_band() {
+        let raw = I80F48!(100);
+        let banded = I80F48!(99);
+        let tolerance = I80F48!(0.000001);
+        let reconciled = ReconciledEmodeConfig::default();
+
+        // Live, Operational: health takes the Low-biased price, premium the raw one.
+        let (bank, balance, feed) = banded_collateral(BankOperationalState::Operational);
+        let (value, health_price, premium_price, err_code) = calc_weighted_asset_value_standalone(
+            &balance,
+            &bank,
+            &feed,
+            RequirementType::Maintenance,
+            &reconciled,
+            &mut None,
+            0,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(err_code, 0);
+        assert!((health_price - banded).abs() < tolerance);
+        assert_eq!(value, health_price);
+        assert_eq!(premium_price, raw);
+
+        // Live, ReduceOnly under Initial: worth nothing for health, raw price for premium.
+        let (bank, balance, feed) = banded_collateral(BankOperationalState::ReduceOnly);
+        let (value, health_price, premium_price, _) = calc_weighted_asset_value_standalone(
+            &balance,
+            &bank,
+            &feed,
+            RequirementType::Initial,
+            &reconciled,
+            &mut None,
+            0,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!((value, health_price), (I80F48::ZERO, I80F48::ZERO));
+        assert_eq!(premium_price, raw);
+
+        // Cached (receivership): same split from the locked price and its confidence.
+        let (bank, balance, _) = banded_collateral(BankOperationalState::Operational);
+        let (value, health_price, premium_price) = calc_weighted_asset_value_cached_standalone(
+            &balance,
+            &bank,
+            RequirementType::Maintenance,
+            get_cached_price_with_confidence(&bank, RequirementType::Maintenance),
+            &reconciled,
+        )
+        .unwrap();
+        assert_eq!(health_price, banded);
+        assert_eq!(value, banded);
+        assert_eq!(premium_price, raw);
+    }
+
     #[test]
     fn paused_bank_assets_confer_no_initial_borrowing_power() {
         let mint = Pubkey::new_unique();
@@ -4176,6 +4999,7 @@ mod test {
             &balance,
             &bank,
             RequirementType::Initial,
+            get_cached_price_with_confidence(&bank, RequirementType::Initial),
             &reconciled,
         )
         .unwrap();
@@ -4229,6 +5053,7 @@ mod test {
                     &mut None,
                     0,
                     true,
+                    None,
                 )
                 .unwrap()
             };
@@ -4237,6 +5062,7 @@ mod test {
                     &balance,
                     bank,
                     requirement,
+                    get_cached_price_with_confidence(bank, requirement),
                     &reconciled,
                 )
                 .unwrap()
@@ -4289,9 +5115,15 @@ mod test {
         balance.asset_shares = I80F48::ONE.into();
         let emode = ReconciledEmodeConfig::default();
         let value = |bank: &Bank, requirement| {
-            calc_weighted_asset_value_cached_standalone(&balance, bank, requirement, &emode)
-                .unwrap()
-                .0
+            calc_weighted_asset_value_cached_standalone(
+                &balance,
+                bank,
+                requirement,
+                get_cached_price_with_confidence(bank, requirement),
+                &emode,
+            )
+            .unwrap()
+            .0
         };
         // Kamino's propagated flag covers the market, not the reserve's own emergency state.
         for (asset_tag, emergency_flag, unrelated_flag) in [
@@ -4310,6 +5142,7 @@ mod test {
                 &balance,
                 &bank,
                 RequirementType::Initial,
+                get_cached_price_with_confidence(&bank, RequirementType::Initial),
                 &emode,
             )
             .unwrap();
@@ -4325,6 +5158,7 @@ mod test {
                 &balance,
                 &bank,
                 RequirementType::Initial,
+                get_cached_price_with_confidence(&bank, RequirementType::Initial),
                 &emode,
             )
             .unwrap();

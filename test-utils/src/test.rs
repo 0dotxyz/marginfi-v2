@@ -1244,6 +1244,27 @@ impl TestFixture {
         conf: u64,
         publish_time: i64,
     ) {
+        self.set_pyth_oracle_price_and_ema_with_confs_native(
+            address,
+            native_price,
+            native_ema_price,
+            conf,
+            conf,
+            publish_time,
+        )
+        .await
+    }
+
+    /// As `set_pyth_oracle_price_and_ema_native`, with independent spot and EMA confidences.
+    pub async fn set_pyth_oracle_price_and_ema_with_confs_native(
+        &self,
+        address: Pubkey,
+        native_price: i64,
+        native_ema_price: i64,
+        conf: u64,
+        ema_conf: u64,
+        publish_time: i64,
+    ) {
         let mut ctx = self.context.borrow_mut();
         let mut account = ctx
             .banks_client
@@ -1259,7 +1280,7 @@ impl TestFixture {
         price_update.price_message.publish_time = publish_time;
         price_update.price_message.prev_publish_time = publish_time;
         price_update.price_message.ema_price = native_ema_price;
-        price_update.price_message.ema_conf = conf;
+        price_update.price_message.ema_conf = ema_conf;
 
         let mut new_data = vec![];
         new_data.extend_from_slice(PriceUpdateV2::DISCRIMINATOR);
