@@ -23,7 +23,8 @@ This file is for AI agents or automation driving the `p0` binary. The CLI is use
 
 - Default behavior is send mode.
 - `--no-send-tx` simulates and prints unsigned base58 for multisig or offline signing.
-- `-y` skips confirmation prompts; only use after intent is already validated.
+- Every transaction prints a review to stderr before it is signed: decoded instructions and simulated SOL and token balance changes. Without `-y` the CLI then asks for the profile name.
+- `-y` skips the question, not the review; only use it after intent is already validated.
 - Prefer `--json` when the downstream consumer is another program or agent.
 
 ## Profile rules
