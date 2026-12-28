@@ -3,7 +3,7 @@ use crate::kamino::KaminoFixture;
 use crate::prelude::{get_oracle_id_from_feed_id, MintFixture};
 use crate::ui_to_native;
 use crate::utils::*;
-use anchor_lang::{prelude::*, solana_program::system_program, InstructionData};
+use anchor_lang::{prelude::*, solana_program::system_program};
 
 use anchor_spl::associated_token::get_associated_token_address_with_program_id;
 use anchor_spl::associated_token::spl_associated_token_account::instruction::create_associated_token_account_idempotent;
@@ -74,22 +74,17 @@ impl MarginfiGroupFixture {
         replace: Option<bool>,
         signer: &Keypair,
     ) -> Result<(), BanksClientError> {
-        let ix = Instruction {
-            program_id: marginfi::ID,
-            accounts: marginfi::accounts::LendingPoolConfigureGroupKeeper {
+        let ix = ix_builders::pool::lending_pool_configure_group_keeper(
+            &ix_builders::pool::LendingPoolConfigureGroupKeeper {
                 group: self.key,
                 admin: signer.pubkey(),
                 instruction_sysvar: solana_sdk::sysvar::instructions::ID,
-            }
-            .to_account_metas(Some(true)),
-            data: marginfi::instruction::LendingPoolConfigureGroupKeeper {
-                keeper,
-                allowed,
-                index,
-                replace,
-            }
-            .data(),
-        };
+            },
+            keeper,
+            allowed,
+            index,
+            replace,
+        );
         let tx = Transaction::new_signed_with_payer(
             &[ix],
             Some(&self.ctx.borrow().payer.pubkey().clone()),

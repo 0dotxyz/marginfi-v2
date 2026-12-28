@@ -127,10 +127,9 @@ pub fn validate_ixes_exclusive(
 ) -> MarginfiResult<()> {
     // Loop over instructions just in the given program
     for ix in ixes.iter().filter(|ix| &ix.program_id == program_id) {
-        // Sanity check the instruction is valid
+        // An instruction without a full discriminator cannot match the allowlist.
         if ix.data.len() < 8 {
-            // We expect only Anchor programs to be inputs here, so this should be impossible.
-            panic!("malformed instruction");
+            return err!(MarginfiError::ForbiddenIx);
         }
         let discrim = &ix.data[0..8];
 
@@ -593,6 +592,29 @@ mod tests {
             validate_ix_first(&ixes, &program_id, &start, &[]).unwrap_err(),
             MarginfiError::StartNotFirst.into()
         );
+    }
+
+    #[test]
+    fn exclusive_allowlist_rejects_short_data() {
+        let program_id = Pubkey::new_unique();
+        let allowed = [1u8; 8];
+        let mut ix = Instruction {
+            program_id,
+            accounts: vec![],
+            data: vec![],
+        };
+        for len in 0..8 {
+            ix.data = vec![1; len];
+            assert_eq!(
+                validate_ixes_exclusive(&[ix.clone()], &program_id, &[&allowed]).unwrap_err(),
+                MarginfiError::ForbiddenIx.into()
+            );
+        }
+        ix.data = allowed.to_vec();
+        assert!(validate_ixes_exclusive(&[ix.clone()], &program_id, &[&allowed]).is_ok());
+        ix.data.clear();
+        ix.program_id = Pubkey::new_unique();
+        assert!(validate_ixes_exclusive(&[ix], &program_id, &[&allowed]).is_ok());
     }
 
     #[test]
