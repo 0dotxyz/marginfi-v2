@@ -62,6 +62,7 @@ import {
 } from "../../utils/genericTests";
 import {
   configureBank,
+  configureGroupKeeper,
   editGlobalFeeState,
 } from "../../utils/group-instructions";
 import { BankrunProvider } from "../../utils/litesvm";
@@ -134,6 +135,14 @@ describe("orders", () => {
     keeperUser = users[1];
     keeperProgram = keeperUser.mrgnProgram as Program<Marginfi>;
     keeperMarginfiAccount = keeperUser.accounts.get(USER_ACCOUNT);
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await configureGroupKeeper(
+          groupAdmin.mrgnProgram, marginfiGroup.publicKey, groupAdmin.wallet.publicKey,
+          keeperUser.wallet.publicKey, true, 0,
+        ),
+      ),
+    );
 
     user = users[0];
     userProgram = user.mrgnProgram as Program<Marginfi>;

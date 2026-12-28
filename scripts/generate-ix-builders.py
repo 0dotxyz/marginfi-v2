@@ -43,6 +43,9 @@ REBALANCE_BLOCKS = (
     "order (excluding banks whose venues were in emergency at start)"
 )
 REMAINING_NOTES = {
+    "marginfi_account_backfill_position_costs": (
+        "Remaining accounts: one bank per active balance, in balance order."
+    ),
     "admin_close_bankrupt_account": (
         "Remaining accounts: one writable bank per active balance, in balance order; then for "
         "each isolated deposit to seize, in balance order, the writable liquidity vault, vault "

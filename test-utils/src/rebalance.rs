@@ -177,6 +177,10 @@ pub async fn setup(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_usdc = test_f
         .usdc_mint
         .create_empty_token_account_with_owner(&keeper.pubkey())
@@ -815,6 +819,11 @@ pub async fn setup_multi_venue_fixture() -> anyhow::Result<MultiVenueFixture> {
     let user = kamino.test_f.create_marginfi_account().await;
     let keeper = Keypair::new();
     fund_keeper_for_fees(&kamino.test_f, &keeper).await?;
+    kamino
+        .test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_token = mint
         .create_empty_token_account_with_owner(&keeper.pubkey())
         .await

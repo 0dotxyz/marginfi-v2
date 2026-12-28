@@ -525,3 +525,17 @@ pub fn standard_cb_config() -> BankConfigOpt {
         ..Default::default()
     }
 }
+
+/// Wrap a marginfi instruction in the mocks program's generic CPI forwarder.
+pub fn marginfi_cpi_ix(
+    ix: solana_sdk::instruction::Instruction,
+) -> solana_sdk::instruction::Instruction {
+    use anchor_lang::InstructionData;
+    let mut accounts = vec![AccountMeta::new_readonly(marginfi::ID, false)];
+    accounts.extend(ix.accounts);
+    solana_sdk::instruction::Instruction {
+        program_id: mocks::ID,
+        accounts,
+        data: mocks::instruction::InvokeMarginfi { data: ix.data }.data(),
+    }
+}

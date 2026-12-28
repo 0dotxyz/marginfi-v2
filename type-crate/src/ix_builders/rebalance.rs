@@ -99,7 +99,7 @@ impl ToAccountMetas for MarginfiAccountEndRebalance {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (permissionless keeper) End an auto-rebalance. Re-checks dst >= src post-move, value
+/// (registered keeper) End an auto-rebalance. Re-checks dst >= src post-move, value
 /// conservation, untouched balances, and health; the order persists. The keeper tip is escrowed
 /// into the record and paid later via `settle_rebalance_tip`.
 ///
@@ -319,7 +319,7 @@ impl ToAccountMetas for MarginfiAccountStartRebalance {
         self.to_account_metas_with_program_id(crate::ID)
     }
 }
-/// (permissionless keeper) Begin an auto-rebalance. `moves` declares each value relocation as
+/// (registered keeper) Begin an auto-rebalance. `moves` declares each value relocation as
 /// `(src_index, dst_index, amount)` over participating banks; validates
 /// same-mint, allowed venues, and every move's dst APR > src + min_improvement. Opens the
 /// start/end sandwich; `end_rebalance` must be the last ix; CPI forbidden. The indices skip a

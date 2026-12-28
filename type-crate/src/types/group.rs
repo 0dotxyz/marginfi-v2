@@ -13,6 +13,9 @@ use super::{
 #[cfg(feature = "anchor")]
 use anchor_lang::prelude::*;
 
+/// Maximum number of registered order keepers per group.
+pub const MAX_GROUP_KEEPERS: usize = 16;
+
 assert_struct_size!(MarginfiGroup, 9248);
 #[repr(C)]
 #[cfg_attr(feature = "anchor", account(zero_copy))]
@@ -117,7 +120,9 @@ pub struct MarginfiGroup {
     /// This is the first 32 bytes of post-v1 reserved space; renaming the field does not alter
     /// any serialized account bytes.
     pub governance_admin: Pubkey,
-    pub _padding_2: [[u64; 32]; 31],
+    /// Registered order executors; unused slots contain the default key.
+    pub keepers: [Pubkey; MAX_GROUP_KEEPERS],
+    pub _padding_2: [[u64; 32]; 29],
     pub _padding_3: [u64; 28],
 }
 
@@ -127,6 +132,10 @@ impl MarginfiGroup {
     /// Struct size of the PREVIOUS (v1) group layout — the size of accounts created before
     /// `_padding_2` existed, and a byte-identical prefix of the current layout.
     pub const V1_LEN: usize = 1056;
+
+    pub fn is_keeper(&self, key: &Pubkey) -> bool {
+        *key != Pubkey::default() && self.keepers.contains(key)
+    }
 
     pub fn program_fees_enabled(&self) -> bool {
         (self.group_flags & PROGRAM_FEES_ENABLED) != 0

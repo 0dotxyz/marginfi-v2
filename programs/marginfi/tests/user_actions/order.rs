@@ -125,6 +125,10 @@ async fn setup_execution_fixture_with_params(
     // keeper setup
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     let keeper_liab_account = liability_bank_f
         .mint
@@ -927,6 +931,10 @@ async fn execute_order_must_leave_account_healthy_under_ema_skew(
     // ---------------------------------------------------------------------
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let keeper_sol = sol_bank
         .mint
         .create_token_account_and_mint_to_with_owner(&keeper.pubkey(), 200.0)
@@ -1656,6 +1664,10 @@ async fn order_close_rejects_transient_state() -> anyhow::Result<()> {
         .await?;
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let mut account = user.load().await;
 
     for (flag, error) in [
@@ -1719,6 +1731,10 @@ async fn keeper_close_order_after_account_closed() -> anyhow::Result<()> {
         .set_account(&user.key, &closed.into());
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     user.try_keeper_close_order(order, &keeper, keeper.pubkey())
         .await?;
     assert!(test_f.try_load(&order).await?.is_none());
@@ -1775,6 +1791,10 @@ async fn keeper_close_order_success_after_clearing_side(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     let fee_recipient = keeper.pubkey();
     borrower_mfi_account_f
@@ -1892,6 +1912,10 @@ async fn non_repay_all_full_repayment_clears_tag_before_redeposit_or_reborrow() 
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let (start_ix, _execute_record) = borrower
         .make_start_execute_ix(order_pda, keeper.pubkey())
         .await;
@@ -2309,6 +2333,10 @@ async fn marginfi_account_cannot_close_with_pending_orders(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
     let fee_recipient = keeper.pubkey();
     borrower_mfi_account_f
         .try_keeper_close_order(order_pda, &keeper, fee_recipient)
@@ -2362,6 +2390,10 @@ async fn keeper_close_order_fails_active_tags(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     // ---------------------------------------------------------------------
     // Test
@@ -2492,6 +2524,10 @@ async fn keeper_close_order_success_after_set_flags(
 
     let keeper = Keypair::new();
     fund_keeper_for_fees(&test_f, &keeper).await?;
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
 
     // ---------------------------------------------------------------------
     // Test
@@ -2619,5 +2655,161 @@ async fn start_execute_order_gates_breaching_tagged_liability() -> anyhow::Resul
     assert_custom_error!(result.unwrap_err(), MarginfiError::CircuitBreakerPriceJump);
     // The rejected execution leaves the order intact rather than consuming it.
     assert_active_orders(&borrower_mfi_account_f, 1).await;
+    Ok(())
+}
+
+#[test_case(stop_loss_trigger(fp!(1), 0))]
+#[test_case(take_profit_trigger(fp!(1000000), 0))]
+#[tokio::test]
+async fn order_execution_requires_registered_keeper(trigger: OrderTrigger) -> anyhow::Result<()> {
+    let (test_f, borrower, _, _, _, order, keeper, _, _, _) = setup_execution_fixture_with_params(
+        BankMint::Sol,
+        20.0,
+        BankMint::Usdc,
+        50.0,
+        BankMint::Fixed,
+        trigger,
+    )
+    .await?;
+    let (start, record) = borrower.make_start_execute_ix(order, keeper.pubkey()).await;
+    let end = borrower
+        .make_end_execute_ix(order, record, keeper.pubkey(), keeper.pubkey(), vec![])
+        .await;
+
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), false, 0, None)
+        .await?;
+    let blockhash = test_f.get_latest_blockhash().await;
+    let tx = Transaction::new_signed_with_payer(
+        &[start.clone(), end.clone()],
+        Some(&keeper.pubkey()),
+        &[&keeper],
+        blockhash,
+    );
+    let err = test_f
+        .context
+        .borrow_mut()
+        .banks_client
+        .process_transaction(tx)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::KeeperNotWhitelisted);
+    assert_active_orders(&borrower, 1).await;
+
+    test_f
+        .marginfi_group
+        .try_configure_group_keeper(keeper.pubkey(), true, 0, None)
+        .await?;
+    let blockhash = test_f.get_latest_blockhash().await;
+    let tx = Transaction::new_signed_with_payer(
+        &[start, end],
+        Some(&keeper.pubkey()),
+        &[&keeper],
+        blockhash,
+    );
+    let err = test_f
+        .context
+        .borrow_mut()
+        .banks_client
+        .process_transaction(tx)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OrderTriggerNotMet);
+    Ok(())
+}
+
+#[tokio::test]
+async fn order_management_rejects_cpi() -> anyhow::Result<()> {
+    use fixtures::utils::{find_order_pda, marginfi_cpi_ix};
+    use marginfi_type_crate::ix_builders::order as builders;
+
+    let (test_f, user, _, _, _, order, keeper, _, _, _) = setup_execution_fixture_with_params(
+        BankMint::Sol,
+        20.0,
+        BankMint::Usdc,
+        50.0,
+        BankMint::Fixed,
+        take_profit_trigger(fp!(100), 0),
+    )
+    .await?;
+    let payer = test_f.context.borrow().payer.insecure_clone();
+    let group = test_f.marginfi_group.key;
+    let bank_keys = vec![
+        test_f.get_bank(&BankMint::Sol).key,
+        test_f.get_bank(&BankMint::Fixed).key,
+    ];
+    let other_order = find_order_pda(&user.key, &bank_keys).0;
+    let place = builders::marginfi_account_place_order(
+        &builders::MarginfiAccountPlaceOrder {
+            group,
+            marginfi_account: user.key,
+            fee_payer: payer.pubkey(),
+            authority: payer.pubkey(),
+            order: other_order,
+            fee_state: test_f.marginfi_group.fee_state,
+            global_fee_wallet: test_f.marginfi_group.fee_wallet,
+            system_program: solana_system_interface::program::ID,
+        },
+        bank_keys,
+        take_profit_trigger(fp!(100), 0),
+    );
+    let close = builders::marginfi_account_close_order(&builders::MarginfiAccountCloseOrder {
+        group,
+        marginfi_account: user.key,
+        authority: payer.pubkey(),
+        order,
+        fee_recipient: payer.pubkey(),
+        system_program: solana_system_interface::program::ID,
+    });
+    let keeper_close =
+        builders::marginfi_account_keeper_close_order(&builders::MarginfiAccountKeeperCloseOrder {
+            marginfi_account: user.key,
+            order,
+            fee_recipient: payer.pubkey(),
+        });
+    let flags = builders::marginfi_account_set_keeper_close_flags(
+        &builders::MarginfiAccountSetKeeperCloseFlags {
+            group,
+            marginfi_account: user.key,
+            authority: payer.pubkey(),
+        },
+        None,
+    );
+    for ix in [place, close, keeper_close, flags] {
+        let blockhash = test_f.get_latest_blockhash().await;
+        let tx = Transaction::new_signed_with_payer(
+            &[marginfi_cpi_ix(ix)],
+            Some(&payer.pubkey()),
+            &[&payer],
+            blockhash,
+        );
+        let err = test_f
+            .context
+            .borrow_mut()
+            .banks_client
+            .process_transaction(tx)
+            .await
+            .unwrap_err();
+        assert_custom_error!(err, MarginfiError::NotAllowedInCPI);
+    }
+    let (start, _) = user.make_start_execute_ix(order, keeper.pubkey()).await;
+    let blockhash = test_f.get_latest_blockhash().await;
+    let tx = Transaction::new_signed_with_payer(
+        &[marginfi_cpi_ix(start)],
+        Some(&keeper.pubkey()),
+        &[&keeper],
+        blockhash,
+    );
+    let err = test_f
+        .context
+        .borrow_mut()
+        .banks_client
+        .process_transaction(tx)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::NotAllowedInCPI);
+    assert_active_orders(&user, 1).await;
+    assert!(test_f.try_load(&other_order).await?.is_none());
     Ok(())
 }

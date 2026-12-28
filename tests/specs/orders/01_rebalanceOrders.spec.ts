@@ -45,6 +45,7 @@ import {
 import {
   addBankWithSeed,
   configureBankOracle,
+  configureGroupKeeper,
   groupInitialize,
 } from "../../utils/group-instructions";
 import { defaultBankConfig, ORACLE_SETUP_PYTH_PUSH } from "../../utils/types";
@@ -664,6 +665,13 @@ describe("Auto-rebalance orders (native -> native)", () => {
         }),
       ),
       [rebalanceGroup],
+    );
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await configureGroupKeeper(
+          program, group, groupAdmin.wallet.publicKey, keeper.wallet.publicKey, true, 0,
+        ),
+      ),
     );
 
     // src USDC bank (PDA via seed)
@@ -2221,6 +2229,13 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
       ),
       [group],
     );
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await configureGroupKeeper(
+          program, groupPk, groupAdmin.wallet.publicKey, keeper.wallet.publicKey, true, 0,
+        ),
+      ),
+    );
 
     // Admin and keeper need the shared mint; the keeper is the sandwich's token conduit.
     await fundUsdc(groupAdmin.usdcAccount, usdc(1_000_000));
@@ -2887,6 +2902,13 @@ describe("Auto-rebalance orders (worst-case balance sets)", () => {
         }),
       ),
       [group],
+    );
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await configureGroupKeeper(
+          program, groupPk, groupAdmin.wallet.publicKey, keeper.wallet.publicKey, true, 0,
+        ),
+      ),
     );
 
     srcBank = await addUsdcBank(new BN(WORST_CASE_SEED_BASE));

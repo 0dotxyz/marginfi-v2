@@ -5372,3 +5372,119 @@ async fn rebalance_update_rejects_an_allowlisted_liability() -> anyhow::Result<(
     assert_custom_error!(res.unwrap_err(), MarginfiError::RebalanceAllowlistLiability);
     Ok(())
 }
+
+#[tokio::test]
+async fn rebalance_execution_requires_registered_keeper() -> anyhow::Result<()> {
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let shares = f.asset_shares(f.src_bank_f.key).await;
+    f.test_f
+        .marginfi_group
+        .try_configure_group_keeper(f.keeper.pubkey(), false, 0, None)
+        .await?;
+    let err = f.process(&ixs).await.unwrap_err();
+    assert_custom_error!(err, MarginfiError::KeeperNotWhitelisted);
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, shares);
+    f.test_f
+        .marginfi_group
+        .try_configure_group_keeper(f.keeper.pubkey(), true, 0, None)
+        .await?;
+    f.process(&ixs).await?;
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, I80F48::ZERO);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebalance_management_rejects_cpi() -> anyhow::Result<()> {
+    use fixtures::utils::marginfi_cpi_ix;
+    let f = setup(I80F48::from_num(0.0001), 0).await?;
+    let payer = f.test_f.context.borrow().payer.insecure_clone();
+    let shares_before = f.asset_shares(f.src_bank_f.key).await;
+    let mint = f.test_f.sol_mint.key;
+    let order = Pubkey::find_program_address(
+        &[
+            REBALANCE_ORDER_SEED.as_bytes(),
+            f.user.key.as_ref(),
+            mint.as_ref(),
+        ],
+        &marginfi::ID,
+    )
+    .0;
+    let place = f
+        .user
+        .make_place_rebalance_order_ix(
+            mint,
+            order,
+            payer.pubkey(),
+            payer.pubkey(),
+            vec![f.src_bank_f.key],
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    let close = f
+        .user
+        .make_close_rebalance_order_ix(f.order_pda, payer.pubkey())
+        .await;
+    let update = f
+        .user
+        .make_update_rebalance_order_ix(
+            f.order_pda,
+            payer.pubkey(),
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+        )
+        .await;
+    let top_up = f
+        .user
+        .make_top_up_rebalance_fee_pool_ix(payer.pubkey(), 10_000)
+        .await;
+    let withdraw = f
+        .user
+        .make_withdraw_rebalance_fee_pool_ix(payer.pubkey(), payer.pubkey(), 1)
+        .await;
+    let keeper_close = f
+        .user
+        .make_keeper_close_rebalance_order_ix(f.order_pda, payer.pubkey())
+        .await;
+    for ix in [place, close, keeper_close, update, top_up, withdraw] {
+        let blockhash = f.test_f.get_latest_blockhash().await;
+        let tx = Transaction::new_signed_with_payer(
+            &[marginfi_cpi_ix(ix)],
+            Some(&payer.pubkey()),
+            &[&payer],
+            blockhash,
+        );
+        let err = f
+            .test_f
+            .context
+            .borrow_mut()
+            .banks_client
+            .process_transaction(tx)
+            .await
+            .unwrap_err();
+        assert_custom_error!(err, MarginfiError::NotAllowedInCPI);
+    }
+    let ixs = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let err = f
+        .process(&[marginfi_cpi_ix(ixs[0].clone())])
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::NotAllowedInCPI);
+    assert_eq!(f.asset_shares(f.src_bank_f.key).await, shares_before);
+    f.set_keeper_tip(200_000).await?;
+    f.top_up_pool(5_000_000).await?;
+    f.pin_clock(1_000).await;
+    let sandwich = f.build_sandwich(f.src_bank_f.key, f.dst_bank_f.key).await;
+    f.process(&sandwich).await?;
+    let settle = f.build_settle(f.src_bank_f.key, f.dst_bank_f.key).await;
+    let err = f.process(&[marginfi_cpi_ix(settle)]).await.unwrap_err();
+    assert_custom_error!(err, MarginfiError::NotAllowedInCPI);
+    assert!(f.record_pending_tip().await > 0);
+    Ok(())
+}

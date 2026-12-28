@@ -549,7 +549,17 @@ pub enum MarginfiError {
     ScopeStalePrice, // 6802
     #[msg("Use lending_pool_configure_bank_oracle_scope; Scope requires an entry index")]
     UseConfigureBankOracleScope, // 6803
-                                 // **************END SCOPE ERRORS
+    // **************END SCOPE ERRORS
+    #[msg("Keeper is not on the group's whitelist")]
+    KeeperNotWhitelisted = 1100,
+    #[msg(
+        "Keeper key is the default key or already whitelisted, or the slot or flags are invalid"
+    )]
+    KeeperEntryInvalid,
+    #[msg("Keeper slot holds a key: pass replace to override it")]
+    KeeperSlotOccupied,
+    #[msg("Keeper slot does not hold the key to remove, or holds no key to replace")]
+    KeeperEntryNotFound,
 }
 
 impl From<MarginfiError> for ProgramError {
@@ -844,6 +854,11 @@ impl From<u32> for MarginfiError {
             6801 => MarginfiError::ScopeInvalidEntry,
             6802 => MarginfiError::ScopeStalePrice,
             6803 => MarginfiError::UseConfigureBankOracleScope,
+
+            7100 => MarginfiError::KeeperNotWhitelisted,
+            7101 => MarginfiError::KeeperEntryInvalid,
+            7102 => MarginfiError::KeeperSlotOccupied,
+            7103 => MarginfiError::KeeperEntryNotFound,
 
             _ => MarginfiError::InternalLogicError,
         }

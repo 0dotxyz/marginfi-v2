@@ -57,6 +57,53 @@ pub fn admin_close_account_with_program_id(
     }
 }
 
+/// Fixed accounts for [`marginfi_account_backfill_position_costs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarginfiAccountBackfillPositionCosts {
+    pub marginfi_account: Pubkey,
+}
+impl MarginfiAccountBackfillPositionCosts {
+    pub const DISCRIMINATOR: [u8; 8] =
+        ix_discriminators::native::MARGINFI_ACCOUNT_BACKFILL_POSITION_COSTS;
+
+    /// Account metas for `program_id`. A missing optional account is passed as `program_id`.
+    pub fn to_account_metas_with_program_id(&self, _program_id: Pubkey) -> Vec<AccountMeta> {
+        vec![AccountMeta::new(self.marginfi_account, false)]
+    }
+}
+impl ToAccountMetas for MarginfiAccountBackfillPositionCosts {
+    fn to_account_metas(&self) -> Vec<AccountMeta> {
+        self.to_account_metas_with_program_id(crate::ID)
+    }
+}
+/// (permissionless) Refresh balance cost flags. Remaining accounts must contain one bank
+/// per active balance, in balance order. No oracle accounts are required. Refresh affected
+/// accounts again after changing a bank's circuit breaker setting.
+///
+/// Remaining accounts: one bank per active balance, in balance order.
+///
+/// The returned instruction does not include remaining accounts.
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_backfill_position_costs(
+    accounts: &MarginfiAccountBackfillPositionCosts,
+) -> Instruction {
+    marginfi_account_backfill_position_costs_with_program_id(crate::ID, accounts)
+}
+
+/// Builds the instruction for a program ID chosen at runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn marginfi_account_backfill_position_costs_with_program_id(
+    program_id: Pubkey,
+    accounts: &MarginfiAccountBackfillPositionCosts,
+) -> Instruction {
+    let data = MarginfiAccountBackfillPositionCosts::DISCRIMINATOR.to_vec();
+    Instruction {
+        program_id,
+        accounts: accounts.to_account_metas_with_program_id(program_id),
+        data,
+    }
+}
+
 /// Fixed accounts for [`marginfi_account_close`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarginfiAccountClose {

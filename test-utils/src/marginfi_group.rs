@@ -52,6 +52,53 @@ pub struct MarginfiGroupFixture {
 }
 
 impl MarginfiGroupFixture {
+    /// Put `keeper` in slot `index` of the group's keeper whitelist, in place of a key the slot
+    /// holds only with `replace`. With `allowed` false, clear `keeper` from the slot.
+    pub async fn try_configure_group_keeper(
+        &self,
+        keeper: Pubkey,
+        allowed: bool,
+        index: u8,
+        replace: Option<bool>,
+    ) -> Result<(), BanksClientError> {
+        let payer = self.ctx.borrow().payer.insecure_clone();
+        self.try_configure_group_keeper_with_signer(keeper, allowed, index, replace, &payer)
+            .await
+    }
+
+    pub async fn try_configure_group_keeper_with_signer(
+        &self,
+        keeper: Pubkey,
+        allowed: bool,
+        index: u8,
+        replace: Option<bool>,
+        signer: &Keypair,
+    ) -> Result<(), BanksClientError> {
+        let ix = ix_builders::pool::lending_pool_configure_group_keeper(
+            &ix_builders::pool::LendingPoolConfigureGroupKeeper {
+                group: self.key,
+                admin: signer.pubkey(),
+                instruction_sysvar: solana_sdk::sysvar::instructions::ID,
+            },
+            keeper,
+            allowed,
+            index,
+            replace,
+        );
+        let tx = Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&self.ctx.borrow().payer.pubkey().clone()),
+            &[&self.ctx.borrow().payer, signer],
+            latest_blockhash(&self.ctx).await,
+        );
+        self.ctx
+            .borrow_mut()
+            .banks_client
+            .process_transaction(tx)
+            .await?;
+        Ok(())
+    }
+
     pub async fn new(ctx: Rc<RefCell<ProgramTestContext>>) -> MarginfiGroupFixture {
         let ctx_ref = ctx.clone();
 

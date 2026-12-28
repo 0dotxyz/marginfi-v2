@@ -68,6 +68,7 @@ quickly, but it cannot make the risk-sensitive changes listed under `governance_
 - Use the staging/localnet-only `super_admin_deposit` and `super_admin_withdraw` recovery tools;
   both instructions panic on mainnet
 - Configure bank and group variable-borrow premiums
+- Register, replace, and revoke the group's order keepers
 
 **Cannot do:**
 - Set a bank to `KilledByBankruptcy` (only happens programmatically)
@@ -76,6 +77,19 @@ quickly, but it cannot make the risk-sensitive changes listed under `governance_
   fixed-price feeds, change governance-class bank risk parameters, enable tokenless repayments,
   freeze bank settings, restore a bank to Operational, or edit staked settings other than their
   circuit breaker
+
+### Order keepers
+
+The fast group admin manages up to 16 distinct keeper keys with
+`lending_pool_configure_group_keeper`. An add requires an empty slot, replacement requires an
+occupied slot and `replace = true`, and removal must name the key in the slot. The default key
+cannot be registered. New or resized groups have no registered keepers; register a keeper before
+executing stop-loss, take-profit, or rebalance orders. Revocation takes effect on the next
+execution. Users can still place or close their orders, and permissionless stale-order cleanup and
+rebalance-tip settlement do not require registration. A registered executor signs the matching
+end instruction and remains subject to the order's execution checks. All order and rebalance
+instructions, including fee-pool operations and tip settlement, must be invoked at the top level;
+they cannot be called through CPI.
 
 ### Risk Admin
 

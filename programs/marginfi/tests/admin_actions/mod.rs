@@ -26,3 +26,5 @@ mod rate_limiter;
 mod setup_bank;
 mod super_deposit_withdraw;
 mod withdraw_fees;
+
+mod keeper_config;

@@ -26,6 +26,7 @@ import {
   TOKEN_A_RESERVE,
   users,
 } from "../../rootHooks";
+import { configureGroupKeeper } from "../../utils/group-instructions";
 import { genericMultiBankTestSetup } from "../../genericSetups";
 import { ensureMultiSuiteIntegrationsSetup } from "../../utils/multi-limits-setup";
 import {
@@ -117,6 +118,14 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
     kaminoBank = result.kaminoBanks[0];
     driftBank = result.driftBanks[0];
     throwawayGroupPk = result.throwawayGroup.publicKey;
+    await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+      new Transaction().add(
+        await configureGroupKeeper(
+          groupAdmin.mrgnProgram, throwawayGroupPk, groupAdmin.wallet.publicKey,
+          users[1].wallet.publicKey, true, 0,
+        ),
+      ),
+    );
 
     assetBank = normalBanks[0];
     liabBank = normalBanks[1];

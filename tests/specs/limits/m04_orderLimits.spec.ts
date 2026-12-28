@@ -29,6 +29,7 @@ import {
   TOKEN_A_RESERVE,
   users,
 } from "../../rootHooks";
+import { configureGroupKeeper } from "../../utils/group-instructions";
 import { genericMultiBankTestSetup } from "../../genericSetups";
 import {
   borrowIx,
@@ -348,6 +349,14 @@ SCENARIOS.forEach(
           driftSpotMarket = driftAccounts.get(DRIFT_TOKEN_A_SPOT_MARKET);
           userAccount = user.accounts.get(USER_ACCOUNT_THROWAWAY);
           throwawayGroup = result.throwawayGroup.publicKey;
+          await groupAdmin.mrgnProgram.provider.sendAndConfirm(
+            new Transaction().add(
+              await configureGroupKeeper(
+                groupAdmin.mrgnProgram, throwawayGroup, groupAdmin.wallet.publicKey,
+                user.wallet.publicKey, true, 0,
+              ),
+            ),
+          );
 
           if (juplendDeposits > 0) {
             const created = await addJuplendBanksForGroup({

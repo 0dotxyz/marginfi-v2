@@ -15,6 +15,54 @@ fn wi(n: i64) -> WrappedI80F48 {
 
 #[test]
 fn all_builders_match_anchor() {
+    for replace in [None, Some(false), Some(true)] {
+        let expected = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::LendingPoolConfigureGroupKeeper {
+                group: key(100),
+                admin: key(101),
+                instruction_sysvar: key(102),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::LendingPoolConfigureGroupKeeper {
+                keeper: key(103),
+                allowed: true,
+                index: 4,
+                replace,
+            }
+            .data(),
+        };
+        let actual = marginfi_type_crate::ix_builders::pool::lending_pool_configure_group_keeper(
+            &marginfi_type_crate::ix_builders::pool::LendingPoolConfigureGroupKeeper {
+                group: key(100),
+                admin: key(101),
+                instruction_sysvar: key(102),
+            },
+            key(103),
+            true,
+            4,
+            replace,
+        );
+        assert_eq!(expected, actual);
+    }
+    {
+        let expected = Instruction {
+            program_id: marginfi::ID,
+            accounts: marginfi::accounts::BackfillPositionCosts {
+                marginfi_account: key(100),
+            }
+            .to_account_metas(None),
+            data: marginfi::instruction::MarginfiAccountBackfillPositionCosts {}.data(),
+        };
+        let actual =
+            marginfi_type_crate::ix_builders::account::marginfi_account_backfill_position_costs(
+                &marginfi_type_crate::ix_builders::account::MarginfiAccountBackfillPositionCosts {
+                    marginfi_account: key(100),
+                },
+            );
+        assert_eq!(expected, actual);
+    }
+
     {
         let expected = Instruction {
             program_id: marginfi::ID,
@@ -5134,6 +5182,7 @@ fn all_idl_instructions_have_builders() {
         "lending_pool_configure_bank_oracle",
         "lending_pool_configure_bank_oracle_scope",
         "lending_pool_configure_bank_premium",
+        "lending_pool_configure_group_keeper",
         "lending_pool_configure_group_premium",
         "lending_pool_emissions_deposit",
         "lending_pool_force_tokenless_repay_complete",
@@ -5148,6 +5197,7 @@ fn all_idl_instructions_have_builders() {
         "lending_pool_withdraw_fees",
         "lending_pool_withdraw_fees_permissionless",
         "lending_pool_withdraw_insurance",
+        "marginfi_account_backfill_position_costs",
         "marginfi_account_close",
         "marginfi_account_close_liq_record",
         "marginfi_account_close_order",
