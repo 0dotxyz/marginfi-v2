@@ -30,6 +30,7 @@ import {
 } from "../../utils/group-instructions";
 import {
   blankBankConfigOptRaw,
+  circuitBreakerConfigOptRaw,
   MAX_BALANCES,
   ORACLE_SETUP_JUPLEND_LST,
   ORACLE_SETUP_JUPLEND_MSOL,
@@ -630,6 +631,20 @@ VENUES.forEach(({ venue, groupSeed }) => {
         ),
         [liquidator().wallet],
       );
+    });
+
+    it("(admin) enables circuit breakers on every bank - the heaviest positions to liquidate", async () => {
+      for (const bank of [debtBank, nativeBank, ...active(CAP).map((b) => b.bank)])
+        await processBankrunTransaction(
+          bankrunContext,
+          new Transaction().add(
+            await configureBank(liquidator().mrgnBankrunProgram, {
+              bank,
+              bankConfigOpt: circuitBreakerConfigOptRaw(),
+            }),
+          ),
+          [liquidator().wallet],
+        );
     });
 
     it("reports how many positions each liquidation path covers on a full account", async () => {

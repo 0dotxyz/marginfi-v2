@@ -77,14 +77,16 @@ pub trait RebalanceRecordImpl {
     /// Record every referenced bank's start underlying-token amount and order tag + the declared
     /// moves, and snapshot every non-empty active balance NOT in the referenced set, so
     /// `end_rebalance` can reconcile the moves against real token deltas, prove conservation, and
-    /// prove untouched balances kept side and shares. The referenced set is the order's whole
-    /// allowlist, so a bank no move touches is still recorded and must return a zero net delta.
+    /// prove untouched balances kept side and shares. The referenced set is every allowlisted bank
+    /// that takes part, so a bank no move touches is still recorded and must show a zero net delta.
+    /// `emergency_banks` are stored after the referenced set and stay in the snapshot.
     fn initialize(
         &mut self,
         order: Pubkey,
         marginfi_account_key: Pubkey,
         executor: Pubkey,
         ref_banks: &[RebalanceRefBank],
+        emergency_banks: &[RebalanceRefBank],
         pre_rates: &[I80F48],
         moves: &[RebalanceMove],
         marginfi_account: &MarginfiAccount,
@@ -107,8 +109,9 @@ pub trait RebalanceRecordImpl {
     /// declared flow (incoming amounts minus outgoing) must equal `post - pre` within the conservation
     /// dust. Returns `(total_moved, total_ref_pre, dust)`: the tokens moved (the smaller of the tokens
     /// that left banks and the tokens that landed in banks), the start token amount summed across ALL
-    /// referenced banks (the tip denominator, stable against how the keeper splits the move across
-    /// banks), and the tolerance applied (reused by the caller's budget-cap cushion).
+    /// referenced banks and the emergency banks (the tip denominator, stable against how the keeper
+    /// splits the move across banks), and the tolerance applied (reused by the caller's budget-cap
+    /// cushion).
     fn reconcile(
         &self,
         post_underlying: &[I80F48],
@@ -133,6 +136,7 @@ impl RebalanceRecordImpl for RebalanceRecord {
         marginfi_account_key: Pubkey,
         executor: Pubkey,
         ref_banks: &[RebalanceRefBank],
+        emergency_banks: &[RebalanceRefBank],
         pre_rates: &[I80F48],
         moves: &[RebalanceMove],
         marginfi_account: &MarginfiAccount,
@@ -141,9 +145,10 @@ impl RebalanceRecordImpl for RebalanceRecord {
             pre_rates.len() == ref_banks.len(),
             MarginfiError::IllegalBalanceState
         );
+        let recorded = ref_banks.len() + emergency_banks.len();
         check!(
             !ref_banks.is_empty()
-                && ref_banks.len() <= MAX_REBALANCE_BANKS
+                && recorded <= MAX_REBALANCE_BANKS
                 && !moves.is_empty()
                 && moves.len() <= MAX_REBALANCE_MOVES,
             MarginfiError::IllegalBalanceState
@@ -164,6 +169,8 @@ impl RebalanceRecordImpl for RebalanceRecord {
         self.ref_banks = [RebalanceRefBank::default(); MAX_REBALANCE_BANKS];
         self.ref_banks[..ref_banks.len()].copy_from_slice(ref_banks);
         self.ref_bank_count = ref_banks.len() as u8;
+        self.ref_banks[ref_banks.len()..recorded].copy_from_slice(emergency_banks);
+        self.emergency_bank_count = emergency_banks.len() as u8;
         self.pre_rate = [WrappedI80F48::default(); MAX_REBALANCE_BANKS];
         for (slot, rate) in self.pre_rate.iter_mut().zip(pre_rates.iter()) {
             *slot = (*rate).into();
@@ -257,6 +264,12 @@ impl RebalanceRecordImpl for RebalanceRecord {
             if actual > I80F48::ZERO {
                 total_in = total_in.checked_add(actual).ok_or_else(math_error!())?;
             }
+        }
+
+        for rb in self.ref_banks[n..n + self.emergency_bank_count as usize].iter() {
+            total_ref_pre = total_ref_pre
+                .checked_add(I80F48::from(rb.pre_underlying))
+                .ok_or_else(math_error!())?;
         }
 
         check!(total_actual >= -dust, MarginfiError::RebalanceValueLeak);
@@ -413,6 +426,15 @@ mod tests {
 
     /// A record over `ref_banks` with a single whole move from bank 0 to bank 1.
     fn record_for(account: &MarginfiAccount, ref_banks: &[RebalanceRefBank]) -> RebalanceRecord {
+        record_with_emergency_banks(account, ref_banks, &[])
+    }
+
+    /// [`record_for`], with `emergency_banks` left out of the referenced set.
+    fn record_with_emergency_banks(
+        account: &MarginfiAccount,
+        ref_banks: &[RebalanceRefBank],
+        emergency_banks: &[RebalanceRefBank],
+    ) -> RebalanceRecord {
         let mv = RebalanceMove {
             src_index: 0,
             dst_index: 1,
@@ -426,6 +448,7 @@ mod tests {
                 Pubkey::new_unique(),
                 Pubkey::new_unique(),
                 ref_banks,
+                emergency_banks,
                 &vec![I80F48::ZERO; ref_banks.len()],
                 &[mv],
                 account,
@@ -514,6 +537,37 @@ mod tests {
         );
         assert_eq!(record.active_balance_count, 0);
         assert!(record.verify_others_unchanged(&account).is_ok());
+    }
+
+    /// What the account holds in an emergency bank is added to the total the tip is divided by, and
+    /// that balance still may not change during the rebalance.
+    #[test]
+    fn emergency_bank_holding_is_in_the_reconcile_total_and_cannot_change() {
+        let src = Pubkey::new_unique();
+        let held = Pubkey::new_unique();
+        let mut account = MarginfiAccount::zeroed();
+        account.lending_account.balances[0] = balance(src, 0);
+        account.lending_account.balances[1] = balance(held, 0);
+        let mut emergency_bank = ref_bank(held, 0);
+        emergency_bank.pre_underlying = I80F48::from_num(9).into();
+        let record = record_with_emergency_banks(
+            &account,
+            &[ref_bank(src, 0), ref_bank(Pubkey::new_unique(), 0)],
+            &[emergency_bank],
+        );
+        assert_eq!((record.ref_bank_count, record.emergency_bank_count), (2, 1));
+        assert_eq!(record.active_balance_count, 1);
+
+        // One unit moves from bank 0 to bank 1. Each started at 1, the emergency bank at 9.
+        let post = [I80F48::ZERO, I80F48::from_num(2)];
+        let (total_moved, total_ref_pre, _) = record.reconcile(&post, 6, I80F48::ONE).unwrap();
+        assert_eq!(total_moved, I80F48::ONE);
+        assert_eq!(total_ref_pre, I80F48::from_num(11));
+
+        assert!(record.verify_others_unchanged(&account).is_ok());
+        account.lending_account.balances[1].asset_shares = I80F48::from_num(2).into();
+        let err = record.verify_others_unchanged(&account).unwrap_err();
+        assert_eq!(err, MarginfiError::IllegalBalanceState.into());
     }
 
     /// A tagged referenced bank no move drains must still hold its tag at end.

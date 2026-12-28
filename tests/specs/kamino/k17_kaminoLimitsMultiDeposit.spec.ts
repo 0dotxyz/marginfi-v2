@@ -1,4 +1,5 @@
 import { BN } from "@coral-xyz/anchor";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 import {
   AddressLookupTableAccount,
   Keypair,
@@ -256,6 +257,7 @@ describe("k17: Limits test - 8 Kamino + 7 regular TOKEN_A deposits, liquidation 
   it("(user 0) Deposits into 8 Kamino + 7 regular TOKEN_A banks", async () => {
     const user = users[0];
     const userAccount = user.accounts.get(USER_ACCOUNT);
+    const legacyBalances = new GrandfatheredBalances(bankrunContext, userAccount);
     // Reduced deposit amount from 20 to 10 to maintain similar total collateral with 15 positions (15*10=150 vs original 8*20=160)
     const depositAmount = new BN(10 * 10 ** ecosystem.tokenADecimals);
 
@@ -298,7 +300,9 @@ describe("k17: Limits test - 8 Kamino + 7 regular TOKEN_A deposits, liquidation 
       );
 
       await processBankrunTransaction(bankrunContext, tx, [user.wallet]);
+      await legacyBalances.park(bank);
     }
+    await legacyBalances.restore();
 
     // Now deposit into 7 regular TOKEN_A banks
 

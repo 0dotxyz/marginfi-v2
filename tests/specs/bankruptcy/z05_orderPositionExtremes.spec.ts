@@ -39,6 +39,7 @@ import {
 } from "../../utils/user-instructions";
 import { deriveExecuteOrderPda, deriveOrderPda } from "../../utils/pdas";
 import { makeKaminoDepositIx } from "../../utils/kamino-instructions";
+import { GrandfatheredBalances } from "../../utils/grandfathered-balances";
 import {
   simpleRefreshObligation,
   simpleRefreshReserve,
@@ -227,6 +228,8 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
       );
     }
 
+    const legacyBalances = new GrandfatheredBalances(bankrunContext, userAccount);
+    for (const bank of normalBanks.slice(2, 5)) await legacyBalances.park(bank);
     await processBankrunTransaction(
       bankrunContext,
       new Transaction().add(
@@ -248,6 +251,7 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
       ),
       [user.wallet]
     );
+    await legacyBalances.park(kaminoBank);
 
     await refreshDriftOracles(
       oracles,
@@ -273,6 +277,8 @@ describe("Order position extremes (16 balances, mixed normal + integration)", ()
       ),
       [user.wallet]
     );
+    await legacyBalances.park(driftBank);
+    await legacyBalances.restore();
 
     // Account is now maxed: 16 active balances.
     const acc = await bankrunProgram.account.marginfiAccount.fetch(userAccount);
