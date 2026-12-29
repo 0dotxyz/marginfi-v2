@@ -121,7 +121,8 @@ premiums at the spot price. If it is negative the action fails with
   `oracle_max_confidence`. A rejected spot price means the position could not be liquidated
   against either, so it backs no new risk: such collateral counts zero (other collateral can still
   cover the account), and such debt fails the action with `OracleMaxConfidenceExceeded`. This holds
-  even when the EMA's own confidence is narrow enough for Initial health at the EMA.
+  even when the EMA's own confidence is narrow enough for Initial health at the EMA. Only the
+  actions the check applies to fail this way: a liquidator, or a pulse, with such debt goes through.
 - Feeds with a single price (Switchboard, Scope, fixed) are unaffected.
 
 For example, take 10 SOL with weights 0.8/0.9 and an EMA of $10, against $10 of USDC debt. With
@@ -134,9 +135,10 @@ receivership and deleverage are not subject to it, and neither is the liquidator
 `lending_account_liquidate`. A liquidator funded by a flashloan is checked at the end of the
 flashloan like any other account with debt. `lending_account_pulse_health` never fails on it, but
 sets `SPOT_INIT_UNHEALTHY` (512) in the health cache while an account with debt passes Initial
-health at the EMA but not at spot: the state in which only this check blocks it.
+health at the EMA but not at spot, or has debt whose spot price is rejected: the states in which
+only this check blocks it.
 
-The same totals clear a liquidation tag: positive Initial health at spot, with no collateral left
+The same totals clear a liquidation tag: positive Initial health at spot, with no balance left
 unpriced, means Maintenance health at spot is positive too. Only otherwise does a tagged account run
 a separate Maintenance pass.
 

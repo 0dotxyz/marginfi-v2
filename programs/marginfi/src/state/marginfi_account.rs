@@ -1310,7 +1310,9 @@ pub fn get_health_components<'info>(
 /// * The spot price is read exactly as a Maintenance read reads it: moved by its confidence band,
 ///   capped at 5% of the price, and rejected past the bank's `oracle_max_confidence`. Collateral
 ///   whose spot price is rejected counts zero (and leaves the totals incomplete): it could not be
-///   liquidated against either. A debt whose spot price is rejected fails the pass.
+///   liquidated against either. A debt whose spot price is rejected counts at its EMA value and
+///   leaves the totals incomplete and `liability_unpriced`: they are then no bound at all, and a
+///   check that relies on them must reject.
 /// * The `total_asset_value_init_limit` discount is left out. Maintenance health never applies it,
 ///   so Initial spot totals stay a lower bound on Maintenance health at spot.
 /// * Feeds with a single price (Switchboard, Scope, fixed) use it for both.
@@ -1318,9 +1320,15 @@ pub fn get_health_components<'info>(
 pub struct SpotTotals {
     pub assets: I80F48,
     pub liabilities: I80F48,
-    /// Some collateral counted zero because its oracle could not be read: the totals are a lower
-    /// bound rather than a full valuation.
+    /// Some balance could not be priced at spot: the totals are not a full valuation. Anything
+    /// that needs every balance at spot (clearing a liquidation tag, bounding an order's executor)
+    /// checks this alone.
     pub incomplete: bool,
+    /// Some debt could not be priced at spot and counts at its EMA value instead, so the totals
+    /// may overstate health. Implies `incomplete`. When only collateral went unpriced (counted
+    /// zero) the totals are still a lower bound on health, which a check that tolerates
+    /// `incomplete` (Initial health at spot) relies on: such a check must reject on this flag.
+    pub liability_unpriced: bool,
     /// The pass reached its end, so the totals cover every balance.
     pub computed: bool,
 }
@@ -1347,7 +1355,8 @@ impl SpotTotals {
                 calc_premium_liab_value(balance, bank, requirement_type, price, now)?
             }
         };
-        self.incomplete |= leg.unpriced;
+        self.incomplete |= leg.unpriced || leg.liability_unpriced;
+        self.liability_unpriced |= leg.liability_unpriced;
         self.assets = self
             .assets
             .checked_add(leg.asset_value)
@@ -1384,6 +1393,8 @@ struct SpotLeg {
     liability_scale: SpotScale,
     /// Collateral whose spot price could not be read, counted at zero
     unpriced: bool,
+    /// Debt whose spot price could not be read, counted at its EMA value
+    liability_unpriced: bool,
 }
 
 /// How to value a balance at spot, with both prices moved toward `bias` by their confidence
@@ -2210,18 +2221,20 @@ fn check_account_health<'info>(
 /// Checks Initial health at the EMA. For risk-increasing owner actions that leave the account
 /// with debt (`enforce_spot_health`), it also checks Initial health at spot (see [`SpotTotals`]),
 /// computed in the same pass, and fails with `OracleMaxSpotEmaSpreadExceeded` if that is
-/// negative. Liquidators opt out of the spot check.
+/// negative, or with `OracleMaxConfidenceExceeded` if a debt's spot price was rejected.
+/// Liquidators opt out of the spot check, so neither fails them.
 ///
 /// No balance counts for more in the spot totals than in Maintenance health at spot:
 /// * bank and e-mode configs keep asset weights `init <= maint` and liability weights
 ///   `init >= maint`, and same-asset e-mode caps its Initial weight at its Maintenance weight
 /// * the Initial-only rules (Paused/ReduceOnly banks, no borrow power, unusable oracles) only
 ///   count collateral at zero
-/// * both price at spot with the same confidence band, capped at 5%
+/// * both price at spot with the same confidence band, capped at 5%; a debt whose spot price is
+///   rejected (counted at the EMA in the totals) fails the check instead
 ///
 /// So an account that passes keeps at least the full gap between its Initial and Maintenance
 /// weights before it can be liquidated at spot. The same reasoning clears a liquidation tag: when
-/// the spot totals are positive and no collateral went unpriced, Maintenance health at spot is
+/// the spot totals are positive and no balance went unpriced, Maintenance health at spot is
 /// positive too. Only otherwise does a tagged account run a separate Maintenance pass; if that
 /// fails, the tag stays and no error is returned. Inside a flashloan, where risk checks are
 /// skipped, nothing is checked and the tag is left alone.
@@ -2252,6 +2265,11 @@ pub fn check_account_init_health_and_clear_tag<'info>(
         &mut (enforce || tagged).then_some(&mut spot),
     )?;
 
+    // Debt that could not be priced at spot could not be liquidated either: it backs no new risk
+    if enforce && spot.liability_unpriced {
+        msg!("initial health at spot: a debt's spot price was rejected");
+        return err!(MarginfiError::OracleMaxConfidenceExceeded);
+    }
     if enforce && spot.assets < spot.liabilities {
         msg!(
             "initial health at spot: assets {:?} < liabilities {:?}",
@@ -2264,6 +2282,7 @@ pub fn check_account_init_health_and_clear_tag<'info>(
     if !tagged {
         return Ok(());
     }
+    // `incomplete` covers unpriced debt too (see `SpotTotals::liability_unpriced`)
     if !spot.incomplete && spot.assets > spot.liabilities {
         marginfi_account.liquidation_tagged_at = 0;
         return Ok(());
@@ -2307,8 +2326,8 @@ pub fn check_account_init_health<'info>(
 
 /// [`check_account_init_health`] that also reports Initial health at spot (see [`SpotTotals`]):
 /// sets `SPOT_INIT_UNHEALTHY` in `health_cache` when the account has debt and passes at the EMA
-/// but not at spot, the state in which only the spot check blocks it. Never fails on the spot
-/// totals.
+/// but not at spot, or a debt's spot price was rejected: the states in which only the spot check
+/// blocks it. Never fails on the spot totals.
 pub fn check_account_init_health_and_report_spot<'info>(
     marginfi_account: &MarginfiAccount,
     group: &MarginfiGroup,
@@ -2332,7 +2351,9 @@ pub fn check_account_init_health_and_report_spot<'info>(
     );
     if let Some(cache) = health_cache.as_mut() {
         cache.set_spot_init_unhealthy(
-            result.is_ok() && spot.computed && spot.assets < spot.liabilities,
+            result.is_ok()
+                && spot.computed
+                && (spot.liability_unpriced || spot.assets < spot.liabilities),
         );
     }
     result.map(|_| ())
@@ -2677,8 +2698,8 @@ fn calc_weighted_asset_value_standalone(
 
 /// Calculate weighted liability value (standalone version for heap reuse).
 #[inline(always)]
-/// With `spot`, also records the value [`SpotTotals`] counts, and fails if the spot price cannot
-/// be read.
+/// With `spot`, also records the value [`SpotTotals`] counts. A rejected spot price counts the
+/// debt at this valuation and marks it `liability_unpriced`, leaving the caller to reject.
 fn calc_weighted_liab_value_standalone(
     balance: &Balance,
     bank: &Bank,
@@ -2731,8 +2752,13 @@ fn calc_weighted_liab_value_standalone(
 
     if let Some(spot) = spot {
         let max_confidence = bank.config.oracle_max_confidence;
-        let scale = spot_scale(price_feed, PriceBias::High, max_confidence)
-            .ok_or_else(|| error!(MarginfiError::OracleMaxConfidenceExceeded))?;
+        // Spot and EMA carry separate confidences: the EMA read above can pass while this fails.
+        // Failing here would fail callers that never act on the spot totals (pulse, a tagged
+        // liquidator), so the debt keeps its EMA value and the flag makes the totals unusable.
+        let scale = spot_scale(price_feed, PriceBias::High, max_confidence).unwrap_or_else(|| {
+            spot.liability_unpriced = true;
+            SpotScale::Same
+        });
         let value_at = |price: I80F48| calc_value(amount, price, decimals, Some(liability_weight));
         (spot.liability_value, spot.liability_scale) = match scale {
             SpotScale::Same => (value, scale),
@@ -4920,8 +4946,41 @@ mod test {
         assert_eq!(leg.asset_value, I80F48::ZERO);
         assert!(leg.unpriced);
 
+        let mut totals = SpotTotals::default();
+        totals
+            .add_leg(
+                &leg,
+                &balance,
+                &bank,
+                RequirementType::Initial,
+                I80F48::ZERO,
+                0,
+            )
+            .unwrap();
+        assert!(totals.incomplete);
+        assert!(!totals.liability_unpriced, "still a lower bound on health");
+
+        // Debt keeps its EMA value and marks the totals unusable, rather than failing the pass
         let (bank, balance) = spot_test_bank_and_balance(BalanceSide::Liabilities);
-        assert!(eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).is_err());
+        let (value, leg) =
+            eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
+        assert_close(value, I80F48!(125));
+        assert_close(leg.liability_value, value);
+        assert!(leg.liability_unpriced);
+        assert!(!leg.unpriced);
+        let mut totals = SpotTotals::default();
+        totals
+            .add_leg(
+                &leg,
+                &balance,
+                &bank,
+                RequirementType::Initial,
+                I80F48::ZERO,
+                0,
+            )
+            .unwrap();
+        assert!(totals.incomplete);
+        assert!(totals.liability_unpriced);
     }
 
     #[test]
@@ -4954,17 +5013,24 @@ mod test {
             (0, 460..480u64),
             (u32::MAX / 4, 1170..1190u64),
         ] {
-            for conf in confidences {
+            for (conf, debt) in confidences.flat_map(|conf| [(conf, false), (conf, true)]) {
                 let feed = spot_test_pyth_feed(10_000, conf, 10_000, 0);
-                let (mut bank, balance) = spot_test_bank_and_balance(BalanceSide::Assets);
+                let side = if debt {
+                    BalanceSide::Liabilities
+                } else {
+                    BalanceSide::Assets
+                };
+                let (mut bank, balance) = spot_test_bank_and_balance(side);
                 bank.config.oracle_max_confidence = max_confidence;
                 let maint_ok =
                     eval_with_spot(&bank, &balance, &feed, RequirementType::Maintenance).is_ok();
                 let (_, leg) =
                     eval_with_spot(&bank, &balance, &feed, RequirementType::Initial).unwrap();
                 assert_eq!(
-                    !leg.unpriced, maint_ok,
-                    "max {max_confidence}, conf {conf}: spot totals and maintenance disagree"
+                    !(leg.unpriced || leg.liability_unpriced),
+                    maint_ok,
+                    "max {max_confidence}, conf {conf}, debt {debt}: spot totals and \
+                     maintenance disagree"
                 );
             }
         }

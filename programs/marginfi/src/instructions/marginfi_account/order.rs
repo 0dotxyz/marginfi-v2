@@ -298,7 +298,7 @@ pub fn start_execute_order<'info>(ctx: Context<'info, StartExecuteOrder<'info>>)
             &order.tags,
             &mut Some(&mut start_spot),
         )?;
-    // A spot value that left collateral unpriced cannot bound the executor at the end
+    // A spot value that left a balance unpriced cannot bound the executor at the end
     check!(
         !start_spot.incomplete,
         MarginfiError::OracleMaxConfidenceExceeded

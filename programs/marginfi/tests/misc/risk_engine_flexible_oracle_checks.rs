@@ -9,7 +9,7 @@ use fixtures::{
 use marginfi::prelude::MarginfiError;
 use marginfi_type_crate::types::{BankConfig, BankConfigOpt, BankVaultType};
 use solana_program_test::tokio;
-use solana_sdk::pubkey::Pubkey;
+use solana_sdk::{pubkey::Pubkey, signer::Signer, transaction::Transaction};
 
 const SPOT_NOW_SLOT: u64 = 1_000;
 const SPOT_NOW: i64 = 100;
@@ -224,6 +224,110 @@ async fn spot_initial_health_rejects_a_spot_confidence_past_the_bank_maximum() -
     with_usdc
         .try_bank_borrow_with_nonce(sole_tokens.key, sole, 7, 2)
         .await?;
+
+    Ok(())
+}
+
+/// A debt whose spot confidence is past the bank's maximum, while its EMA reads fine: the owner's
+/// risk-increasing actions still fail, but the pulse and the account's own liquidations of others
+/// go through. The liquidation tag stays, as health at spot cannot be shown.
+#[tokio::test]
+async fn spot_initial_health_rejects_unpriced_debt_only_where_enforced() -> anyhow::Result<()> {
+    let test_f = spot_health_fixture_with_sol_max_confidence(u32::MAX / 100).await;
+    let usdc = test_f.get_bank(&BankMint::Usdc);
+    let sol = test_f.get_bank(&BankMint::Sol);
+    let sole = test_f.get_bank(&BankMint::SolEquivalent);
+
+    let lender = test_f.create_marginfi_account().await;
+    let lender_sol = test_f.sol_mint.create_token_account_and_mint_to(20).await;
+    let lender_usdc = test_f.usdc_mint.create_token_account_and_mint_to(200).await;
+    lender
+        .try_bank_deposit(lender_sol.key, sol, 20, None)
+        .await?;
+    lender
+        .try_bank_deposit(lender_usdc.key, usdc, 200, None)
+        .await?;
+
+    // The liquidator: $100 of USDC against $70 of SOL debt
+    let liquidator = test_f.create_marginfi_account().await;
+    let liquidator_usdc = test_f.usdc_mint.create_token_account_and_mint_to(100).await;
+    let liquidator_sol = test_f.sol_mint.create_empty_token_account().await;
+    liquidator
+        .try_bank_deposit(liquidator_usdc.key, usdc, 100, None)
+        .await?;
+    liquidator
+        .try_bank_borrow_with_nonce(liquidator_sol.key, sol, 7, 1)
+        .await?;
+
+    // The liquidatee: $100 of SOL-equivalent against $90 of USDC, unhealthy once its weights drop
+    let liquidatee = test_f.create_marginfi_account().await;
+    let liquidatee_sole = test_f
+        .sol_equivalent_mint
+        .create_token_account_and_mint_to(10)
+        .await;
+    let liquidatee_usdc = test_f.usdc_mint.create_empty_token_account().await;
+    liquidatee
+        .try_bank_deposit(liquidatee_sole.key, sole, 10, None)
+        .await?;
+    liquidatee
+        .try_bank_borrow_with_nonce(liquidatee_usdc.key, usdc, 90, 2)
+        .await?;
+    sole.update_config(
+        BankConfigOpt {
+            asset_weight_init: Some(I80F48!(0.5).into()),
+            asset_weight_maint: Some(I80F48!(0.8).into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+
+    // SOL spot at $20: the liquidator's debt is $140 at Maintenance, so it can be tagged
+    set_sol_spot(&test_f, PYTH_SOL_FEED, 20.0).await;
+    let tag_ix = liquidator.make_tag_liquidation_record_ix().await;
+    {
+        let ctx = test_f.context.borrow_mut();
+        let tx = Transaction::new_signed_with_payer(
+            &[tag_ix],
+            Some(&ctx.payer.pubkey()),
+            &[&ctx.payer],
+            ctx.banks_client.get_latest_blockhash().await?,
+        );
+        ctx.banks_client.process_transaction(tx).await?;
+    }
+    assert_eq!(liquidator.load().await.liquidation_tagged_at, SPOT_NOW);
+
+    // SOL spot back at its EMA, but with a $1 confidence: a $2.12 band, past the 1% maximum. The
+    // EMA has none, so Initial health at the EMA is $100 - $70.
+    test_f
+        .set_pyth_oracle_price_and_ema_with_confs_native(
+            PYTH_SOL_FEED,
+            sol_native(10.0),
+            sol_native(10.0),
+            sol_native(1.0) as u64,
+            0,
+            SPOT_NOW,
+        )
+        .await;
+
+    // The owner's withdrawal still cannot rest on a debt that could not be priced at spot
+    let err = liquidator
+        .try_bank_withdraw(liquidator_usdc.key, usdc, 1, None)
+        .await
+        .unwrap_err();
+    assert_custom_error!(err, MarginfiError::OracleMaxConfidenceExceeded);
+
+    // The pulse completes its Initial pass and reports the spot check as blocking
+    liquidator.try_lending_account_pulse_health().await?;
+    let account = liquidator.load().await;
+    assert!(account.health_cache.is_engine_ok());
+    assert_eq!(account.health_cache.mrgn_err, 0);
+    assert!(account.health_cache.is_spot_init_unhealthy());
+    assert_eq!(account.liquidation_tagged_at, SPOT_NOW);
+
+    // The liquidator opts out of the spot check, so the tag no longer blocks it
+    liquidator.try_liquidate(&liquidatee, sole, 1, usdc).await?;
+    assert_eq!(liquidator.load().await.liquidation_tagged_at, SPOT_NOW);
 
     Ok(())
 }
