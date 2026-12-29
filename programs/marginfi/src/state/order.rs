@@ -107,6 +107,7 @@ pub trait ExecuteOrderRecordImpl {
         marginfi_account: &MarginfiAccount,
         order_tags: &[u16],
         order_start_health: &I80F48,
+        order_start_health_spot: &I80F48,
     ) -> MarginfiResult;
 
     fn check_health_and_verify_unchanged(
@@ -125,6 +126,7 @@ impl ExecuteOrderRecordImpl for ExecuteOrderRecord {
         marginfi_account: &MarginfiAccount,
         order_tags: &[u16],
         order_start_health: &I80F48,
+        order_start_health_spot: &I80F48,
     ) -> MarginfiResult {
         self.order = order;
         self.executor = executor;
@@ -172,6 +174,7 @@ impl ExecuteOrderRecordImpl for ExecuteOrderRecord {
         }
 
         self.order_start_health = (*order_start_health).into();
+        self.order_start_health_spot = (*order_start_health_spot).into();
         self.inactive_balance_count = inactive_count;
         self.active_balance_count = idx.try_into().unwrap();
 
@@ -287,6 +290,7 @@ mod tests {
             &account,
             &order_tags,
             &I80F48::ZERO,
+            &I80F48::ZERO,
         );
 
         assert!(
@@ -313,6 +317,7 @@ mod tests {
                 &account,
                 &order_tags,
                 &I80F48::ZERO,
+                &I80F48::ZERO,
             )
             .unwrap();
         assert_eq!(record.active_balance_count, 0);
@@ -336,6 +341,7 @@ mod tests {
                 Pubkey::new_unique(),
                 &account,
                 &order_tags,
+                &I80F48::ZERO,
                 &I80F48::ZERO,
             )
             .unwrap();

@@ -299,6 +299,8 @@ pub enum MarginfiError {
     InterestRateTooHigh, // 6146
     #[msg("Position cost budget exceeded")]
     PositionCostBudgetExceeded, // 6147
+    #[msg("Account maintenance health at spot is below initial health at EMA")]
+    OracleMaxSpotEmaSpreadExceeded, // 6148
 
     // ************** BEGIN KAMINO ERRORS (starting at 6200)
     #[msg("Wrong asset tag for standard instructions, expected DEFAULT, SOL, or STAKED asset tag")]
@@ -721,6 +723,7 @@ impl From<u32> for MarginfiError {
             6145 => MarginfiError::ZeroWeightCollateralNotSeizable,
             6146 => MarginfiError::InterestRateTooHigh,
             6147 => MarginfiError::PositionCostBudgetExceeded,
+            6148 => MarginfiError::OracleMaxSpotEmaSpreadExceeded,
 
             // Kamino-specific errors (starting at 6200)
             6200 => MarginfiError::WrongAssetTagForStandardInstructions,

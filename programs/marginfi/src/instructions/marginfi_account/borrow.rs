@@ -219,6 +219,7 @@ pub fn lending_account_borrow<'info>(
         ctx.remaining_accounts,
         &mut Some(&mut health_cache),
         &mut Some(&mut premium_scratch),
+        true,
     )?;
 
     // New debt needs a real rate: revert if a stale oracle left the premium pass unpriceable

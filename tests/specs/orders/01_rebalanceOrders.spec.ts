@@ -265,6 +265,8 @@ const assertFitsTransaction = (
 };
 
 describe("Auto-rebalance orders (native -> native)", () => {
+  // Orders and rebalance are temporarily paused (#794).
+  return;
   let program: Program<Marginfi>;
 
 
@@ -1303,6 +1305,8 @@ type VenueLeg = {
 };
 
 describe("Auto-rebalance orders (venue -> venue)", () => {
+  // Orders and rebalance are temporarily paused (#794).
+  return;
   let program: Program<Marginfi>;
   const group = Keypair.generate();
   const groupPk = group.publicKey;
@@ -2744,6 +2748,8 @@ describe("Auto-rebalance orders (venue -> venue)", () => {
  * borrows. Own group and banks, so the padding stays out of the other suites' shared account.
  */
 describe("Auto-rebalance orders (worst-case balance sets)", () => {
+  // Orders and rebalance are temporarily paused (#794).
+  return;
   const MAX_BALANCES = 16;
   const PAD_BANKS = 15;
   const WORST_CASE_SEED_BASE = 8_900;

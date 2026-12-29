@@ -631,6 +631,8 @@ impl<'state> MarginfiFuzzContext<'state> {
                     MarginfiError::OperationWithdrawOnly.into(),
                     MarginfiError::IllegalUtilizationRatio.into(),
                     MarginfiError::RiskEngineInitRejected.into(),
+                    MarginfiError::OracleMaxConfidenceExceeded.into(),
+                    MarginfiError::OracleMaxSpotEmaSpreadExceeded.into(),
                     MarginfiError::NoAssetFound.into(),
                     MarginfiError::BankAccountNotFound.into(),
                     MarginfiError::InvalidBankAccount.into(),
@@ -715,6 +717,8 @@ impl<'state> MarginfiFuzzContext<'state> {
             assert!(
                 vec![
                     MarginfiError::RiskEngineInitRejected.into(),
+                    MarginfiError::OracleMaxConfidenceExceeded.into(),
+                    MarginfiError::OracleMaxSpotEmaSpreadExceeded.into(),
                     MarginfiError::IsolatedAccountIllegalState.into(),
                     MarginfiError::IllegalUtilizationRatio.into(),
                     MarginfiError::AccountDisabled.into(),
@@ -1250,6 +1254,61 @@ mod tests {
             I80F48::from(liability_balance.liability_shares),
             I80F48!(0)
         );
+    }
+
+    #[test]
+    fn rejected_spot_oracle_rolls_back_borrow_and_withdraw() {
+        let account_state = AccountsState::new();
+        let a = MarginfiFuzzContext::setup(&account_state, &[BankAndOracleConfig::dummy(); 2], 2);
+        a.process_action_deposit(&AccountIdx(1), &BankIdx(1), &AssetAmount(1000), None)
+            .unwrap();
+        a.process_action_deposit(&AccountIdx(0), &BankIdx(0), &AssetAmount(1000), None)
+            .unwrap();
+        a.process_action_borrow(&AccountIdx(0), &BankIdx(1), &AssetAmount(100))
+            .unwrap();
+
+        // Keep the EMA valid while making the debt's spot confidence unacceptable.
+        let oracle = &a.banks[1].oracle;
+        let mut data = oracle.try_borrow_mut_data().unwrap();
+        let mut price = PriceUpdateV2::deserialize(&mut &data[8..]).unwrap();
+        price.price_message.conf = price.price_message.price as u64;
+        price.serialize(&mut &mut data[8..]).unwrap();
+        drop(data);
+
+        let account = &a.marginfi_accounts[0];
+        let snapshot = |infos: &[&AccountInfo]| -> Vec<Vec<u8>> {
+            infos
+                .iter()
+                .map(|info| info.data.borrow().to_vec())
+                .collect()
+        };
+        let borrow_accounts = [
+            &account.margin_account,
+            &a.banks[1].bank,
+            &account.token_accounts[1],
+            &a.banks[1].liquidity_vault,
+        ];
+        let before_borrow = snapshot(&borrow_accounts);
+        a.process_action_borrow(&AccountIdx(0), &BankIdx(1), &AssetAmount(10))
+            .unwrap();
+        assert_eq!(snapshot(&borrow_accounts), before_borrow);
+
+        let withdraw_accounts = [
+            &account.margin_account,
+            &a.banks[0].bank,
+            &account.token_accounts[0],
+            &a.banks[0].liquidity_vault,
+        ];
+        let before_withdraw = snapshot(&withdraw_accounts);
+        a.process_action_withdraw(&AccountIdx(0), &BankIdx(0), &AssetAmount(10), Some(false))
+            .unwrap();
+        assert_eq!(snapshot(&withdraw_accounts), before_withdraw);
+        assert!(a
+            .metrics
+            .read()
+            .unwrap()
+            .get_error_counts_string()
+            .contains("OracleMaxConfidenceExceeded: 2"));
     }
 
     #[test]

@@ -25,6 +25,55 @@ A user is lending $100 in SOL and borrowing $50 in BONK. They set a take-profit 
  * Any combination of SOL going up or BONK going down that leads to a net-value of $70 can make the Order eligible to execute!
 ```
 
+### Spot and EMA Prices
+
+An Order values its pair the way the risk engine does: at the oracle's EMA price, with each price
+moved against the user by its confidence band. Collateral counts at its price minus 2.12 times the
+oracle's confidence, and debt at its price plus that much, each capped at 5% of the price. The max
+slippage (or, for a Take Profit, the execution fee cap) sets the share of that value the Keeper may
+keep.
+
+On a Pyth feed the spot price can be on the Keeper's side of the EMA: collateral spot above its EMA
+(the Keeper sells what it withdraws at spot, but it counts at the EMA), or debt spot below its EMA
+(the Keeper repays at spot, but the debt counts at the EMA). The Keeper's real take is then larger
+than the EMA shows. So execution also values the pair at spot, with the same confidence bands, and
+the Keeper may keep no larger share of the spot value than of the EMA value. A Keeper can always
+meet this by withdrawing less, so an Order a Keeper would fill at a fair price still executes; only
+the extra profit from the gap is removed. A pair already underwater at spot leaves the Keeper
+nothing to keep. Execution that breaks either limit fails with `OrderExecutionOverWithdrawal`.
+
+When the gap is on the user's side, such as collateral spot below its EMA during a crash, the EMA
+measurement is the larger one and binds, as before. A Stop Loss may then be impossible to fill
+without the Keeper losing money until spot and the EMA come closer, more so with leverage: roughly,
+while `(EMA / spot - 1) × debt / net value` exceeds the slippage. A wider slippage, lower leverage,
+or an earlier trigger leaves more room.
+
+#### The confidence band is part of the Keeper's pay
+
+Because the Order counts collateral low and debt high, the Keeper also keeps the confidence band on
+everything it trades: the collateral it withdraws and the debt it repays. Measured at the oracle's
+plain price, the Keeper can therefore take more than the slippage or fee share. This pays for
+execution: the Keeper trades at market prices, which cost more to trade at when prices are
+uncertain, and that is when the band widens.
+
+For example, take \$200 of collateral and \$100 of debt, both at \$1 at spot and EMA, a 5% band on
+both (an extreme band, for round numbers), and a Take Profit that lets the Keeper keep 5%:
+
+- The Order values the pair at \$190 - \$105 = \$85.
+- The Keeper repays the \$100 of debt and withdraws \$115 of collateral. The user keeps \$85 of
+  collateral, which the Order values at \$80.75.
+- The Order counts the Keeper's take as \$85 - \$80.75 = \$4.25, which is 5% of \$85, so it is allowed.
+- At the plain \$1 price the Keeper received \$115 for repaying \$100: \$15, or 15% of the user's \$100.
+  The extra \$10.75 is the 5% band on the \$215 the Keeper traded.
+
+The Keeper repays all of the debt and withdraws about as much collateral, so the extra is roughly
+the band times twice the debt (5% of \$200 in the example, plus 5% of the \$15 the Keeper keeps).
+It grows with leverage, because a leveraged position carries a lot of debt for its value. On most
+feeds the band is 0.1% to 0.2% of the price: at 5x leverage (\$500 of collateral, \$400 of debt per
+\$100 of value) the extra is about 0.8% to 1.6% of the user's value, on top of the slippage or fee
+share. When markets are volatile the band can widen several times over. A tighter slippage does not
+reduce this part of the Keeper's pay; lower leverage does.
+
 ### Fees, and Who Keeps the Keepers
 
 Project Zero will run Keepers initially upon feature public launch (ETA Q2/Q3 2026), but any

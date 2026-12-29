@@ -338,7 +338,8 @@ describe("vb05: Premium worst case (8x8 matrix, 16 balances)", () => {
           amount: lstNative(1),
         }),
       );
-      await processBankrunTransaction(bankrunContext, borrowTx, [user.wallet]);
+      const result = await processBankrunTransaction(bankrunContext, borrowTx, [user.wallet]);
+      console.log(`*8x8 borrow: ${N + j + 1} balances, ${Number(result.computeUnitsConsumed)} CU`);
     }
 
     const account =

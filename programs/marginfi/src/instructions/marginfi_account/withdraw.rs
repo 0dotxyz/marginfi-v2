@@ -238,6 +238,7 @@ pub fn lending_account_withdraw<'info>(
             ctx.remaining_accounts,
             &mut Some(&mut health_cache),
             &mut Some(&mut premium_scratch),
+            true,
         )?;
 
         // No-op in a flashloan: end flashloan writes the cache instead.

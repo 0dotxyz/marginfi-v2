@@ -41,9 +41,9 @@ pub struct LiquidationRecord {
     pub entries: [LiquidationEntry; 4],
     pub cache: LiquidationCache,
 
-    _reserved0: [u8; 64],
+    _reserved0: [u8; 48],
     _reserved2: [u8; 16],
-    _reserved3: [u8; 8],
+    _reserved3: [u8; 16],
 }
 
 /// Used to record key details of the last few liquidation events on the account
@@ -99,8 +99,13 @@ pub struct LiquidationCache {
     /// * Uses EMA price
     /// * In dollars
     pub liability_value_equity: WrappedI80F48,
-    pub _placeholder: u64,
-    _reserved0: [u8; 32],
+    /// As `asset_value_equity`, but counts only collateral with maintenance weight when
+    /// liquidation begins, the only kind a liquidator may seize
+    pub collateral_value_equity: WrappedI80F48,
+    /// As `collateral_value_equity`, but at the SPOT price
+    pub collateral_value_equity_rt: WrappedI80F48,
+    /// As `liability_value_equity`, but at the SPOT price
+    pub liability_value_equity_rt: WrappedI80F48,
 }
 
 impl LiquidationRecord {
@@ -117,9 +122,9 @@ impl Default for LiquidationRecord {
             liquidation_receiver: Pubkey::default(),
             entries: [LiquidationEntry::default(); 4],
             cache: LiquidationCache::default(),
-            _reserved0: [0u8; 64],
+            _reserved0: [0u8; 48],
             _reserved2: [0u8; 16],
-            _reserved3: [0u8; 8],
+            _reserved3: [0u8; 16],
         }
     }
 }

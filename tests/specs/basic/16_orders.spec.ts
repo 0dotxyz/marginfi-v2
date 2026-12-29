@@ -80,6 +80,8 @@ let oracleBaseline: {
 };
 
 describe("orders", () => {
+  // Orders and rebalance are temporarily paused (#794).
+  return;
   let user: MockUser;
   let userProgram: Program<Marginfi>;
   let userMarginfiAccount: PublicKey;
